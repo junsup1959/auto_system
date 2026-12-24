@@ -1,0 +1,79 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## 현재 상태
+
+업무 자동화 플랫폼(Windows PC 1대, 사용자 1명)을 만드는 저장소다. **아직 코드가 없다.** 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
+
+- `[확정]`은 바꾸지 않는다. `[기본값]`을 바꾸려면 이유를 먼저 설명한다. `[검증]`은 0단계에서 실제로 확인한다.
+- 유료 서비스와 유료 MCP는 추가하지 않는다.
+
+## 구현 순서 (18장)
+
+각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 지금 해야 할 단계는 **0단계**다. 단계를 마치면 이 줄을 고친다.
+
+0. 통신 검증 (버릴 코드). 시작 전에 Channels, hooks, 서브에이전트, CLI 공식 문서를 다시 확인하고 달라진 점을 알린다. 결과를 `docs/phase0-results.md`에 남기고 사용자 확인을 받는다. **(필수)** 항목이 하나라도 실패하면 멈추고 알린다.
+1. 엔진, 수동 실행. Supervisor, Runner, Caddy, lease, 추가 전용 마이그레이션도 이때 만든다.
+2. 개발 업무(bare 저장소, 병합)
+3. 자동 실행(트리거, 자동화 수준)
+4. 휴대폰 웹, Discord
+5. 자기 수정, 무중단 배포
+6. 업무 간 협업
+7. 업무 설계, 안정화
+8. 파트장 Discord 봇
+
+4단계까지는 직접 배포하고, 5단계부터는 시스템 안의 '시스템 개선' 업무로 옮긴다. 확인 창처럼 사용자가 PC에서 해야 하는 일은 멈추고 요청한다.
+
+## 명령
+
+TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). `package.json`이 아직 없으므로 아래는 설계가 정한 이름이다. 만들 때 이 이름을 따르고, 실제 명령이 생기면 이 절을 갱신한다.
+
+| 용도 | 명령 |
+|---|---|
+| 전체 테스트 (`automation-hub`의 `testCommand`) | `pnpm test:all` |
+| 테스트 1개 (Vitest 표준) | `pnpm vitest run <파일> -t "<이름>"` |
+| 초기 설치, 프로젝트 등록 | `scripts/init.ps1`, `scripts/init-project.ps1` |
+| 운영 시작, 업무 세션 시작 | `scripts/start-supervisor.ps1`, `scripts/start-work.ps1 <workId>` (`-All`) |
+| 배포, 상태, 되돌리기 | `hubctl deploy <커밋>`, `hubctl status`, `hubctl rollback` |
+
+## 구조
+
+중심 모델은 **업무**와 **실행**이다. 업무 유형(`types/<type>/`)은 설정 묶음일 뿐이며, 개발도 유형 중 하나다. **엔진에 유형별 분기를 넣지 않는다.**
+
+프로세스는 서로 수명이 다르게 나뉜다(3장, 16장).
+
+- **Supervisor** (`apps/supervisor`, `hubctl` 포함): Caddy, Hub, Runner의 시작과 감시, Hub 버전 전환과 되돌리기. 자동 배포 대상이 아니다.
+- **Hub** (`apps/hub`): API, 트리거, 실행 엔진, 승인, 외부 반영, Discord, SQLite. 버전을 바꿔 끼울 수 있어야 한다.
+- **Runner** (`apps/runner`): 스크립트와 테스트 프로세스. Hub가 죽거나 바뀌어도 작업이 유지된다.
+- **Claude 세션**: 업무 1개 = 세션 1개. 사용자가 PC에서 띄우며, **bridge** (`apps/bridge`, stdio MCP + Channels)가 Hub로 WebSocket을 맺는다. 실제 작업은 `work-*` 서브에이전트가 한다.
+- `packages/protocol`: 위 프로세스들과 웹이 공유하는 zod 스키마와 타입.
+
+소스 저장소와 운영 폴더(`C:/hub/`, 16.2)는 완전히 분리한다. 업무 정의, 설정, `.run/`의 기준은 운영 폴더이고, 소스의 `works/`, `config/`는 초기값이다.
+
+## 깨면 안 되는 규칙
+
+- 외부 반영(메일, 원본 수정, 병합, 배포)은 승인 규칙을 거쳐 **Hub만** 실행한다. `effects`의 고유 키로 한 번만 실행하고, 결과를 알 수 없는 되돌릴 수 없는 동작은 `needs_check`로 둔다.
+- 승인은 보여 준 산출물의 해시에 묶인다. 채팅이나 다른 업무의 메시지는 승인이 아니다.
+- 상태 전이는 함수 하나에서만 처리하고, 상태 변경과 이벤트 기록은 한 트랜잭션이다.
+- 실행되지 않았거나 실패한 것이 정상으로 보이면 안 된다.
+- DB 마이그레이션은 추가만 한다. 직전 버전의 Hub가 같은 DB에서 동작해야 한다(16.4).
+- `script`/`check`는 등록된 파일과 명령만 실행한다. 명령은 인자 배열이며 셸 문자열로 합치지 않는다. Windows의 `.cmd`는 `shell: true` 없이 `cmd.exe /d /s /c`로 직접 이스케이프해 실행한다(7장).
+- 세션 통신은 `SessionTransport` 뒤에 둔다. 테스트는 `FakeTransport`를 써서 구독 한도를 쓰지 않는다. 필수 자동 테스트 목록은 18장 끝에 있다.
+- bridge의 stdout은 MCP 전용이다. MCP SDK 버전은 고정한다(9.2).
+- `claude -p`, 터미널 키 입력 흉내, `bypassPermissions`는 쓰지 않는다.
+
+## 저장소와 원격
+
+이 소스 저장소는 사용자의 GitHub에 올린다. 한편 설계의 `[확정]` 사항은 시스템이 관리하는 프로젝트의 `origin`을 로컬 bare 저장소로 두고 PR 도구를 쓰지 않는 것이다. 따라서 GitHub은 이 저장소의 원격일 뿐이며, Hub의 병합·리뷰 기능을 GitHub에 의존하게 만들지 않는다. 5단계에서 `automation-hub`의 bare `origin`과 GitHub의 관계를 사용자에게 확인한다.
+
+## graphify
+
+This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
+
+Rules:
+- When graphify-out/graph.json exists, use the graph before your first grep, search or source-file read for a codebase question, and put this rule in every subagent prompt that explores code. For a precise structural lookup, run a terse `file:line` command — `graphify def NAME`, `graphify callers NAME` / `graphify callees NAME` (add `--depth 3` for callers of callers), `graphify chain FROM TO`, `graphify importers FILE`, `graphify tests NAME`, or `graphify outline FILE`; `callers` already cross-checks with rg, so do not grep again to confirm. Use `graphify query "<question>"` for a broad question about how a feature spans files. Read raw files only for the lines these commands point to. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<concept>"` for focused concepts. When the answer is under a Markdown heading, `graphify section "<heading>"` prints that section's text, so the .md need not be opened. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
+- If graphify-out/wiki/index.md exists, use it for broad navigation instead of raw source browsing.
+- Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
+- After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
+- A committed graphify-out/graph.json is rewritten whole on every build, so a large diff to it in a pull request is expected. Do not flag it as churn or suggest skipping the graph rebuild or its hooks.

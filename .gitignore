@@ -1,0 +1,16 @@
+node_modules/
+dist/
+coverage/
+playwright-report/
+test-results/
+*.log
+
+# 생성 설정, 토큰, 운영 데이터
+.run/
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+.claude/settings.local.json
