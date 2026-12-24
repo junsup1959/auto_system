@@ -1270,7 +1270,7 @@ Hub가 응답하지 않아도 PC에서 `hubctl status`, `hubctl rollback`으로 
 각 단계의 완료 기준을 통과한 뒤 다음으로 넘어간다.
 
 ### 0단계: 통신 검증 (버릴 코드)
-세션 1개와 최소 bridge로 확인하고 `docs/phase0-results.md`에 남긴다.
+세션 1개와 최소 bridge로 확인하고 `doc/phase0-results.md`에 남긴다.
 
 - [ ] `--mcp-config`로 준 서버를 `server:bridge` 채널로 등록할 수 있다 **(필수)**
 - [ ] 네이티브 Windows에서 메시지 수신과 도구 호출이 된다 **(필수)**
@@ -1390,7 +1390,7 @@ ARCHITECTURE.md를 끝까지 읽어. 이 문서가 기준이다.
 먼저 0단계만 진행해. 시작 전에 Channels, hooks, 서브에이전트, CLI 공식 문서를
 다시 확인하고 이 문서와 달라진 점이 있으면 알려 줘.
 세션 확인 창처럼 내가 PC에서 해야 하는 일은 멈추고 요청해.
-0단계 결과를 docs/phase0-results.md에 정리한 뒤 내 확인을 받고 1단계로 넘어가.
+0단계 결과를 doc/phase0-results.md에 정리한 뒤 내 확인을 받고 1단계로 넘어가.
 
 [확정]은 임의로 바꾸지 말고, [기본값]을 바꾸려면 이유를 먼저 설명해.
 유료 서비스나 유료 MCP는 추가하지 마.

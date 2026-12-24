@@ -13,7 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 지금 해야 할 단계는 **0단계**다. 단계를 마치면 이 줄을 고친다.
 
-0. 통신 검증 (버릴 코드). 시작 전에 Channels, hooks, 서브에이전트, CLI 공식 문서를 다시 확인하고 달라진 점을 알린다. 결과를 `docs/phase0-results.md`에 남기고 사용자 확인을 받는다. **(필수)** 항목이 하나라도 실패하면 멈추고 알린다.
+0. 통신 검증 (버릴 코드). 시작 전에 Channels, hooks, 서브에이전트, CLI 공식 문서를 다시 확인하고 달라진 점을 알린다. 결과를 `doc/phase0-results.md`에 남기고 사용자 확인을 받는다. **(필수)** 항목이 하나라도 실패하면 멈추고 알린다.
 1. 엔진, 수동 실행. Supervisor, Runner, Caddy, lease, 추가 전용 마이그레이션도 이때 만든다.
 2. 개발 업무(bare 저장소, 병합)
 3. 자동 실행(트리거, 자동화 수준)
@@ -62,6 +62,24 @@ TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). `p
 - 세션 통신은 `SessionTransport` 뒤에 둔다. 테스트는 `FakeTransport`를 써서 구독 한도를 쓰지 않는다. 필수 자동 테스트 목록은 18장 끝에 있다.
 - bridge의 stdout은 MCP 전용이다. MCP SDK 버전은 고정한다(9.2).
 - `claude -p`, 터미널 키 입력 흉내, `bypassPermissions`는 쓰지 않는다.
+
+## 개발 문서 (`doc/`)
+
+개발하거나 수정할 때마다 `doc/`의 문서를 실제 코드와 맞는 최신 상태로 고치고, **코드와 같은 커밋에 넣는다.** 문서가 최신이 아니면 작업이 끝난 것이 아니다.
+
+| 파일 | 내용 |
+|---|---|
+| `doc/interface-diagram.md` | 인터페이스 다이어그램. 프로세스, 모듈, 외부 시스템 사이의 연결과 호출 순서 (Mermaid) |
+| `doc/interface-spec.md` | 인터페이스 정의서. API, WebSocket, bridge 도구, hook, IPC별 요청, 응답, 오류, 인증 |
+| `doc/functional-spec.md` | 기능 정의서. 기능별 목적, 입력, 처리, 출력, 예외, 권한 |
+| `doc/process-spec.md` | 프로세스 정의서. 업무 흐름, 상태 전이, 승인, 배포, 장애 복구 절차 |
+| `doc/user-manual.md` | 사용 매뉴얼. 설치, 설정, 화면별 사용법, 문제 해결 |
+
+- 문서를 고치기 전에 기존 버전을 `doc/old/<파일명>_<YYYY-MM-DD>.md`로 복사한다. 같은 이름이 있으면 `_2`, `_3`을 붙인다. `doc/`에는 최신 버전만 둔다.
+- 작업 1건에 문서마다 한 번만 보관한다. 바뀐 내용이 없는 문서는 고치거나 보관하지 않는다.
+- 각 문서의 맨 위에 최종 수정일과 이번 변경 요약을 적는다.
+- 구현된 내용만 적는다. 아직 만들지 않은 설계는 ARCHITECTURE.md에 둔다. 구현이 설계와 달라지면 사용자에게 알리고 ARCHITECTURE.md도 맞춘다.
+- `doc/old/`는 과거 기록이다. 현재 동작을 파악할 때 참고하지 않는다.
 
 ## 저장소와 원격
 
