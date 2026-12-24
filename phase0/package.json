@@ -1,0 +1,20 @@
+{
+  "name": "auto-system-phase0",
+  "version": "0.0.0",
+  "private": true,
+  "description": "0단계 통신 검증용 임시 코드. 운영에 쓰지 않는다.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "hub": "node hub.mjs",
+    "ctl": "node ctl.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "ws": "8.23.4",
+    "zod": "4.6.7"
+  }
+}
