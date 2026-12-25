@@ -188,7 +188,7 @@ docx와 pdf는 서브에이전트가 직접 만들지 않는다. `work-writer`�
 - 파일을 고치는 서브에이전트는 업무마다 동시에 1명만 띄운다.
 - `Bash`로도 파일을 바꿀 수 있으므로, 검토 단계가 끝나면 산출물의 해시가 바뀌지 않았는지 확인한다.
 - `~/.claude/agents/`의 파일을 바꾸면 열려 있는 모든 세션에 몇 초 안에 반영된다. 세션이 이 폴더를 고치지 못하게 거부 규칙에 넣는다(9.1). 정의가 바뀐 릴리스를 배포하면 화면에 "PC에서 `init.ps1` 다시 실행"을 표시하고, 진행 중인 실행이 없을 때 적용한다.
-- [검증] 세션을 시작할 때 `--agents`(JSON 문자열, 그 세션에만 적용, 사용자 폴더의 정의보다 우선)로 넘기면 릴리스마다 정의를 고정할 수 있다. 대화형 세션은 파일 경로를 받지 않으므로 Windows에서 JSON 인자가 깨지지 않는지 0단계에서 확인하고, 되면 이 방식으로 바꾼다.
+- 세션을 시작할 때 `--agents`(JSON 문자열, 그 세션에만 적용, 사용자 폴더의 정의보다 우선)로 넘기면 릴리스마다 정의를 고정할 수 있다. 대화형 세션은 파일 경로를 받지 않으므로 JSON 문자열로 넘긴다. Windows에서 한글, 따옴표, 역슬래시가 깨지지 않는 것을 0단계에서 확인했으므로 이 방식을 쓴다.
 
 ---
 
@@ -621,7 +621,7 @@ claude --name weekly-report `
 ```
 
 - `<root>`는 운영 폴더(16.2)다.
-- 다시 시작할 때는 `--session-id` 대신 `--resume <UUID>`를 쓴다.
+- 다시 시작할 때는 `--session-id` 대신 `--resume <UUID>`를 쓴다. `/clear`를 하면 `session_id`가 바뀌므로, 처음 만든 UUID가 아니라 `SessionStart`가 마지막으로 알린 ID를 쓴다.
 - **확인 창 줄이기:** bridge를 로컬 마켓플레이스의 플러그인으로 만들고, `C:\Program Files\ClaudeCode\managed-settings.json`에 `channelsEnabled: true`와 `allowedChannelPlugins`를 등록한다. 그러면 위의 개발용 옵션 대신 `--channels plugin:<이름>@<마켓플레이스>`로 실행해 매번 뜨는 채널 경고가 없어진다. 개인 요금제에서 되는지는 [검증]한다. 안 되면 위의 개발용 옵션을 쓰고 시작할 때마다 PC에서 확인한다.
 - 폴더 신뢰는 저장소마다 처음 한 번 사용자가 확인한다. 확인 창에 자동으로 키를 입력해 우회하지 않는다.
 - 권한 모드는 `auto`다. 분류기가 명령을 검사하므로 확인 요청이 줄어든다. `bypassPermissions`는 쓰지 않는다. 꼭 확인할 명령은 `ask` 규칙에 넣는다.
@@ -662,7 +662,7 @@ Node로 실행하는 stdio MCP 서버다. Hub에는 WebSocket으로 **나가는*
 
 - `meta` 키에는 영문자, 숫자, 밑줄만 쓴다. 다른 문자가 있으면 조용히 버려진다.
 - stdout은 MCP 전용이다. 로그는 stderr나 파일에 쓴다.
-- MCP SDK 버전을 고정한다. 현재 최신 프로토콜 개정판인 `2026-07-28`은 초기화 절차와 서버가 먼저 보내는 알림의 전달 방식을 바꿨고, 이 개정판으로 협상되면 채널이 등록되지 않을 수 있다. bridge는 그 이전 개정판으로 협상되는 SDK 버전을 쓰고, 0단계에서 실제로 협상된 개정판을 기록한다.
+- MCP SDK 버전을 고정한다. 현재 최신 프로토콜 개정판인 `2026-07-28`은 초기화 절차와 서버가 먼저 보내는 알림의 전달 방식을 바꿨고, 이 개정판으로 협상되면 채널이 등록되지 않을 수 있다. bridge는 그 이전 개정판으로 협상되는 SDK 버전을 쓰고, 0단계에서는 `@modelcontextprotocol/sdk` 1.32.3으로 `2025-11-25`가 협상됐다.
 - `mcp.json`의 `env`로 `HUB_URL`, `WORK_ID`, `WORK_TOKEN_FILE`을 넘긴다. 권한은 Hub가 토큰으로 검사한다.
 - Hub와 연결이 끊긴 동안 들어온 도구 호출은 bridge가 붙잡아 두었다가, 다시 연결되면 같은 요청 id로 보낸다. 60초 안에 연결되지 않으면 오류를 돌려준다. [기본값]
 
@@ -708,14 +708,17 @@ Channels는 수신 확인을 주지 않고, 채널이 등록되지 않은 세션
 | `SessionStart` | 세션 등록 | command (HTTP 미지원) |
 | `PreToolUse` | 실행 표시, 정지 상태에서 도구 차단 | http |
 | `PostToolUse`, `PostToolUseFailure` | 결과와 소요 시간 | http |
-| `PermissionRequest` | 승인 내용 보완. 빈 응답을 돌려주고 결정하지 않음 | http [검증] |
-| `SubagentStart`, `SubagentStop` | 서브에이전트 표시, 검토 실행 기록 | http [검증] |
-| `Stop`, `StopFailure` | 턴 종료, 한도와 API 오류 감지 | http [검증] |
-| `SessionEnd` | 오프라인 처리 | command [검증] |
+| `PermissionRequest` | 승인 내용 보완. 빈 응답을 돌려주고 결정하지 않음 | http |
+| `SubagentStart`, `SubagentStop` | 서브에이전트 표시, 검토 실행 기록 | http |
+| `Stop`, `StopFailure` | 턴 종료, 한도와 API 오류 감지 | http. `StopFailure`는 [검증] |
+| `SessionEnd` | 오프라인 처리 | command |
 
-- 서브에이전트의 이벤트는 `agent_id`, `agent_type`으로 구분한다.
-- 서브에이전트는 기본적으로 백그라운드에서 돈다. `Stop`이 왔어도 실행 중인 서브에이전트가 있으면 유휴로 보지 않는다.
+- 서브에이전트의 이벤트는 `agent_id`, `agent_type`으로 구분한다. `SubagentStart` 없이 `agent_type`이 빈 `SubagentStop`도 오므로, 시작을 기록한 `agent_id`만 처리한다.
+- 채널의 승인 요청에는 `agent_id`가 없고 `PermissionRequest`에는 `request_id`와 `tool_use_id`가 없다. 두 기록은 도착 시각, 도구 이름, 입력으로 맞추고, 확정할 수 없으면 출처를 모른다고 표시한다.
+- 터미널에서 먼저 답해도 Hub에는 알림이 오지 않는다. 같은 호출의 `PostToolUse`나 `PostToolUseFailure`, 턴 종료, `SessionEnd`를 보고 대기 중인 승인 요청을 닫는다.
+- 서브에이전트는 기본적으로 백그라운드에서 돈다. `Stop`이 왔어도 실행 중인 서브에이전트가 있으면 유휴로 보지 않는다. `Stop` 입력의 `background_tasks`로 확인한다.
 - HTTP hook은 연결에 실패하면 **통과**된다. 보안 규칙은 `permissions.deny`로도 강제한다. `onFailure: "block"`(v2.1.295 이상)을 주면 실패할 때 막을 수 있지만, Hub를 전환하는 몇 초 동안에도 도구가 막혀 진행 중인 업무가 끊기므로 쓰지 않는다.
+- HTTP hook의 기본 제한 시간은 600초이므로 5초로 지정한다. 2xx가 아닌 응답은 도구를 막지 않는다. 막으려면 200과 `permissionDecision: "deny"`를 돌려준다.
 - HTTP hook 요청에는 업무별 hook 전용 토큰을 헤더로 붙인다(`headers`와 `allowedEnvVars`). 이 토큰으로는 이벤트 보고만 할 수 있고 bridge 도구는 부를 수 없다. 토큰이 없거나 틀린 요청은 버린다.
 - `complete_step` 없이 턴이 끝나면 한 번만 상태를 묻고, 그래도 없으면 `needs_check`로 바꾼다.
 - 도구 출력은 저장 전에 비밀값을 가리고 64KB로 자른다.
@@ -1272,23 +1275,23 @@ Hub가 응답하지 않아도 PC에서 `hubctl status`, `hubctl rollback`으로 
 ### 0단계: 통신 검증 (버릴 코드)
 세션 1개와 최소 bridge로 확인하고 `doc/phase0-results.md`에 남긴다.
 
-- [ ] `--mcp-config`로 준 서버를 `server:bridge` 채널로 등록할 수 있다 **(필수)**
-- [ ] 네이티브 Windows에서 메시지 수신과 도구 호출이 된다 **(필수)**
-- [ ] bridge와 Claude Code가 협상한 MCP 프로토콜 개정판을 기록한다. `2026-07-28` 이전 개정판이어야 한다(9.2)
-- [ ] 원격 승인과 거절이 각각 적용된다 **(필수)**
-- [ ] 서브에이전트의 승인 요청도 채널로 오고 원격으로 답할 수 있다 **(필수)**
+- [x] `--mcp-config`로 준 서버를 `server:bridge` 채널로 등록할 수 있다 **(필수)**
+- [x] 네이티브 Windows에서 메시지 수신과 도구 호출이 된다 **(필수)**
+- [x] bridge와 Claude Code가 협상한 MCP 프로토콜 개정판을 기록한다. `2026-07-28` 이전 개정판이어야 한다(9.2)
+- [x] 원격 승인과 거절이 각각 적용된다 **(필수)**
+- [x] 서브에이전트의 승인 요청도 채널로 오고 원격으로 답할 수 있다 **(필수)**
 - [ ] `managed-settings.json`의 허용 채널 등록으로 경고 없이 채널이 연결된다. 사용 중인 요금제에서 확인한다
-- [ ] `auto` 모드에서 `ask` 규칙의 승인 요청이 채널로 전달된다. 원격 승인 시험은 `manual` 모드로도 한다
-- [ ] bridge의 연결 대상을 끊었다가 다시 열어도 세션을 유지한 채 재연결된다
-- [ ] 터미널에서 먼저 답해도 오류가 없다
+- [x] `auto` 모드에서 `ask` 규칙의 승인 요청이 채널로 전달된다. 원격 승인 시험은 `manual` 모드로도 한다
+- [x] bridge의 연결 대상을 끊었다가 다시 열어도 세션을 유지한 채 재연결된다
+- [x] 터미널에서 먼저 답해도 오류가 없다
 - [ ] 여러 시간 유휴 상태였던 세션도 메시지를 받는다
-- [ ] `--resume` 뒤와 `/clear` 뒤에 채널이 동작하는지, `session_id`가 바뀌는지 확인한다
-- [ ] `crossSessionInbound: "refuse"`에서도 채널이 동작한다
-- [ ] 서브에이전트가 도는 동안 메시지가 언제 전달되는지 확인한다
-- [ ] 서브에이전트 이벤트의 `agent_id`, `agent_type`과 정지 hook 적용을 확인한다
+- [x] `--resume` 뒤와 `/clear` 뒤에 채널이 동작하는지, `session_id`가 바뀌는지 확인한다
+- [x] `crossSessionInbound: "refuse"`에서도 채널이 동작한다
+- [x] 서브에이전트가 도는 동안 메시지가 언제 전달되는지 확인한다
+- [x] 서브에이전트 이벤트의 `agent_id`, `agent_type`과 정지 hook 적용을 확인한다
 - [ ] [검증] 표시된 hook의 실제 입력 필드와 HTTP 지원 여부를 기록한다
-- [ ] HTTP hook의 `headers`에 환경 변수로 준 토큰이 들어가 전달된다
-- [ ] `--agents`로 넘긴 서브에이전트 정의가 Windows에서 깨지지 않고 적용된다(4장)
+- [x] HTTP hook의 `headers`에 환경 변수로 준 토큰이 들어가 전달된다
+- [x] `--agents`로 넘긴 서브에이전트 정의가 Windows에서 깨지지 않고 적용된다(4장)
 
 **필수 항목이 하나라도 실패하면 멈추고 사용자에게 알린다.** 대안은 WSL2 실행 또는 `HeadlessTransport`다.
 
