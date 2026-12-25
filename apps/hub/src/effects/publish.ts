@@ -120,9 +120,24 @@ const isRunning = ({ db }: Ctx, stepId: string): boolean =>
     .prepare(`SELECT 1 FROM steps s JOIN runs r ON r.id = s.run_id WHERE s.id = ? AND s.status = 'running' AND r.status = 'running'`)
     .get(stepId) !== undefined
 
-/** 끝나지 않은 다른 저장이 정해 둔 경로. 파일이 아직 없어도 곧 생기거나 이미 저장됐을 수 있다. */
+/** 끝나지 않은 다른 저장이 정해 둔 경로. 파일이 아직 없어도 곧 생기거나 이미 저장됐을 수 있다. 메일 같은 다른 동작에는 경로가 없다. */
 const reserved = ({ db }: Ctx, key: string): string[] =>
-  db.prepare(`SELECT planned_path FROM effects WHERE key <> ? AND state NOT IN ('done', 'failed')`).pluck().all(key) as string[]
+  db
+    .prepare(
+      `SELECT planned_path FROM effects
+       WHERE action = 'file.publish' AND planned_path IS NOT NULL AND key <> ? AND state NOT IN ('done', 'failed')`,
+    )
+    .pluck()
+    .all(key) as string[]
+
+/** 이 단계의 끝나지 않은 저장. 정의를 읽을 수 없어 effectKey를 만들 수 없을 때 쓴다. */
+export function openEffect({ db }: Ctx, runId: string, stepKey: string): string | undefined {
+  const keys = db
+    .prepare(`SELECT key FROM effects WHERE action = 'file.publish' AND run_id = ? AND state NOT IN ('done', 'failed')`)
+    .pluck()
+    .all(runId) as string[]
+  return keys.find((key) => key.startsWith(`${JSON.stringify([runId, stepKey]).slice(0, -1)},`))
+}
 
 /** 링크를 푼 폴더 경로. 풀 수 없으면 적힌 경로다. */
 async function realFolder(dir: string): Promise<string> {

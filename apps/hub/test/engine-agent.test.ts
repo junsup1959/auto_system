@@ -746,7 +746,7 @@ test('긴 의견은 앞과 끝을 남기고 가운데를 뺀다', async () => {
   const tail = `처음 ${'😀'.repeat(8_000)} 마지막 오류`
   h.runner.finish(1, {}, { tail })
   await h.tick()
-  const feedback = /## 수정 요청과 지난 실패\n([\s\S]*?)\n\n## /.exec(lastBody())![1]!
+  const feedback = /## 지난 실패\n([\s\S]*?)\n\n## /.exec(lastBody())![1]!
   expect(feedback.length).toBeLessThanOrEqual(10_000)
   expect(feedback.startsWith('단계 v 실패: 종료 코드 1\n처음 ')).toBe(true)
   expect(feedback.endsWith(' 마지막 오류')).toBe(true)
@@ -770,7 +770,7 @@ test('긴 보고는 잘라서 저장하고 얼마나 뺐는지 적는다', async
 
   await h.tick()
   // 이미 자른 글을 의견으로 다시 줄여도 앞의 표시는 끝에 남는다.
-  const feedback = /## 수정 요청과 지난 실패\n([\s\S]*?)\n\n## /.exec(lastBody())![1]!
+  const feedback = /## 지난 실패\n([\s\S]*?)\n\n## /.exec(lastBody())![1]!
   expect(feedback.length).toBeLessThanOrEqual(10_000)
   expect(feedback.endsWith(reason.slice(-100))).toBe(true)
 
@@ -823,4 +823,121 @@ test('저장만 한 지시끼리 서로 기다리지 않는다', async () => {
   h.transport.online('w2')
   await h.tick()
   expect(sentTo()).toEqual(['w'])
+})
+
+const CONFIRM = 'show: [report.md], onReject: { retryStep: draft }'
+const VERIFY = 'id: v, kind: check, needs: [draft], run: v.py, onFail: { retryStep: draft, max: 3 }'
+const reviewed = work([DRAFT, VERIFY, `id: confirm, kind: approval, needs: [v], ${CONFIRM}`])
+/** 지시 본문의 한 항목. 없으면 undefined */
+const section = (title: string) => new RegExp(`\n## ${title}\n([\\s\\S]*?)\n\n## `).exec(lastBody())?.[1]
+const asked = () => section('사용자의 수정 요청')
+const failure = () => section('지난 실패')
+
+function decide(verdict: 'approve' | 'changes', reason?: string) {
+  const { id, artifact_hash: artifactHash } = h.db.prepare("SELECT id, artifact_hash FROM approvals WHERE state = 'pending'").get() as { id: string; artifact_hash: string }
+  expect(h.engine.decide(id, { verdict, reason, artifactHash, by: 'me', via: 'web' }).applied).toBe(true)
+}
+/** 지금 보낸 지시를 마치고 다음으로 진행한다. */
+async function drafted() {
+  write(`보고서 ${sent().length}`)
+  expect(complete()).toEqual(OK)
+  await h.tick()
+}
+async function checked(exitCode: number, tail = '') {
+  h.runner.finish(exitCode, {}, { tail })
+  await h.tick()
+}
+async function requested(reason: string) {
+  await h.tick()
+  await drafted()
+  await checked(0)
+  decide('changes', reason)
+  await h.tick()
+}
+
+test('수정 요청 뒤에 검사가 실패해도 다음 지시에 요청과 실패가 모두 들어간다', async () => {
+  h.start(reviewed)
+  await requested('표를 꼭 추가')
+  expect([asked(), failure()]).toEqual(['표를 꼭 추가', undefined])
+  await drafted()
+  await checked(1, '합계가 다름')
+  expect([h.attempts('draft'), asked()]).toEqual([3, '표를 꼭 추가'])
+  expect(failure()).toMatch(/단계 v 실패[\s\S]*합계가 다름/)
+  // 꺼졌다 켜져도, 한 번 더 실패해도 남는다.
+  h.restart()
+  await drafted()
+  await checked(1, '또 다름')
+  expect(asked()).toBe('표를 꼭 추가')
+  expect(failure()).toContain('또 다름')
+})
+
+test('실패가 요청받은 단계보다 앞으로 되돌려도 그 단계는 요청을 받는다', async () => {
+  h.start(work([
+    'id: collect, kind: script, run: c.py', `${DRAFT}, needs: [collect]`, VERIFY.replace('retryStep: draft', 'retryStep: collect'),
+    `id: confirm, kind: approval, needs: [v], ${CONFIRM}`,
+  ]))
+  await h.tick()
+  await checked(0)
+  await requested('표를 꼭 추가')
+  await drafted()
+  await checked(1, '합계가 다름')
+  expect([h.attempts('collect'), h.step('draft')]).toEqual([2, 'pending'])
+  await checked(0)
+  expect([h.attempts('draft'), asked()]).toEqual([3, '표를 꼭 추가'])
+})
+
+test('요청받은 단계가 스스로 실패해도 다음 지시에 요청이 남는다', async () => {
+  h.start(work([`${DRAFT}, onFail: { retryStep: draft, max: 2 }`, 'id: v, kind: check, needs: [draft], run: v.py', `id: confirm, kind: approval, needs: [v], ${CONFIRM}`]))
+  await requested('표를 꼭 추가')
+  expect(fail()).toEqual(OK)
+  await h.tick()
+  expect(asked()).toBe('표를 꼭 추가')
+  expect(failure()).toContain('자료가 없다')
+})
+
+test('새 수정 요청은 앞의 요청을 대신하고, 승인하면 그 뒤의 되돌리기에는 넣지 않는다', async () => {
+  h.start(work([DRAFT, VERIFY, `id: confirm, kind: approval, needs: [v], ${CONFIRM}`, 'id: last, kind: check, needs: [confirm], run: l.py, onFail: { retryStep: draft, max: 1 }']))
+  await requested('표를 꼭 추가')
+  await drafted()
+  await checked(0)
+  decide('changes', '표를 다시 빼기')
+  await h.tick()
+  expect(asked()).toBe('표를 다시 빼기')
+  await drafted()
+  await checked(0)
+  decide('approve')
+  await h.tick()
+  await checked(1, '마지막 검사')
+  expect([h.attempts('draft'), asked()]).toEqual([4, undefined])
+  expect(failure()).toContain('마지막 검사')
+})
+
+test('다른 승인 단계의 요청은 그 단계가 승인될 때까지 따로 남는다', async () => {
+  h.start(work([
+    DRAFT, 'id: v, kind: check, needs: [draft], run: v.py', `id: first, kind: approval, needs: [v], ${CONFIRM}`,
+    `id: second, kind: approval, needs: [first], ${CONFIRM}`,
+  ]))
+  await h.tick()
+  await drafted()
+  await checked(0)
+  decide('approve')
+  await h.tick()
+  decide('changes', '둘째의 요청')
+  await h.tick()
+  await drafted()
+  await checked(0)
+  decide('changes', '첫째의 요청')
+  await h.tick()
+  expect(asked()).toBe('[first]\n첫째의 요청\n\n[second]\n둘째의 요청')
+})
+
+test('실패 글이 아무리 길어도 수정 요청은 줄이지 않는다', async () => {
+  const request = `처음 ${'가'.repeat(9_990)} 끝`
+  h.start(reviewed)
+  await requested(request)
+  await drafted()
+  await checked(1, `출력 ${'나'.repeat(50_000)} 마지막 오류`)
+  expect(asked()).toBe(request)
+  expect(failure()!.length).toBeLessThanOrEqual(10_000)
+  expect(failure()!.endsWith(' 마지막 오류')).toBe(true)
 })

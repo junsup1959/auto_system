@@ -11,7 +11,7 @@ import { type Hub, HubCrashed, setupHub } from './fakes.ts'
 const WEEKLY = readFileSync(new URL('../../../packages/protocol/test/fixtures/weekly-report.yaml', import.meta.url), 'utf8')
 
 export interface Scenario {
-  /** 첫 초안의 숫자가 틀렸다. 검사가 잡거나(check) 사용자가 수정을 요청한다(changes). */
+  /** 첫 초안의 숫자가 틀렸다. 검사가 잡거나(check), 사용자가 수정을 요청하고 고친 초안을 검사가 또 잡는다(changes). */
   wrongDraft?: 'check' | 'changes'
   /** 첫 지시의 전송이 실패해 사용자가 다시 보낸다. */
   firstSendFails?: boolean
@@ -30,6 +30,7 @@ const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex')
 export const scriptOf = ({ command }: JobSpec): string => basename(command.at(-1)!).split(/[_.]/)[0]!
 const DONE = ['succeeded', 'failed', 'cancelled']
 const WRONG = '틀린 숫자'
+const BROKEN = '고치다 빠뜨린 숫자'
 const FIXED = '고친 숫자'
 
 function replaced(text: string, from: string | RegExp, to: string): string {
@@ -50,10 +51,12 @@ export function weeklyReport(scenario: Scenario = {}) {
   let yaml = replaced(WEEKLY, /triggers:\r?\n.*\r?\n/, 'triggers: []\n')
   yaml = replaced(yaml, '"C:/work/a/daily"', JSON.stringify(daily))
   yaml = replaced(yaml, '"C:/work/a/reports"', JSON.stringify(reports))
-  if (scenario.wrongDraft === 'check') yaml = replaced(yaml, 'run: verify_numbers.py', 'run: verify_numbers.py, onFail: { retryStep: draft, max: 1 }')
+  if (scenario.wrongDraft) yaml = replaced(yaml, 'run: verify_numbers.py', 'run: verify_numbers.py, onFail: { retryStep: draft, max: 1 }')
   if (scenario.wrongDraft === 'changes') yaml = replaced(yaml, 'show: [report.docx, verify]', 'show: [report.docx, verify], onReject: { retryStep: draft }')
   if (scenario.idempotent === false) yaml = replaced(yaml, /, idempotent: true/g, '')
   const workId = h.register(yaml)
+  /** 세션이 쓰는 초안. 순서대로 */
+  const drafts = { none: [FIXED], check: [WRONG, FIXED], changes: [WRONG, BROKEN, FIXED] }[scenario.wrongDraft ?? 'none']
 
   if (scenario.firstSendFails) {
     h.transport.beforeSend = () => {
@@ -105,11 +108,11 @@ export function weeklyReport(scenario: Scenario = {}) {
     let worked = false
     for (const { msg } of [...h.transport.sent]) {
       if (!received.has(msg.messageId)) {
-        const content = scenario.wrongDraft && received.size === 0 ? WRONG : FIXED
+        const content = drafts[received.size]!
         received.set(msg.messageId, { content, step: 'received' })
-        if (content === FIXED && scenario.wrongDraft) {
-          expect(msg.body).toContain(scenario.wrongDraft === 'check' ? '숫자가 맞지 않습니다' : '숫자를 고쳐 주세요')
-        }
+        // 사용자의 요청은 그 뒤에 검사가 실패해도 남는다.
+        expect(msg.body.includes('숫자를 고쳐 주세요')).toBe(scenario.wrongDraft === 'changes' && content !== WRONG)
+        expect(msg.body.includes('숫자가 맞지 않습니다')).toBe(scenario.wrongDraft !== undefined && content === FIXED)
       }
       const mine = received.get(msg.messageId)!
       if (mine.step === 'done') continue
@@ -148,7 +151,7 @@ export function weeklyReport(scenario: Scenario = {}) {
     const all = {
       none: ['collect', 'verify', 'render'],
       check: ['collect', 'verify', 'verify', 'render'],
-      changes: ['collect', 'verify', 'render', 'verify', 'render'],
+      changes: ['collect', 'verify', 'render', 'verify', 'verify', 'render'],
     }[scenario.wrongDraft ?? 'none']
     return confirmed === 'failed' ? all.slice(0, all.indexOf(needsCheckAt!)) : all
   }
@@ -160,7 +163,7 @@ export function weeklyReport(scenario: Scenario = {}) {
     }
     const draft = readFileSync(join(spec.env.HUB_OUT!, 'report.md'), 'utf8')
     if (script === 'verify') {
-      return scenario.wrongDraft === 'check' && draft === WRONG ? { exitCode: 1, tail: '숫자가 맞지 않습니다' } : { exitCode: 0 }
+      return draft === BROKEN || (scenario.wrongDraft === 'check' && draft === WRONG) ? { exitCode: 1, tail: '숫자가 맞지 않습니다' } : { exitCode: 0 }
     }
     return { exitCode: 0, outputs: { 'report.docx': `문서: ${draft}` } }
   }
@@ -286,12 +289,11 @@ export function weeklyReport(scenario: Scenario = {}) {
       expect(saved.toString('utf8')).toBe(`문서: ${FIXED}`)
       expect(rows('SELECT key FROM effects')).toHaveLength(1)
 
-      const twice = scenario.wrongDraft !== undefined
-      expect([...received.values()].map((r) => r.step)).toEqual(twice ? ['done', 'done'] : ['done'])
+      expect([...received.values()].map((r) => r.step)).toEqual(drafts.map(() => 'done'))
       const attempts = (key: string) => steps.filter((s) => s.step_key === key).length
       expect(['collect', 'draft', 'verify', 'render', 'confirm', 'publish'].map(attempts)).toEqual(
         // 검사가 실패하면 뒤 단계는 아직 시작하지 않아 새 시도를 만들지 않는다.
-        !twice ? [1, 1, 1, 1, 1, 1] : scenario.wrongDraft === 'check' ? [1, 2, 2, 1, 1, 1] : [1, 2, 2, 2, 2, 1],
+        { none: [1, 1, 1, 1, 1, 1], check: [1, 2, 2, 1, 1, 1], changes: [1, 3, 3, 2, 2, 1] }[scenario.wrongDraft ?? 'none'],
       )
     },
   }

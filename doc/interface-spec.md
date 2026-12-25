@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다. `agent` 단계의 지시와 보고를 더했다. 승인 함수, `approvals.created`, `approvals.created_at`을 더했다. 외부 반영 함수와 이벤트, `publishSource`를 더했다. 테스트용 구현과 테스트 DB 설정의 근거를 더했다.
+변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다. `agent` 단계의 지시와 보고를 더했다. 승인 함수, `approvals.created`, `approvals.created_at`을 더했다. 외부 반영 함수와 이벤트, `publishSource`를 더했다. 테스트용 구현과 테스트 DB 설정의 근거를 더했다. 지시의 수정 요청과 지난 실패를 나누고, `resumeRun`, `outputExceeded`, 이 버전이 다룰 수 없는 정의와 상태의 처리, `timeoutSec`와 `maxOutputBytes` 기본값의 근거를 더했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`)이다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
 
@@ -52,7 +52,7 @@
 | `action` | `action` (`file.publish`는 `artifact`, `target`도) | `artifact`, `target`, `onFail` |
 | `collab` | `goal` | `output`, `onFail` |
 
-- 기본값: `timeoutSec` 600, `maxOutputBytes` 10485760(10 MiB), `idempotent` false, `onFail.max` 1
+- 기본값(근거는 아래 "설정과 스크립트의 근거"): `timeoutSec` 600, `maxOutputBytes` 10485760(10 MiB), `idempotent` false, `onFail.max` 1
 - `action` 값: `file.publish`, `git.merge`, `email.send`, `http.request`, `self.deploy`, `notify`
 - `command`는 프로젝트에 등록한 명령의 이름이다. 명령 문자열은 쓸 수 없다.
 - `run`, `output`, `show`, `artifact`는 상대 경로다. 절대 경로, `..`, 빈 조각, 점이나 공백으로 끝나는 조각은 거부한다.
@@ -68,7 +68,7 @@
 - `needs`는 있는 단계만 가리키고 순환하지 않는다.
 - `retryStep`은 자신이나 선행 단계(`needs`를 따라 거슬러 올라간 단계)다.
 - `show`는 선행 단계의 산출물, 선행 단계의 id, `diff`, `review`만 쓸 수 있다.
-- `action`의 `target`은 `targets`에 있어야 한다. `artifact`는 선행 단계가 만들고, 선행 승인 단계의 `show`에 산출물 이름이나 만든 단계의 id로 있어야 한다.
+- `action`의 `target`은 `targets`에 있어야 한다. `artifact`는 선행 단계가 만들고, 선행 승인 단계의 `show`에 산출물 이름이나 만든 단계의 id로 있어야 한다. 그 항목이 실제로 같은 산출물을 가리키는지는 `publishSource`로 확인한다(같은 이름의 다른 산출물이 먼저면 거부).
 - `local_only` 업무에는 `agent`, `collab` 단계를 쓸 수 없다.
 
 ### 저장한 정의 읽기 (`usesGitWorkspace`)
@@ -86,7 +86,7 @@
 | 인터페이스 | 메서드 | 약속 |
 |---|---|---|
 | `Clock` | `now(): number` | 엔진이 시각을 받는 곳 |
-| `JobRunner` | `start(spec)`, `query(jobId)`, `kill(jobId)` | `start`는 같은 `jobId`로 두 번 불러도 한 번만 실행. `command`는 인자 배열. 세 요청은 Runner에 닿지 못했을 때만 거부하고, 응답이 없어도 제한 시간 안에 반드시 끝난다. 프로그램을 시작하지 못한 것은 `query`가 `exited`, `exitCode: null`, `outputTail`의 이유로 알린다 |
+| `JobRunner` | `start(spec)`, `query(jobId)`, `kill(jobId)` | `start`는 같은 `jobId`로 두 번 불러도 한 번만 실행. `command`는 인자 배열. 세 요청은 Runner에 닿지 못했을 때만 거부하고, 응답이 없어도 제한 시간 안에 반드시 끝난다. 프로그램을 시작하지 못한 것은 `query`가 `exited`, `exitCode: null`, `outputTail`의 이유로 알린다. `exited`의 값은 `{ exitCode, timedOut, outputExceeded, outputTail, logPath }`이고, 출력이 `maxOutputBytes`를 넘었으면 `outputExceeded: true`다 |
 | `SessionTransport` | `send(workId, msg)`, `status(workId)` | `status`는 `offline`, `connected`. `send`는 전송까지만 보장하고, 응답이 없어도 제한 시간 안에 반드시 끝난다 |
 
 상태 이름: `RunStatus`, `StepStatus`, `WorkStatus`, `MessageState`, `ApprovalState`, `EffectState`
@@ -144,9 +144,10 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | 함수 | 결과와 오류 |
 |---|---|
 | `startRun(workId, { request? })` | 실행 id. 활성 업무가 아니면 `Error`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
-| `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`), lease를 잃었으면 `LeaseLostError` |
+| `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
 | `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
-| `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Error` |
+| `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Error`. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Error` |
+| `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Error` |
 | `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Error`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
 | `artifactHash([{ name, sha256 }])` | 이름순으로 정렬한 JSON의 sha256(`approvals/approvals.ts`) |
 | `effectKey({ runId, stepKey, target, sha256 })` | 외부 반영의 고유 키. 네 값의 JSON 배열(`effects/publish.ts`) |
@@ -184,14 +185,15 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | 식별 | `run_id`, `step_id`, 실행 폴더와 그 안의 `in`, `templates`의 절대 경로 |
 | 목표 | 단계의 `goal` |
 | 이번 실행의 요청 | `startRun`의 `request` |
-| 수정 요청과 지난 실패 | `steps.feedback`. 10,000자까지. 넘으면 가운데를 뺀다 |
+| 사용자의 수정 요청 | 이 단계를 `onReject.retryStep`으로 둔 승인 단계의 아직 열린 수정 요청(`approvals.reason`). 줄이지 않는다(받을 때 10,000자까지). 승인 단계 여러 곳의 요청이 열려 있으면 `[승인 단계 id]`를 붙여 모두 적는다 |
+| 지난 실패 | `steps.feedback`. 10,000자까지. 넘으면 가운데를 뺀다 |
 | 만들 산출물 | `out/<output>`의 절대 경로. `output`이 없으면 "없음" |
 | 지난 시도의 파일 | `in/previous/<output>`의 절대 경로. 완료로 받은 산출물의 사본인지, 실패한 시도가 남긴 파일(완료로 받은 것이 아님)인지 제목에 적는다. 둘 다 없으면 뺀다 |
 | 앞 단계의 결과 | 산출물이 보관된 성공한 단계마다 id와 `out/`의 절대 경로 |
 | 업무 지침 | 실행이 시작할 때 버전의 `instructions.md` 전체 |
 | 보고 | 끝나면 `complete_step`, 할 수 없으면 `fail_step`. 외부에 반영하지 않는다 |
 
-`ack`, `completeStep`, `failStep`은 `ToolResult`를 돌려준다. `{ ok: true }` 또는 `{ ok: false, error }`이고 `error`는 한국어 이유다. 잘못된 요청에는 예외를 던지지 않으며, 거부하면 아무것도 바뀌지 않는다. lease를 잃었으면 `LeaseLostError`를 던진다. 글자가 아닌 id, 빠진 인자 같은 형식 오류의 이유는 항상 "요청의 형식이 맞지 않습니다"다. 실행이 끝났으면 이유는 "이미 끝난 실행입니다 (상태)"다. `workId`는 호출하는 쪽이 토큰으로 확인한 업무여야 한다.
+`ack`, `completeStep`, `failStep`은 `ToolResult`를 돌려준다. `{ ok: true }` 또는 `{ ok: false, error }`이고 `error`는 한국어 이유다. 잘못된 요청이나, 이 버전이 정의나 메시지 상태를 읽을 수 없는 경우에는 예외를 던지지 않으며, 거부하면 아무것도 바뀌지 않는다. lease를 잃었으면 `LeaseLostError`를 던진다. 글자가 아닌 id, 빠진 인자 같은 형식 오류의 이유는 항상 "요청의 형식이 맞지 않습니다"다. 실행이 끝났으면 이유는 "이미 끝난 실행입니다 (상태)"다. `workId`는 호출하는 쪽이 토큰으로 확인한 업무여야 한다.
 
 | 요청 | 받는다 | 거부한다 |
 |---|---|---|
@@ -215,7 +217,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `HUB_OUT` | 산출물을 쓰는 폴더. 단계의 `output`은 이 폴더 기준이며, 이 실행의 앞 단계가 만든 파일도 여기에 있다 |
 | `HUB_TEMPLATES` | 양식 사본. 양식이 없으면 빈 폴더 |
 | 성공 | 종료 코드 0. `output`이 있으면 비어 있지 않은 파일도 있어야 한다 |
-| 실패 | 그 밖의 종료 코드, `timeoutSec` 초과 |
+| 실패 | 그 밖의 종료 코드, `timeoutSec` 초과, 출력이 `maxOutputBytes`를 넘음(종료 코드가 0이어도) |
 
 - `JobSpec.env`에는 위 세 변수만 넣는다. 경로는 모두 절대 경로다.
 - 단계를 시작하기 전에 `output` 파일을 지운다. 다른 파일은 지난 시도의 것이 남아 있을 수 있다.
@@ -241,7 +243,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `work_tokens` | token_hash, work_id, kind, issued_at, revoked_at | 기본키 token_hash. → works |
 | `sessions` | work_id, session_id, status, model, context_used, last_seen_at | 기본키 work_id(업무당 1행). → works |
 | `runs` | id, work_id, version, trigger_kind, request, status, created_at(대기 순서), started_at, ended_at | → works |
-| `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(수정 요청 의견), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
+| `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(지난 실패. 수정 요청은 `approvals.reason`), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | → steps |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | → runs, steps |
 | `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }`(`damaged`는 이유 글) | → works, runs, steps(run_id, step_id는 비울 수 있음) |
@@ -280,6 +282,13 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 |---|---|---|---|
 | `maxActiveSessions: 2` (자체 결정, ARCHITECTURE.md 7장) | 여러 업무가 구독 한도를 한꺼번에 쓰지 않게 한다. 부작용은 나머지 업무의 `agent` 단계가 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | `ackTimeoutSec: 120` (자체 결정, ARCHITECTURE.md 7장) | 채널은 수신 확인을 주지 않으므로 전달되지 않은 지시를 알아낼 시간이 필요하다. 세션이 바빠 늦은 `ack`는 `unconfirmed`가 된 뒤에도 받는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+
+아래는 `script`, `check` 단계의 기본값이다(`packages/protocol/src/definition.ts`). 단계에 값을 적으면 그 값을 쓴다. 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 코드의 기본값이나 단계의 값을 고친다. 지금은 `JobSpec`으로 넘기기만 하며, 실제로 지키는 Runner는 아직 없다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `timeoutSec: 600` (자체 결정) | 멈춘 스크립트가 업무를 끝없이 막지 않게 한다. 자료 수집, 검사, 문서 변환은 10분이면 끝난다고 보고 정했다. 부작용은 더 오래 걸리는 정상 작업도 실패하는 것이며, 그런 단계에는 값을 적는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `maxOutputBytes: 10485760`(10 MiB) (자체 결정) | 되풀이해 출력하는 스크립트가 로그로 디스크를 채우지 않게 한다. 사람이 읽을 로그에는 넉넉한 크기로 정했다. 넘으면 결과를 믿지 않고 단계의 실패로 둔다. 부작용은 출력이 많은 정상 작업도 실패하는 것이며, 그런 단계에는 값을 적거나 출력을 파일로 쓴다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 
 보고의 한도(`apps/hub/src/engine/steps/agent.ts`의 `MAX_TEXT` 10,000, `MAX_OUTPUTS` 100, `MAX_OUTPUT_NAME` 1,000, 자체 결정)는 긴 보고가 DB와 다음 지시를 키워 토큰을 쓰는 것을 막는다. 부작용은 뒤쪽 내용이 빠지는 것이다. 공식 문서에 없음. 되돌리려면 값을 고친다.
 

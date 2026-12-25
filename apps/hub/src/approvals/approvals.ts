@@ -185,7 +185,7 @@ export function decideApproval(
     if (d.verdict === 'reject') transition(ctx, 'run', approval.run_id, 'cancelled', why)
     else transition(ctx, 'run', approval.run_id, 'running', { reason: d.verdict === 'approve' ? '승인' : '수정 요청' })
     if (d.verdict === 'changes' && task.step.kind === 'approval') {
-      rewindTo(ctx, task.run, task.def, task.step.onReject!.retryStep, reason!)
+      rewindTo(ctx, task.run, task.def, task.step.onReject!.retryStep, null)
     }
     return { applied: true, state }
   })

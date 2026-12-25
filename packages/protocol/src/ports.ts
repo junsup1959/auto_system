@@ -14,7 +14,15 @@ export interface JobSpec {
 export type JobReport =
   | { state: 'unknown' }
   | { state: 'running' }
-  | { state: 'exited'; exitCode: number | null; timedOut: boolean; outputTail: string; logPath: string }
+  | {
+      state: 'exited'
+      exitCode: number | null
+      timedOut: boolean
+      /** 출력이 maxOutputBytes를 넘었다. 종료 코드와 관계없이 실패다. */
+      outputExceeded: boolean
+      outputTail: string
+      logPath: string
+    }
 
 /**
  * 세 요청은 Runner에 닿지 못했을 때만 거부(reject)한다. 응답이 없어도 구현이 제한 시간을 두고 반드시 끝낸다.

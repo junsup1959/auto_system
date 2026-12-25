@@ -1,15 +1,15 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { MessageState, OutboundMessage } from '@hub/protocol'
+import type { ApprovalState, MessageState, OutboundMessage } from '@hub/protocol'
 import { resolveInside } from '../../artifacts/store.ts'
 import { appendEvent } from '../../db/events.ts'
 import { assertLease, type Ctx, writeTx } from '../../db/lease.ts'
 import type { ToolResult } from '../engine.ts'
 import type { StepRow } from '../graph.ts'
-import { transition } from '../transition.ts'
+import { isEnded, isKnownStatus, transition } from '../transition.ts'
 import {
-  type Deps, failStep, latestSteps, outputOf, outputPath, type RunRow, type Step, type StepHandler, StoreError, storeOutput,
-  type Task, UnsupportedStep,
+  type Deps, failStep, latestSteps, needsCheck, outputOf, outputPath, type RunRow, type Step, type StepHandler, StoreError,
+  storeOutput, type Task, unreadable, UnsupportedStep,
 } from './handler.ts'
 
 type AgentStep = Extract<Step, { kind: 'agent' }>
@@ -28,7 +28,9 @@ const OK: ToolResult = { ok: true }
 const NO_SESSION = '세션이 연결되어 있지 않습니다'
 const MALFORMED = '요청의 형식이 맞지 않습니다'
 
-/** 세션이 보낸 글과 지시에 넣는 의견의 한도 (자체 결정) */
+const unknownMessage = (state: string): string => `이 버전이 모르는 메시지 상태입니다: ${state}`
+
+/** 세션이 보낸 글과 지시에 넣는 지난 실패의 한도 (자체 결정) */
 const MAX_TEXT = 10_000
 const MAX_OUTPUTS = 100
 const MAX_OUTPUT_NAME = 1_000
@@ -60,10 +62,15 @@ export const agentHandler: StepHandler = {
     return true
   },
 
-  async resume(deps, { run, row }) {
+  async resume(deps, task) {
     const { ctx, limits } = deps
+    const { run, row } = task
     const message = findMessage(ctx, row.id)
     if (!message) throw new Error(`지시가 없는 agent 단계입니다: ${row.id}`)
+    if (!isKnownStatus('message', message.state)) {
+      writeTx(ctx, () => needsCheck(ctx, task, unknownMessage(message.state)))
+      return true
+    }
     if (message.state === 'sent' && ctx.clock.now() - message.sent_at! >= limits.ackTimeoutSec * 1000) {
       writeTx(ctx, () => transition(ctx, 'message', message.id, 'unconfirmed', { reason: `${limits.ackTimeoutSec}초 안에 ack가 없습니다` }))
     }
@@ -126,6 +133,8 @@ function mayReceive({ db }: Ctx, stepId: string): boolean {
 function findMessage({ db }: Ctx, id: string): MessageRow | undefined {
   return db.prepare(`SELECT * FROM messages WHERE id = ? AND direction = 'out'`).get(id) as MessageRow | undefined
 }
+
+export const hasMessage = (ctx: Ctx, stepId: string): boolean => findMessage(ctx, stepId) !== undefined
 
 /** sent로 저장한 뒤에 부른다. 실패해도 나갔을 수 있으므로 기록만 하고 다시 보내지 않는다. */
 async function send({ ctx, transport }: Deps, m: MessageRow): Promise<void> {
@@ -191,7 +200,25 @@ function instructed({ db }: Ctx, runId: string, stepKey: string, attempt: number
     .get(runId, stepKey, attempt) !== undefined
 }
 
-function instruction({ ctx, works }: Deps, { run, def, step, row, dir }: Task, files: Extract<Files, { ok: true }>): string {
+/**
+ * 이 단계에 온 수정 요청 가운데 아직 열린 것. 요청한 승인 단계가 승인되거나 새로 요청할 때까지 열려 있다.
+ * 승인 기록에서 바로 읽으므로 어느 단계의 실패로 되돌아왔든, 도중에 꺼졌든 잃지 않는다.
+ */
+function openRequests({ db }: Ctx, { run, def, step }: Task): string {
+  const decided = db.prepare(
+    `SELECT a.state, a.reason FROM approvals a JOIN steps s ON s.id = a.step_id
+     WHERE s.run_id = ? AND s.step_key = ? AND a.state IN ('approved', 'changes_requested') ORDER BY s.attempt DESC LIMIT 1`,
+  )
+  const open = def.steps.flatMap((s) => {
+    if (s.kind !== 'approval' || s.onReject?.retryStep !== step.id) return []
+    const last = decided.get(run.id, s.id) as { state: ApprovalState; reason: string } | undefined
+    return last?.state === 'changes_requested' ? [{ from: s.id, reason: last.reason }] : []
+  })
+  return open.map(({ from, reason }) => (open.length > 1 ? `[${from}]\n${reason}` : reason)).join('\n\n')
+}
+
+function instruction({ ctx, works }: Deps, task: Task, files: Extract<Files, { ok: true }>): string {
+  const { run, def, step, row, dir } = task
   const { goal } = agentStep(step)
   const { request } = ctx.db.prepare('SELECT request FROM runs WHERE id = ?').get(run.id) as { request: string | null }
   const { feedback } = ctx.db.prepare('SELECT feedback FROM steps WHERE id = ?').get(row.id) as { feedback: string | null }
@@ -207,7 +234,9 @@ function instruction({ ctx, works }: Deps, { run, def, step, row, dir }: Task, f
   const sections: [string, string | null | undefined][] = [
     ['목표', goal],
     ['이번 실행의 요청', request],
-    ['수정 요청과 지난 실패', feedback && cutMiddle(feedback, MAX_TEXT)],
+    // 요청은 받을 때 길이를 확인했으므로 줄이지 않는다.
+    ['사용자의 수정 요청', openRequests(ctx, task)],
+    ['지난 실패', feedback && cutMiddle(feedback, MAX_TEXT)],
     ['만들 산출물', files.output ?? '없음'],
     [
       files.previous?.from === 'left' ? '실패한 시도가 남긴 파일 (완료로 받은 것이 아님, 참고용)' : '지난번에 완료로 받은 산출물 (참고용 사본)',
@@ -267,7 +296,7 @@ function capOutputs(outputs: string[]): string[] {
 }
 
 const ended = (status: string): string | undefined =>
-  status === 'succeeded' || status === 'failed' || status === 'cancelled' ? `이미 끝난 실행입니다 (${status})` : undefined
+  isEnded(status) ? `이미 끝난 실행입니다 (${status})` : undefined
 
 /** 잘못된 요청은 던지지 않고 이유를 돌려준다. lease를 잃은 것과 DB 오류는 던진다. */
 function answer(ctx: Ctx, work: () => void): ToolResult {
@@ -277,6 +306,8 @@ function answer(ctx: Ctx, work: () => void): ToolResult {
   } catch (error) {
     // 파일 오류는 세션이 고치고 다시 보고할 수 있다.
     if (error instanceof Refused || error instanceof StoreError) return { ok: false, error: error.message }
+    const reason = unreadable(error)
+    if (reason !== undefined) return { ok: false, error: reason }
     throw error
   }
 }
@@ -341,6 +372,7 @@ export function acceptReport(
     }
     const message = findMessage(ctx, stepId)
     if (!message || message.state === 'queued') throw new Refused(`아직 보내지 않은 지시입니다: ${stepId}`)
+    if (!isKnownStatus('message', message.state)) throw new Refused(unknownMessage(message.state))
 
     if (status === 'waiting_session') transition(ctx, 'run', runId, 'running', { reason: '세션이 보고했습니다' })
     const task = loadTask(runId, row)

@@ -46,7 +46,7 @@ test('스크립트가 순서대로 돌고 산출물이 보관된다', async () =
   await done(0, { 'a.txt': '가' }, { tail: '끝' })
   const { id, status, result } = h.stepRow('a')
   expect(status).toBe('succeeded')
-  expect(JSON.parse(result!)).toEqual({ exitCode: 0, timedOut: false, outputTail: '끝' })
+  expect(JSON.parse(result!)).toEqual({ exitCode: 0, timedOut: false, outputExceeded: false, outputTail: '끝' })
   expect(artifacts()).toMatchObject([{ step_id: id, sha256: createHash('sha256').update('가').digest('hex') }])
   expect(readFileSync(artifacts()[0]!.path, 'utf8')).toBe('가')
   expect(jobRow(id)).toMatchObject({ state: 'exited', exit_code: 0, log_path: `C:/logs/${id}.log` })
@@ -380,6 +380,32 @@ test.each([
   expect(h.runner.started).toHaveLength(0)
 })
 
+test.each(['desktop.ini', 'THUMBS.DB', '~$보고서.docx'])('입력 폴더에 %s만 있으면 빈 폴더로 본다', async (name) => {
+  const source = join(h.tmp, '일지')
+  mkdirSync(join(source, '안쪽'), { recursive: true })
+  writeFileSync(join(source, name), '1')
+  writeFileSync(join(source, '안쪽', name), '1')
+  const run = h.start(work(['id: a, kind: script, run: a.py'], input(source)))
+  await h.tick()
+  expect([h.run(), runReason(run)]).toEqual(['failed', expect.stringContaining(source)])
+
+  // 다른 파일이 있으면 함께 복사한다.
+  writeFileSync(join(source, '월요일.txt'), '1')
+  h.startRun('w')
+  await h.tick()
+  expect(h.run()).toBe('running')
+  expect(readdirSync(join(h.runDir('w'), 'in', 'logs')).sort()).toEqual([name, '안쪽', '월요일.txt'].sort())
+})
+
+test('출력이 한도를 넘었으면 종료 코드가 0이어도 실패다', async () => {
+  const run = h.start(work([`${A}, maxOutputBytes: 2048`]))
+  await h.tick()
+  await done(0, { 'a.txt': '1' }, { outputExceeded: true, tail: '끝부분' })
+  expect([h.run(), h.step('a'), artifacts()]).toEqual(['failed', 'failed', []])
+  expect(runReason(run)).toContain('출력이 한도(2048바이트)를 넘었습니다')
+  expect(JSON.parse(h.stepRow('a').result!)).toEqual({ exitCode: 0, timedOut: false, outputExceeded: true, outputTail: '끝부분' })
+})
+
 test('취소하면 작업을 죽이고, 늦게 온 결과로 되살아나지 않는다', async () => {
   const run = h.start(scriptOnly)
   await h.tick()
@@ -487,19 +513,31 @@ test('needs_check를 실패로 확정하면 onFail 없이 실행이 끝난다', 
   expect([h.run(), h.step('a'), h.attempts('a')]).toEqual(['failed', 'failed', 1])
 })
 
-test('처리기가 없는 단계는 오류를 던지고, 다른 실행은 계속한다', async () => {
+test('처리기가 없는 단계는 시작하지 않고 확인으로 넘기며, 다른 실행은 계속한다', async () => {
   const stuck = h.start(work(['id: a, kind: collab, goal: g', 'id: b, kind: script, run: b.py']).replace('collab', 'script').replace('goal: g', 'run: a.py'))
   // 새 버전의 Hub가 저장한 정의를 흉내 낸다.
   h.db.prepare('UPDATE work_versions SET definition = ?').run(work(['id: a, kind: collab, goal: g', 'id: b, kind: script, run: b.py']))
   const command = h.start(work(['id: a, kind: check, run: a.py'], '', 'w2'))
   h.db.prepare("UPDATE work_versions SET definition = ? WHERE work_id = 'w2'").run(work(['id: a, kind: check, command: test'], '', 'w2'))
   const fine = h.start(work(['id: a, kind: script, run: a.py'], '', 'w3'))
-  const error = await h.tick().catch((e: unknown) => e)
-  expect(error).toBeInstanceOf(AggregateError)
-  expect((error as AggregateError).errors.map(String)).toEqual([expect.stringContaining('collab'), expect.stringContaining('command')])
+  await h.tick()
+  expect([h.run(stuck), h.run(command)]).toEqual(['needs_check', 'needs_check'])
+  expect([runReason(stuck), runReason(command)]).toEqual([expect.stringContaining('collab'), expect.stringContaining('command')])
   expect([h.step('a', stuck), h.step('b', stuck), h.step('a', command)]).toEqual(['pending', 'pending', 'pending'])
   expect(h.run(fine)).toBe('running')
   expect(h.runner.started).toHaveLength(1)
+})
+
+test('진행하지 못한 실행이 여러 건이면 오류를 모두 알리고, 다른 실행은 계속한다', async () => {
+  for (const id of ['w', 'w2']) {
+    const run = h.start(work(['id: a, kind: script, run: a.py'], '', id))
+    h.db.prepare("UPDATE steps SET step_key = 'x' WHERE run_id = ?").run(run)
+  }
+  const fine = h.start(work(['id: a, kind: script, run: a.py'], '', 'w3'))
+  const error = await h.tick().catch((e: unknown) => e)
+  expect(error).toBeInstanceOf(AggregateError)
+  expect((error as AggregateError).errors).toHaveLength(2)
+  expect(h.run(fine)).toBe('running')
 })
 
 test('모르는 상태를 만난 실행은 needs_check로 바꾼다', async () => {
@@ -646,19 +684,18 @@ test('연결이 돌아온 뒤 다시 끊기면 새로 기록한다', async () =>
 })
 
 test('여러 번 돌아도 막힌 실행은 한 번만 알리고, 그사이 풀린 실행은 알리지 않는다', async () => {
-  const text = work(['id: a, kind: script, run: a.py'])
-  const collab = work(['id: a, kind: collab, goal: g'])
-  const define = (definition: string) => h.db.prepare("UPDATE work_versions SET definition = ? WHERE work_id = 'w'").run(definition)
-  const run = h.start(text)
-  define(collab)
+  // 저장된 단계와 정의가 어긋난 것은 버전 차이가 아니라 버그다.
+  const rename = (key: string) => h.db.prepare("UPDATE steps SET step_key = ? WHERE run_id = ?").run(key, run)
+  const run = h.start(work(['id: a, kind: script, run: a.py']))
+  rename('x')
   // 두 번째 업무의 요청이 나갈 때는 첫 업무를 이미 본 뒤다.
   h.start(work(['id: a, kind: script, run: a.py'], '', 'w2'))
   const again = (then: () => void) => {
     h.runner.beforeReply = () => { h.runner.beforeReply = undefined; then(); void h.tick().catch(() => {}) }
   }
   again(() => {})
-  await expect(h.tick()).rejects.toThrow('collab')
-  again(() => define(text))
+  await expect(h.tick()).rejects.toThrow('진행할 단계를 찾을 수 없습니다')
+  again(() => rename('a'))
   await h.tick()
   expect(h.run(run)).toBe('running')
 })

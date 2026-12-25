@@ -4,9 +4,10 @@ import type { RunStatus, WorkDefinition, WorkStatus } from '@hub/protocol'
 import { resolveInside } from '../../artifacts/store.ts'
 import { appendEvent } from '../../db/events.ts'
 import type { Ctx } from '../../db/lease.ts'
+import { InvalidDefinition } from '../../works/works.ts'
 import type { EngineDeps } from '../engine.ts'
 import { rewind, type StepRow } from '../graph.ts'
-import { transition } from '../transition.ts'
+import { isKnownStatus, transition } from '../transition.ts'
 
 export type Deps = Required<EngineDeps>
 export type Step = WorkDefinition['steps'][number]
@@ -40,8 +41,11 @@ export interface StepHandler {
   start(deps: Deps, task: Task): Promise<boolean>
   /** running이나 waiting인 단계를 이어 간다. 다시 시작한 뒤에도 여기로 온다. */
   resume(deps: Deps, task: Task): Promise<boolean>
-  /** 사용자가 needs_check를 확정할 때 단계에 딸린 기록도 맞춘다. 단계 결과에 더할 record나 확정할 수 없는 이유를 돌려준다. writeTx 안에서 부른다. */
-  resolve?(deps: Deps, task: Task, outcome: 'succeeded' | 'failed'): { problem: string } | { record?: object }
+  /**
+   * 사용자가 needs_check를 확정할 때 단계에 딸린 기록도 맞춘다. 단계 결과에 더할 record나 확정할 수 없는 이유를 돌려준다. writeTx 안에서 부른다.
+   * 정의를 읽을 수 없으면 task가 없다. 이때는 failed만 온다.
+   */
+  resolve?(deps: Deps, at: Pick<Task, 'run' | 'row'>, task: Task | undefined, outcome: 'succeeded' | 'failed'): { problem: string } | { record?: object }
 }
 
 export class UnsupportedStep extends Error {
@@ -49,6 +53,12 @@ export class UnsupportedStep extends Error {
     super(`아직 처리할 수 없는 단계입니다: ${stepId} (${what})`)
     this.name = 'UnsupportedStep'
   }
+}
+
+/** 새 버전이 남긴 정의나 단계를 이 버전이 다룰 수 없다는 오류면 그 이유(16.4). 다른 오류는 버그이므로 undefined다. */
+export function unreadable(error: unknown): string | undefined {
+  if (!(error instanceof InvalidDefinition || error instanceof UnsupportedStep)) return undefined
+  return `이 버전이 처리할 수 없습니다. ${error.message}`
 }
 
 export function unchanged({ db }: Ctx, { run, row }: Task): boolean {
@@ -128,8 +138,8 @@ export function failStep(ctx: Ctx, { run, def, step, row }: Task, reason: string
   rewindTo(ctx, run, def, rule.retryStep, feedback)
 }
 
-/** retryStep과 그 뒤 단계의 새 시도를 넣는다. writeTx 안에서 부른다. */
-export function rewindTo(ctx: Ctx, run: RunRow, def: WorkDefinition, retryStep: string, feedback: string): void {
+/** retryStep과 그 뒤 단계의 새 시도를 넣는다. feedback은 지난 실패다. 수정 요청은 approvals에 남아 있으므로 넣지 않는다. writeTx 안에서 부른다. */
+export function rewindTo(ctx: Ctx, run: RunRow, def: WorkDefinition, retryStep: string, feedback: string | null): void {
   const latest = latestSteps(ctx, run.id)
   const steps = rewind(def, latest, retryStep)
   for (const key of steps) {
@@ -143,8 +153,12 @@ export function rewindTo(ctx: Ctx, run: RunRow, def: WorkDefinition, retryStep: 
   )
 }
 
-/** 결과를 알 수 없는 단계와 실행을 사용자 확인으로 넘긴다. writeTx 안에서 부른다. */
+/** 결과를 알 수 없거나 이 버전이 다룰 수 없는 단계와 실행을 사용자 확인으로 넘긴다. writeTx 안에서 부른다. */
 export function needsCheck(ctx: Ctx, { run, row }: Pick<Task, 'run'> & { row?: StepRow }, reason: string): void {
   if (row) transition(ctx, 'step', row.id, 'needs_check', { reason })
+  // 기다리던 실행(queued, waiting_session 등)은 running을 거쳐야 needs_check로 갈 수 있다.
+  if (isKnownStatus('run', run.status) && run.status !== 'running' && run.status !== 'waiting_approval') {
+    transition(ctx, 'run', run.id, 'running', { reason })
+  }
   transition(ctx, 'run', run.id, 'needs_check', { reason })
 }

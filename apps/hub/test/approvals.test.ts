@@ -3,7 +3,6 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import { artifactHash, type Decision, type Verdict } from '../src/approvals/approvals.ts'
-import { UnsupportedStep } from '../src/engine/steps/handler.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
 let h: Hub
@@ -78,7 +77,7 @@ test('산출물이 없는 단계는 키를 정렬한 결과의 해시로, 산출
   await draft()
   h.runner.finish(0, {}, { tail: '통과' })
   await h.tick()
-  const sorted = '{"exitCode":0,"outputTail":"통과","timedOut":false}'
+  const sorted = '{"exitCode":0,"outputExceeded":false,"outputTail":"통과","timedOut":false}'
   expect(shown().map(({ name, sha256 }) => ({ name, sha256 }))).toEqual([
     { name: 'draft', sha256: sha('보고서') },
     { name: 'v', sha256: sha(sorted) },
@@ -262,15 +261,16 @@ test('승인 단계는 사용자가 성공으로 확정할 수 없다', async ()
   expect(states()).toEqual(['invalidated'])
 })
 
-test.each(['diff', 'review'])('show의 %s는 켤 수 없고, 만나면 오류다', async (item) => {
+test.each(['diff', 'review'])('show의 %s는 켤 수 없고, 만나면 확인으로 넘긴다', async (item) => {
   const yaml = work([DRAFT, confirm(`show: [report.md, ${item}]`)])
   const { workId } = h.works.create(yaml, {})
   expect(h.works.activate(workId).map((p) => p.path)).toEqual(['steps.1.show.1'])
 
   h.db.prepare('UPDATE works SET status = ?').run('active')
   h.startRun(workId)
-  await expect(draft()).rejects.toThrow(UnsupportedStep)
-  expect([approvals(), h.step('confirm'), h.run()]).toEqual([[], 'pending', 'running'])
+  await draft()
+  expect([approvals(), h.step('confirm'), h.run()]).toEqual([[], 'pending', 'needs_check'])
+  expect(h.events('run.status').at(-1).reason).toContain(`show: ${item}`)
 })
 
 test('뒤 단계의 id와 같은 diff, review는 보여 줄 내용이 아니다', async () => {
@@ -282,8 +282,8 @@ test('뒤 단계의 id와 같은 diff, review는 보여 줄 내용이 아니다'
 
   h.db.prepare('UPDATE works SET status = ?').run('active')
   h.startRun(workId)
-  await expect(draft()).rejects.toThrow(UnsupportedStep)
-  expect([approvals(), h.step('confirm')]).toEqual([[], 'pending'])
+  await draft()
+  expect([approvals(), h.step('confirm'), h.run()]).toEqual([[], 'pending', 'needs_check'])
 })
 
 test('show의 이름이 뒤 단계의 산출물과 같아도 앞 단계를 보여 준다', async () => {
@@ -293,7 +293,7 @@ test('show의 이름이 뒤 단계의 산출물과 같아도 앞 단계를 보�
   await h.tick()
   h.runner.finish(0, {}, { tail: '통과' })
   await h.tick()
-  expect(shown()).toEqual([{ name: 'v', sha256: sha('{"exitCode":0,"outputTail":"통과","timedOut":false}') }])
+  expect(shown()).toEqual([{ name: 'v', sha256: sha('{"exitCode":0,"outputExceeded":false,"outputTail":"통과","timedOut":false}') }])
 })
 
 test('성공하지 않은 단계는 보여 주지 않는다', async () => {
@@ -350,6 +350,14 @@ test('승인 단계의 상태를 모르면 실패로 확정할 수 있다', asyn
   expect([...statuses(), ...states()]).toEqual(['needs_check', 'needs_check', 'invalidated'])
   h.engine.resolveStep(h.stepRow('confirm').id, 'failed')
   expect(h.run()).toBe('failed')
+})
+
+test('승인 단계의 상태를 몰랐어도 이어 가면 새 승인을 만든다', async () => {
+  await unknownStatus('confirm')
+  h.engine.resumeRun(h.stepRow('confirm').run_id)
+  await h.tick()
+  expect([...statuses(), ...states()]).toEqual(['waiting_approval', 'waiting', 'invalidated', 'pending'])
+  expect(decide('approve').applied).toBe(true)
 })
 
 test('pending 승인 없이 waiting_approval이면 새 승인을 만든다', async () => {

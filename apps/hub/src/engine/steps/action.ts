@@ -1,7 +1,7 @@
 import { type ApprovalState, publishSource } from '@hub/protocol'
 import { artifactHash, type Shown } from '../../approvals/approvals.ts'
 import { type Ctx, writeTx } from '../../db/lease.ts'
-import { confirmEffect, effectKey, publishFile } from '../../effects/publish.ts'
+import { confirmEffect, effectKey, openEffect, publishFile } from '../../effects/publish.ts'
 import { transition } from '../transition.ts'
 import {
   type Deps, failStep, latestSteps, needsCheck, type Step, type StepHandler, type Task, unchanged, UnsupportedStep,
@@ -42,15 +42,17 @@ export const actionHandler: StepHandler = {
     return true
   },
 
-  resolve({ ctx }: Deps, task, outcome) {
-    const { run, step } = task
-    const file = producedFile(ctx, task)
-    const key =
-      file && step.kind === 'action' && step.target !== undefined
-        ? effectKey({ runId: run.id, stepKey: step.id, target: step.target, sha256: file.sha256 })
-        : undefined
-    return confirmEffect(ctx, key, outcome)
+  resolve({ ctx }: Deps, { run, row }, task, outcome) {
+    return confirmEffect(ctx, task ? currentKey(ctx, task) : openEffect(ctx, run.id, row.stepKey), outcome)
   },
+}
+
+/** 지금 산출물을 저장할 때 쓰는 키. file.publish가 아니면 없다. */
+function currentKey(ctx: Ctx, task: Task): string | undefined {
+  const { run, step } = task
+  if (step.kind !== 'action' || step.action !== 'file.publish' || step.target === undefined) return undefined
+  const file = producedFile(ctx, task)
+  return file && effectKey({ runId: run.id, stepKey: step.id, target: step.target, sha256: file.sha256 })
 }
 
 function publishStep(step: Step): PublishStep {

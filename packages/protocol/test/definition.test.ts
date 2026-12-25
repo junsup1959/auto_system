@@ -49,6 +49,7 @@ test.each<[string, (d: any) => void, string]>([
   ['산출물 없는 file.publish', (d) => { delete d.steps[5].artifact }, 'steps.5.artifact'],
   ['만들지 않는 산출물', (d) => { d.steps[5].artifact = 'x.docx' }, 'steps.5.artifact'],
   ['승인에서 보여 주지 않은 산출물 반영', (d) => { d.steps[4].show = ['verify'] }, 'steps.5.artifact'],
+  ['만든 단계의 id로 보여 줬지만 그 이름의 다른 산출물이 보이는 반영', (d) => { d.steps[0].output = 'render'; d.steps[4].show = ['render'] }, 'steps.5.artifact'],
   ['승인 없이 산출물 반영', (d) => { d.steps[5].needs = ['render'] }, 'steps.5.artifact'],
   ['보여 줄 것이 없는 이름', (d) => { d.steps[4].show = ['report.docx', 'nothing'] }, 'steps.4.show.1'],
   ['뒤 단계를 보여 주기', (d) => { d.steps[4].show = ['report.docx', 'publish'] }, 'steps.4.show.1'],
@@ -132,11 +133,11 @@ test('반영할 산출물은 승인에서 산출물 이름이나 그 단계의 i
   for (const show of ['diff', 'draft']) expect(activationProblems(ok(publishing(show)))).toEqual([])
 })
 
-test('승인이 같은 산출물을 보여 주지 않는 file.publish는 활성화 문제다', () => {
+test('승인이 같은 산출물을 보여 주지 않는 file.publish는 받지 않는다', () => {
   // 승인이 draft 뒤에 있지 않아 diff는 산출물이 아니라 기본 이름을 뜻한다.
   const other = { id: 'other', kind: 'check', run: 'o.py' }
-  const def = ok(publishing('diff', [other], ['c', 'draft']))
-  expect(activationProblems(def).map((p) => p.path)).toEqual(['steps.2.show.0', 'steps.3.artifact'])
+  const r = parseDefinition(publishing('diff', [other], ['c', 'draft']))
+  expect(r.ok ? [] : r.problems.map((p) => p.path)).toEqual(['steps.3.artifact'])
 })
 
 test('collab 단계는 활성화 문제다', () => {

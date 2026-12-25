@@ -9,7 +9,7 @@ import {
 import { type ArtifactStore, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, writeTx } from '../db/lease.ts'
-import { transition } from '../engine/transition.ts'
+import { ENDED_SQL, transition } from '../engine/transition.ts'
 import { commitAll } from './git.ts'
 
 export interface WorkFiles {
@@ -259,7 +259,7 @@ export class Works {
       if (to === 'archived') {
         // 모르는 상태도 진행 중으로 본다.
         const open = db
-          .prepare(`SELECT 1 FROM runs WHERE work_id = ? AND status NOT IN ('succeeded', 'failed', 'cancelled')`)
+          .prepare(`SELECT 1 FROM runs WHERE work_id = ? AND status NOT IN ${ENDED_SQL}`)
           .get(workId)
         if (open) throw new Error(`진행 중인 실행이 있어 보관할 수 없습니다: ${workId}`)
       }

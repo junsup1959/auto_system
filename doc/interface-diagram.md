@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. Hub의 모듈과 `@hub/protocol`, 저장소와 폴더의 연결, 업무 실행 순서, 다시 시작한 뒤의 순서를 그렸다.
+변경 요약: 새 문서. Hub의 모듈과 `@hub/protocol`, 저장소와 폴더의 연결, 업무 실행 순서, 다시 시작한 뒤의 순서를 그렸다. `resumeRun`과 `handler`에서 `works`로 가는 선을 더했다.
 
 지금은 라이브러리만 있다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -21,7 +21,7 @@ flowchart TB
 
   subgraph hub["apps/hub (@hub/hub)"]
     works["works/works.ts, git.ts<br/>업무 저장, 상태, 영구 삭제"]
-    engine["engine/engine.ts<br/>startRun, tick, cancelRun, resolveStep"]
+    engine["engine/engine.ts<br/>startRun, tick, cancelRun, resolveStep, resumeRun"]
     prepare["engine/prepare.ts<br/>실행 폴더 준비"]
     graphs["engine/graph.ts<br/>다음 단계, 되돌아갈 단계"]
     job["steps/job.ts<br/>script, check"]
@@ -54,7 +54,7 @@ flowchart TB
   engine --> works & graphs & handler & transition & db & definition
   job & agent & approval & action --> handler
   job & agent & approval & action --> transition & db
-  handler --> graphs & store & transition & db
+  handler --> graphs & store & transition & db & works
   prepare --> store & transition & db
   works --> store & transition & db & definition
   action --> approval & definition
@@ -182,7 +182,7 @@ sequenceDiagram
       hub->>runner: 같은 jobId로 start
     else unknown이고 되풀이할 수 없음
       hub->>db: 단계와 실행 needs_check
-      user->>hub: resolveStep(succeeded 또는 failed)
+      user->>hub: resolveStep(succeeded 또는 failed)이나 resumeRun
     end
   else 메시지가 queued
     hub->>db: 메시지 sent

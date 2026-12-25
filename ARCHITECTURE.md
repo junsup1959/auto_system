@@ -828,21 +828,21 @@ sequenceDiagram
 | `merge_requests` | id, project_id, run_id, collab_id, branch, head_sha, approved_sha, reviewer_work_id, state, merged_sha |
 | `merge_records` | number(고유), project_id, merge_id, title, purpose, summary, files, base_sha, approved_sha, merged_sha, policy, reviewer, approver, approved_at, test_command, test_result, log_path, log_sha256, state, reverts |
 | `merge_reviews` | id, merge_id, sha, reviewer, verdict, findings, created_at |
-| `works` | id, project_id, type, lifetime, name, status(`draft`/`active`/`paused`/`archived`/`trashed`), trashed_at, trashed_from, restart_required, automation_level, priority, data_policy, current_version |
+| `works` | id, project_id, type, lifetime, name, status(`draft`/`active`/`paused`/`archived`/`trashed`), trashed_at, trashed_from, purged_at, restart_required, automation_level, priority, data_policy, current_version |
 | `work_versions` | work_id, version, definition, files_hash, approved_at |
 | `work_tokens` | work_id, kind(`bridge`/`hook`), token_hash, issued_at, revoked_at |
 | `sessions` | work_id, session_id, status, model, context_used, last_seen_at |
 | `triggers` | id, work_id, kind, config, enabled, next_run_at |
 | `trigger_events` | id, trigger_id, dedupe_key, run_id |
-| `runs` | id, work_id, version, trigger_kind, request, status, started_at, ended_at |
-| `steps` | id, run_id, step_key, kind, status, attempt, result, started_at, ended_at |
+| `runs` | id, work_id, version, trigger_kind, request, status, created_at, started_at, ended_at |
+| `steps` | id, run_id, step_key, kind, status, attempt, result, feedback, started_at, ended_at |
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at (Runner가 실행한 프로세스) |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version |
 | `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via(`web`/`discord`/`bridge`), decided_at, created_at |
-| `effects` | key(고유), run_id, action, target, state, result |
+| `effects` | key(고유), run_id, action, target, state, result, planned_path, updated_at |
 | `auto_rules` | work_id, action, target, enabled, approved_streak |
 | `subagent_runs` | id, run_id, agent_id, agent_type, status, started_at, ended_at |
-| `messages` | id, work_id, run_id, direction, body, state |
+| `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at |
 | `collabs`, `collab_works`, `contracts` | 공동 목표, 참여 업무, 약속 버전 |
 | `threads`, `thread_messages`, `project_links` | 업무 간 대화, 프로젝트 연결 |
 | `deployments` | id, version, commit_sha, merge_numbers, approver, state, checks, started_at, ended_at, rolled_back_reason |
@@ -850,7 +850,8 @@ sequenceDiagram
 | `discord_links` | work_id, mode(`shared`/`dedicated`), bot_id, thread_id, detail_level |
 | `notifications` | id, event_seq, kind, discord_message_id, state, attempts |
 | `events` | seq(자동 증가), type, work_id, run_id, payload, created_at |
-| `users`, `auth_sessions` | 로그인 |
+| `users` | id, name, password_hash, created_at (로그인) |
+| `auth_sessions` | id, user_id, secret_hash, created_at, expires_at, revoked_at (로그인) |
 
 `events`는 추가만 한다. 화면 갱신과 감사 기록의 기준이다.
 

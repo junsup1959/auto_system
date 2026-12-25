@@ -94,7 +94,12 @@ interface Row {
   trashed_from?: string | null
 }
 
-const TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
+/** 끝난 실행의 상태. 단계도 같은 이름으로 끝난다. */
+export const ENDED = ['succeeded', 'failed', 'cancelled'] as const satisfies readonly (RunStatus & StepStatus)[]
+/** SQL의 IN 뒤에 쓰는 ENDED */
+export const ENDED_SQL = `(${ENDED.map((s) => `'${s}'`).join(', ')})`
+
+export const isEnded = (status: string): boolean => (ENDED as readonly string[]).includes(status)
 
 function isAllowed(kind: Kind, row: Row, to: string): boolean {
   const table: Record<string, readonly string[]> = TABLE[kind]
@@ -132,7 +137,7 @@ export function transition(
       const table = kind === 'run' ? 'runs' : 'steps'
       db.prepare(`UPDATE ${table} SET status = ? WHERE id = ?`).run(to, id)
       if (to === 'running') db.prepare(`UPDATE ${table} SET started_at = COALESCE(started_at, ?) WHERE id = ?`).run(now, id)
-      if (TERMINAL.has(to)) db.prepare(`UPDATE ${table} SET ended_at = ? WHERE id = ?`).run(now, id)
+      if (isEnded(to)) db.prepare(`UPDATE ${table} SET ended_at = ? WHERE id = ?`).run(now, id)
     } else if (kind === 'work') {
       db.prepare('UPDATE works SET status = ? WHERE id = ?').run(to, id)
       if (to === 'trashed') db.prepare('UPDATE works SET trashed_at = ?, trashed_from = ? WHERE id = ?').run(now, from, id)
@@ -161,7 +166,7 @@ export function transition(
     const ended = `실행이 끝났습니다 (${to})`
     if (to === 'failed' || to === 'cancelled') {
       const steps = db
-        .prepare(`SELECT id, status FROM steps WHERE run_id = ? AND status NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY rowid`)
+        .prepare(`SELECT id, status FROM steps WHERE run_id = ? AND status NOT IN ${ENDED_SQL} ORDER BY rowid`)
         .all(id) as { id: string; status: string }[]
       for (const step of steps) {
         const reason = why.reason ?? ended

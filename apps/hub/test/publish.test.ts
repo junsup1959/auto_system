@@ -5,7 +5,6 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { LeaseLostError } from '../src/db/lease.ts'
 import { effectKey, nextVersionName, publishFile } from '../src/effects/publish.ts'
-import { UnsupportedStep } from '../src/engine/steps/handler.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
 type Copy = (source: string, path: string, mode: number) => Promise<void>
@@ -452,11 +451,64 @@ test('일시정지한 동안에는 저장을 시작하지 않는다', async () =
   expect([h.step('publish'), saved()]).toEqual(['pending', {}])
 })
 
-test('file.publish가 아닌 동작은 오류이고 아무것도 바꾸지 않는다', async () => {
+test('file.publish가 아닌 동작은 시작하지 않고 확인으로 넘긴다', async () => {
   await approved()
   h.db.prepare("UPDATE work_versions SET definition = replace(definition, 'file.publish', 'email.send')").run()
-  await expect(h.tick()).rejects.toThrow(UnsupportedStep)
-  expect(states()).toEqual(['running', 'pending'])
+  await h.tick()
+  expect(states()).toEqual(['needs_check', 'pending'])
+  expect(h.events('run.status').at(-1).reason).toContain('email.send')
+})
+
+/** 새 버전의 Hub가 남긴 메일 발송 기록. 파일 경로가 없고 key와 result의 형식도 모른다. */
+const addMail = (runId: string, state: string) =>
+  h.db.prepare("INSERT INTO effects (key, run_id, action, target, state, result) VALUES (?, ?, 'email.send', 'boss', ?, '모르는 형식')")
+    .run(`mail ${runId} ${state}`, runId, state)
+
+test('확인을 기다리거나 보내던 메일이 있어도 파일 저장을 막지 않는다', async () => {
+  const run = await approved()
+  addMail(run, 'needs_check')
+  addMail(run, 'planned')
+  await h.tick()
+  expect([h.run(), saved()]).toEqual(['succeeded', { 'report.md': '보고서' }])
+})
+
+test('경로를 정하지 않은 저장 기록은 이름을 차지하지 않는다', async () => {
+  const run = await approved()
+  h.db.prepare("INSERT INTO effects (key, run_id, action, target, state, result) VALUES ('x', ?, 'file.publish', 'reports', 'needs_check', '{}')").run(run)
+  await h.tick()
+  expect([h.run(), saved()]).toEqual(['succeeded', { 'report.md': '보고서' }])
+})
+
+test('끝난 실행에 남은 메일 기록은 건드리지 않는다', async () => {
+  const run = await approved()
+  await h.engine.cancelRun(run, '그만')
+  addMail(run, 'planned')
+  await h.tick()
+  expect(effects()).toMatchObject([{ action: 'email.send', state: 'planned', result: '모르는 형식' }])
+})
+
+test('정의를 읽을 수 없어도 실패로 확정하면 반영 기록이 따라간다', async () => {
+  const run = await approved()
+  addMail(run, 'needs_check')
+  await crashAt(async () => {})
+  h.db.prepare("UPDATE work_versions SET definition = 'future: 1'").run()
+  await h.tick()
+  expect(states()).toEqual(['needs_check', 'needs_check', 'needs_check', 'planned'])
+  h.engine.resolveStep(h.stepRow('publish').id, 'failed')
+  expect(states()).toEqual(['failed', 'failed', 'needs_check', 'failed'])
+  expect(JSON.parse(h.stepRow('publish').result!)).toMatchObject({ outcome: 'failed', path: at(), found: 'not_checked' })
+})
+
+test('저장하던 단계의 정의를 읽을 수 없었어도 이어 가면 한 번만 저장한다', async () => {
+  await approved()
+  await crashAt((real, ...args) => real(...args))
+  const text = h.db.prepare('SELECT definition FROM work_versions').pluck().get()
+  h.db.prepare("UPDATE work_versions SET definition = 'future: 1'").run()
+  await h.tick()
+  h.db.prepare('UPDATE work_versions SET definition = ?').run(text)
+  h.engine.resumeRun(h.stepRow('publish').run_id)
+  await h.tick()
+  expect([...states(), saved()]).toEqual(['succeeded', 'succeeded', 'done', { 'report.md': '보고서' }])
 })
 
 test('같은 키는 두 번 저장하지 않는다', async () => {

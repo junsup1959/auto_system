@@ -7,16 +7,16 @@ import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { settleLeftover } from '../effects/publish.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
 import { readySteps, type StepRow } from './graph.ts'
-import { prepareRun, runDir } from './prepare.ts'
+import { isPrepared, prepareRun, runDir } from './prepare.ts'
 import {
   type Deps, insertStep, latestSteps, needsCheck, type RunRow, type Step, type StepHandler, storeOutput, type Task,
-  UnsupportedStep,
+  unreadable, UnsupportedStep,
 } from './steps/handler.ts'
 import { actionHandler } from './steps/action.ts'
-import { acceptReport, ackMessage, agentHandler, resendMessage, syncSession } from './steps/agent.ts'
+import { acceptReport, ackMessage, agentHandler, hasMessage, resendMessage, syncSession } from './steps/agent.ts'
 import { approvalHandler } from './steps/approval.ts'
 import { DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob } from './steps/job.ts'
-import { isKnownStatus, transition } from './transition.ts'
+import { ENDED_SQL, isEnded, isKnownStatus, transition } from './transition.ts'
 
 export interface Limits {
   maxActiveSessions: number
@@ -46,9 +46,10 @@ const HANDLERS: Partial<Record<Step['kind'], StepHandler>> = {
   action: actionHandler,
 }
 
-const ENDED = `('succeeded', 'failed', 'cancelled')`
 const UNKNOWN_STATUS = '이 버전이 모르는 상태입니다'
 const RUN = 'SELECT r.id, r.work_id, r.version, r.status, w.status AS work_status FROM runs r JOIN works w ON w.id = r.work_id'
+
+const inProgress = (row: StepRow): boolean => row.status === 'running' || row.status === 'waiting'
 
 export class Engine {
   private readonly deps: Deps
@@ -127,19 +128,45 @@ export class Engine {
       if (outcome === 'succeeded' && found.kind === 'approval') {
         throw new Error(`승인 단계는 성공으로 확정할 수 없습니다: ${stepId}`)
       }
-      const handler = HANDLERS[found.kind]
-      let record: object | undefined
-      if (outcome === 'succeeded' || handler?.resolve) {
-        const task = this.task(runId, row)
-        const resolved = handler?.resolve?.(this.deps, task, outcome) ?? {}
-        const problem = 'problem' in resolved ? resolved.problem : outcome === 'succeeded' ? storeOutput(this.deps, task) : undefined
-        if (problem !== undefined) throw new Error(`확정할 수 없습니다. ${problem}`)
-        if ('record' in resolved) record = resolved.record
+      // 실패는 정의를 읽을 수 없어도 확정할 수 있다. 성공은 산출물을 알아야 한다.
+      let task: Task | undefined
+      try {
+        task = this.task(runId, row)
+      } catch (error) {
+        if (!(error instanceof InvalidDefinition)) throw error
+        if (outcome === 'succeeded') throw new Error(`성공으로 확정하려면 이 버전이 업무 정의를 읽을 수 있어야 합니다. ${error.message}`)
       }
+      const resolved = HANDLERS[found.kind]?.resolve?.(this.deps, { run, row }, task, outcome) ?? {}
+      const problem =
+        'problem' in resolved ? resolved.problem : task && outcome === 'succeeded' ? storeOutput(this.deps, task) : undefined
+      if (problem !== undefined) throw new Error(`확정할 수 없습니다. ${problem}`)
+      const record = 'record' in resolved ? resolved.record : undefined
       const result = JSON.stringify({ confirmedBy: 'user', outcome, ...record })
       ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(result, stepId)
       transition(ctx, 'step', stepId, outcome, why)
       transition(ctx, 'run', runId, outcome === 'succeeded' ? 'running' : 'failed', why)
+    })
+  }
+
+  /**
+   * 사용자가 needs_check인 실행을 멈춘 자리에서 다시 진행하게 한다. 이 버전이 다룰 수 없어 멈춘 실행을 아는 버전에서 잇는다.
+   * 결과를 정하지 않으므로, 여전히 알 수 없으면 다음 tick이 다시 needs_check로 둔다.
+   */
+  resumeRun(runId: string): void {
+    const { ctx } = this.deps
+    writeTx(ctx, () => {
+      if (this.run(runId).status !== 'needs_check') throw new Error(`확인을 기다리는 실행이 아닙니다: ${runId}`)
+      const why = { reason: '사용자가 이어서 진행' }
+      const kindOf = ctx.db.prepare('SELECT kind FROM steps WHERE id = ?').pluck()
+      for (const { id, status } of latestSteps(ctx, runId)) {
+        if (status !== 'needs_check') continue
+        const kind = kindOf.get(id) as string
+        if (kind === 'agent' && !hasMessage(ctx, id)) throw new Error(`지시를 만든 기록이 없어 이어 갈 수 없습니다: ${id}`)
+        transition(ctx, 'step', id, 'running', why)
+        // 다음 tick이 새 승인을 만든다.
+        if (kind === 'approval') transition(ctx, 'step', id, 'waiting', why)
+      }
+      transition(ctx, 'run', runId, 'running', why)
     })
   }
 
@@ -211,14 +238,14 @@ export class Engine {
     const orphans = db
       .prepare(
         `SELECT j.id AS job_id, r.id, r.work_id FROM jobs j JOIN steps s ON s.id = j.step_id JOIN runs r ON r.id = s.run_id
-         WHERE j.state = 'running' AND r.status IN ${ENDED}`,
+         WHERE j.state = 'running' AND r.status IN ${ENDED_SQL}`,
       )
       .all() as { job_id: string; id: string; work_id: string }[]
     for (const job of orphans) await attempt(job.id, () => reapJob(this.deps, job, job.job_id))
 
     // 저장하는 도중에 꺼진 뒤 취소된 것. 저장은 tick 안에서만 하므로 지금 진행 중인 것은 없다.
     const leftovers = db
-      .prepare(`SELECT e.key, r.id FROM effects e JOIN runs r ON r.id = e.run_id WHERE e.state = 'planned' AND r.status IN ${ENDED}`)
+      .prepare(`SELECT e.key, r.id FROM effects e JOIN runs r ON r.id = e.run_id WHERE e.action = 'file.publish' AND e.state = 'planned' AND r.status IN ${ENDED_SQL}`)
       .all() as { key: string; id: string }[]
     for (const effect of leftovers) await attempt(effect.id, () => settleLeftover(ctx, effect.key))
 
@@ -226,7 +253,7 @@ export class Engine {
       db
         .prepare(
           `SELECT r.id FROM runs r JOIN works w ON w.id = r.work_id
-           WHERE r.status NOT IN ('queued', 'needs_check', 'succeeded', 'failed', 'cancelled') ORDER BY ${order} r.created_at, r.rowid`,
+           WHERE r.status NOT IN ('queued', 'needs_check') AND r.status NOT IN ${ENDED_SQL} ORDER BY ${order} r.created_at, r.rowid`,
         )
         .pluck()
         .all() as string[]
@@ -248,7 +275,7 @@ export class Engine {
       for (const run of next) {
         seen.add(run.id)
         await attempt(run.id, async () => {
-          await prepareRun(this.deps, run, this.definition(run.work_id, run.version))
+          await this.orNeedsCheck(run.id, async () => prepareRun(this.deps, run, this.definition(run.work_id, run.version)))
           await this.advance(run.id, waiting)
         })
       }
@@ -260,7 +287,7 @@ export class Engine {
     const queued = this.deps.ctx.db
       .prepare(
         `${RUN} WHERE r.status = 'queued' AND w.status = 'active' AND NOT EXISTS (
-           SELECT 1 FROM runs o WHERE o.work_id = r.work_id AND o.status <> 'queued' AND o.status NOT IN ${ENDED})
+           SELECT 1 FROM runs o WHERE o.work_id = r.work_id AND o.status <> 'queued' AND o.status NOT IN ${ENDED_SQL})
          ORDER BY r.created_at, r.rowid`,
       )
       .all() as RunRow[]
@@ -268,17 +295,39 @@ export class Engine {
     return queued.filter((run) => !works.has(run.work_id) && works.add(run.work_id))
   }
 
+  private advance(runId: string, waiting?: Set<string>): Promise<void> {
+    return this.orNeedsCheck(runId, () => this.proceed(runId, waiting))
+  }
+
+  /** 이 버전이 다룰 수 없는 정의나 단계를 만나면 실행을 needs_check로 둔다(16.4). 다른 오류는 그대로 던진다. */
+  private async orNeedsCheck(runId: string, work: () => Promise<void>): Promise<void> {
+    const { ctx } = this.deps
+    try {
+      await work()
+    } catch (error) {
+      const reason = unreadable(error)
+      if (reason === undefined) throw error
+      writeTx(ctx, () => {
+        const run = this.run(runId)
+        // 기다리는 사이에 취소됐을 수 있다.
+        if (run.status === 'needs_check' || isEnded(run.status)) return
+        // 시작하지 않은 단계는 pending으로 둔다. resumeRun 뒤에 처음부터 한다.
+        needsCheck(ctx, { run, row: latestSteps(ctx, runId).find(inProgress) }, reason)
+      })
+    }
+  }
+
   /** 기다려야 할 때까지 한 단계씩 진행한다. 매번 DB를 다시 읽는다. waiting을 넘기면 세션을 쓰는 단계는 시작하지 않고 거기에 넣는다. */
-  private async advance(runId: string, waiting?: Set<string>): Promise<void> {
+  private async proceed(runId: string, waiting?: Set<string>): Promise<void> {
     const { ctx } = this.deps
     for (;;) {
       const run = this.run(runId)
-      if (['queued', 'needs_check', 'succeeded', 'failed', 'cancelled'].includes(run.status)) return
+      if (run.status === 'queued' || run.status === 'needs_check' || isEnded(run.status)) return
       const rows = latestSteps(ctx, runId)
 
       const unknown = rows.find((r) => !isKnownStatus('step', r.status))
       if (unknown || !isKnownStatus('run', run.status)) {
-        const row = unknown ?? rows.find((r) => r.status === 'running' || r.status === 'waiting')
+        const row = unknown ?? rows.find(inProgress)
         writeTx(ctx, () => needsCheck(ctx, { run, row }, UNKNOWN_STATUS))
         return
       }
@@ -289,8 +338,13 @@ export class Engine {
       }
 
       const def = this.definition(run.work_id, run.version)
-      const current = rows.find((r) => r.status === 'running' || r.status === 'waiting')
+      const current = rows.find(inProgress)
       if (!current && run.work_status !== 'active') return
+      // 준비하기 전에 needs_check가 됐다가 이어 가는 실행
+      if (!current && !isPrepared(ctx, runId)) {
+        await prepareRun(this.deps, run, def)
+        continue
+      }
       const key = current?.stepKey ?? readySteps(def, rows)[0]
       const row = rows.find((r) => r.stepKey === key)
       const step = def.steps.find((s) => s.id === key)

@@ -61,7 +61,7 @@ export class FakeRunner implements JobRunner {
   finish(
     exitCode: number | null,
     outputs: Record<string, string> = {},
-    how: { jobId?: string; tail?: string; timedOut?: boolean } = {},
+    how: { jobId?: string; tail?: string; timedOut?: boolean; outputExceeded?: boolean } = {},
   ): void {
     const running = [...this.jobs].filter(([, job]) => job.report.state === 'running').map(([id]) => id)
     const jobId = how.jobId ?? running[0]
@@ -90,10 +90,10 @@ export class FakeRunner implements JobRunner {
     return this.started.filter((spec) => spec.jobId === jobId).length
   }
 
-  private end(jobId: string, r: { exitCode: number | null; tail?: string; timedOut?: boolean }): void {
+  private end(jobId: string, r: { exitCode: number | null; tail?: string; timedOut?: boolean; outputExceeded?: boolean }): void {
     this.jobs.get(jobId)!.report = {
-      state: 'exited', exitCode: r.exitCode, timedOut: r.timedOut ?? false, outputTail: r.tail ?? '',
-      logPath: `C:/logs/${jobId}.log`,
+      state: 'exited', exitCode: r.exitCode, timedOut: r.timedOut ?? false,
+      outputExceeded: r.outputExceeded ?? false, outputTail: r.tail ?? '', logPath: `C:/logs/${jobId}.log`,
     }
   }
 
@@ -317,7 +317,7 @@ export function setupHub(options: HubOptions = {}) {
     /** 단계의 가장 최근 시도 */
     stepRow: (key: string, runId = lastRun) =>
       hub.db.prepare('SELECT * FROM steps WHERE run_id = ? AND step_key = ? ORDER BY attempt DESC LIMIT 1').get(runId, key) as {
-        id: string; status: string; attempt: number; result: string | null; feedback: string | null
+        id: string; run_id: string; status: string; attempt: number; result: string | null; feedback: string | null
       },
     step: (key: string, runId = lastRun): string => h.stepRow(key, runId).status,
     attempts: (key: string, runId = lastRun) =>

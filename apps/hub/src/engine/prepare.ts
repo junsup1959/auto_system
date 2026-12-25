@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, sep } from 'node:path'
 import type { WorkDefinition } from '@hub/protocol'
 import { resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
-import { writeTx } from '../db/lease.ts'
+import { type Ctx, writeTx } from '../db/lease.ts'
 import type { Deps, RunRow } from './steps/handler.ts'
 import { transition } from './transition.ts'
 
@@ -89,6 +89,9 @@ async function copyTree({ from, dirs, files }: Tree, to: string): Promise<Copied
   return copied
 }
 
+/** Windows와 Office가 스스로 만드는 파일. 이것만 있으면 자료가 없는 것이다. */
+const isSystemFile = (path: string): boolean => /^(desktop\.ini|thumbs\.db|~\$.*)$/i.test(path.split('/').at(-1)!)
+
 /** 둘 다 실제 경로여야 한다. path.relative는 Windows에서 대소문자를 구분하지 않는다. */
 function contains(folder: string, path: string): boolean {
   const rel = relative(folder, path)
@@ -107,8 +110,14 @@ export function runDir(deps: Deps, run: Pick<RunRow, 'id' | 'work_id'>): string 
   return resolveInside(deps.workspaceRoot, `${run.work_id}/runs/${run.id}`)
 }
 
+/** 실행 폴더를 준비한 적이 있는가 */
+export function isPrepared({ db }: Ctx, runId: string): boolean {
+  return db.prepare(`SELECT 1 FROM events WHERE run_id = ? AND type = 'runs.prepared'`).get(runId) !== undefined
+}
+
 /**
  * 실행 폴더를 만들고 running으로 바꾼다. 원본에 문제가 있으면 failed로 끝낸다.
+ * 준비하기 전에 확인(needs_check)을 거쳐 이미 running인 실행도 받는다.
  * 임시 폴더에 모두 복사한 뒤 상태와 함께 바꾸므로, 도중에 꺼지면 queued에서 처음부터 다시 한다.
  */
 export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): Promise<void> {
@@ -121,8 +130,12 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
   /** 복사하는 사이에 취소하거나 일시정지했으면 false */
   const waiting = () =>
     ctx.db
-      .prepare(`SELECT 1 FROM runs r JOIN works w ON w.id = r.work_id WHERE r.id = ? AND r.status = 'queued' AND w.status = 'active'`)
-      .get(run.id) !== undefined
+      .prepare(`SELECT 1 FROM runs r JOIN works w ON w.id = r.work_id WHERE r.id = ? AND r.status = ? AND w.status = 'active'`)
+      .get(run.id, run.status) !== undefined
+
+  const start = () => {
+    if (run.status === 'queued') transition(ctx, 'run', run.id, 'running')
+  }
 
   try {
     await rm(temp, { recursive: true, force: true })
@@ -132,7 +145,7 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
     for (const { id, path } of def.inputs) {
       await assertOutsideWorkspace(path, deps.workspaceRoot, join(parent, '..'))
       const tree = await listTree(path)
-      if (tree.files.length === 0) throw new InputError(`입력 폴더에 파일이 없습니다: ${path}`)
+      if (tree.files.every(isSystemFile)) throw new InputError(`입력 폴더에 파일이 없습니다: ${path}`)
       sources.push({ id, path, tree })
     }
 
@@ -153,13 +166,13 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
         if (name.startsWith(prefix)) rmSync(join(parent, name), { recursive: true, force: true })
       }
       appendEvent(ctx.db, { type: 'runs.prepared', workId: run.work_id, runId: run.id, payload: { inputs } }, ctx.clock.now())
-      transition(ctx, 'run', run.id, 'running')
+      start()
     })
   } catch (error) {
     if (!(error instanceof InputError)) throw error
     writeTx(ctx, () => {
       if (!waiting()) return
-      transition(ctx, 'run', run.id, 'running')
+      start()
       transition(ctx, 'run', run.id, 'failed', { reason: error.message })
     })
   } finally {

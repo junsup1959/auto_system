@@ -119,10 +119,11 @@ function buildSpec({ interpreters, works }: Deps, { run, row, dir }: Task, step:
 
 function settle(deps: Deps, task: Task, step: JobStep, report: Extract<JobReport, { state: 'exited' }>): void {
   const { ctx } = deps
-  const { exitCode, timedOut, outputTail } = report
-  ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(JSON.stringify({ exitCode, timedOut, outputTail }), task.row.id)
+  const { exitCode, timedOut, outputExceeded, outputTail } = report
+  ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(JSON.stringify({ exitCode, timedOut, outputExceeded, outputTail }), task.row.id)
   let problem: string | undefined
   if (timedOut) problem = `제한 시간(${step.timeoutSec}초)을 넘겼습니다`
+  else if (outputExceeded) problem = `출력이 한도(${step.maxOutputBytes}바이트)를 넘었습니다`
   else if (exitCode === null) problem = '종료 코드 없이 끝났습니다'
   else if (exitCode !== 0) problem = `종료 코드 ${exitCode}`
   else problem = storeOutput(deps, task)

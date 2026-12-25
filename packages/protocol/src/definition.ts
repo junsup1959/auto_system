@@ -98,7 +98,7 @@ export function showSource(steps: Step[], approval: Step, item: string): Step | 
   return before.find((s) => produces(s, item)) ?? before.find((s) => s.id === item)
 }
 
-/** file.publish가 저장할 산출물을 만드는 단계와, 그 산출물을 보여 주는 선행 승인 단계. items는 산출물을 가리키는 show 항목이다. */
+/** 외부 반영(action)의 artifact를 만드는 단계와, 그 산출물을 보여 주는 선행 승인 단계. items는 산출물을 가리키는 show 항목이다. */
 export function publishSource(
   steps: Step[],
   action: Step,
@@ -213,10 +213,10 @@ export const workDefinitionSchema = z
         if (file === undefined) {
           if (publish) report(at('artifact'), 'artifact가 필요합니다')
         } else {
-          const maker = before.find((s) => produces(s, file))
-          if (!maker) {
+          const made = publishSource(def.steps, step)
+          if (!made) {
             report(at('artifact'), `앞 단계가 만드는 산출물이 아닙니다: ${file}`)
-          } else if (!before.some((s) => s.kind === 'approval' && s.show.some((item) => item === file || item === maker.id))) {
+          } else if (made.approvals.length === 0) {
             report(at('artifact'), `앞의 승인 단계에서 보여 주지 않은 산출물입니다: ${file}`)
           }
         }
