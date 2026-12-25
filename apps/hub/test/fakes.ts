@@ -33,24 +33,26 @@ export class FakeRunner implements JobRunner {
   /** 실제로 실행한 것만 순서대로 */
   readonly started: JobSpec[] = []
   readonly killed: string[] = []
-  /** true면 모든 요청이 실패한다. */
-  down = false
+  /** true면 모든 요청이, 이름을 적으면 그 요청만 실패한다. */
+  down: boolean | 'start' | 'query' | 'kill' = false
+  /** 답하기 전에 부른다. 기다리는 사이에 일어난 일을 흉내 낸다. */
+  beforeReply: (() => void) | undefined
   private readonly jobs = new Map<string, { spec: JobSpec; report: JobReport }>()
 
   async start(spec: JobSpec): Promise<void> {
-    this.reach()
+    this.reach('start')
     if (this.jobs.has(spec.jobId)) return
     this.started.push(spec)
     this.jobs.set(spec.jobId, { spec, report: { state: 'running' } })
   }
 
   async query(jobId: string): Promise<JobReport> {
-    this.reach()
+    this.reach('query')
     return this.jobs.get(jobId)?.report ?? { state: 'unknown' }
   }
 
   async kill(jobId: string): Promise<void> {
-    this.reach()
+    this.reach('kill')
     this.killed.push(jobId)
     if (this.jobs.get(jobId)?.report.state === 'running') this.end(jobId, { exitCode: null })
   }
@@ -90,8 +92,9 @@ export class FakeRunner implements JobRunner {
     }
   }
 
-  private reach(): void {
-    if (this.down) throw new Error('Runner에 연결할 수 없습니다')
+  private reach(request: 'start' | 'query' | 'kill'): void {
+    this.beforeReply?.()
+    if (this.down === true || this.down === request) throw new Error('Runner에 연결할 수 없습니다')
   }
 }
 

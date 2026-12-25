@@ -160,6 +160,8 @@ CREATE TABLE events (
   created_at  INTEGER NOT NULL
 );
 
+CREATE INDEX events_by_run ON events (run_id, seq);
+
 CREATE TRIGGER events_no_update BEFORE UPDATE ON events
 BEGIN
   SELECT RAISE(ABORT, '이벤트는 고칠 수 없습니다');

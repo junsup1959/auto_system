@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { type JobRunner, parseDefinition, type SessionTransport, type WorkDefinition } from '@hub/protocol'
 import type { ArtifactStore } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
-import { type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
+import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
 import { readySteps } from './graph.ts'
 import { prepareRun, runDir } from './prepare.ts'
@@ -35,6 +35,7 @@ const HANDLERS: Partial<Record<Step['kind'], StepHandler>> = {
 }
 
 const ENDED = `('succeeded', 'failed', 'cancelled')`
+const UNKNOWN_STATUS = '이 버전이 모르는 상태입니다'
 const RUN = 'SELECT r.id, r.work_id, r.version, r.status, w.status AS work_status FROM runs r JOIN works w ON w.id = r.work_id'
 
 export class Engine {
@@ -86,10 +87,14 @@ export class Engine {
     const ids = (sql: string) => db.prepare(sql).pluck().all(runId) as string[]
     const run = writeTx(ctx, () => {
       const row = this.run(runId)
-      transition(ctx, 'run', runId, 'cancelled', { reason })
-      for (const id of ids(`SELECT id FROM steps WHERE run_id = ? AND status NOT IN ${ENDED}`)) {
-        transition(ctx, 'step', id, 'cancelled', { reason })
+      const cancel = (kind: 'run' | 'step', id: string, status: string) => {
+        // 모르는 상태에서는 needs_check로만 갈 수 있다.
+        if (!isKnownStatus(kind, status)) transition(ctx, kind, id, 'needs_check', { reason: UNKNOWN_STATUS })
+        transition(ctx, kind, id, 'cancelled', { reason })
       }
+      cancel('run', runId, row.status)
+      const steps = db.prepare(`SELECT id, status FROM steps WHERE run_id = ? AND status NOT IN ${ENDED}`).all(runId)
+      for (const step of steps as { id: string; status: string }[]) cancel('step', step.id, step.status)
       for (const id of ids(`SELECT id FROM messages WHERE run_id = ? AND state = 'queued'`)) {
         transition(ctx, 'message', id, 'cancelled', { reason })
       }
@@ -117,6 +122,8 @@ export class Engine {
         const problem = storeOutput(this.deps, { run, def, step, row, dir: runDir(this.deps, run) })
         if (problem !== undefined) throw new Error(`성공으로 확정할 수 없습니다. ${problem}`)
       }
+      const result = JSON.stringify({ confirmedBy: 'user', outcome })
+      ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(result, stepId)
       transition(ctx, 'step', stepId, outcome, why)
       transition(ctx, 'run', runId, outcome === 'succeeded' ? 'running' : 'failed', why)
     })
@@ -125,11 +132,12 @@ export class Engine {
   private async loop(): Promise<void> {
     // ticking이 채워진 뒤에 시작한다.
     await Promise.resolve()
-    const errors: unknown[] = []
+    // 여러 번 돌면 마지막에 본 결과만 알린다. 앞의 오류는 그사이 풀렸을 수 있다.
+    let errors: unknown[] = []
     try {
       while (this.again) {
         this.again = false
-        await this.pass(errors)
+        errors = await this.pass()
       }
     } finally {
       this.ticking = undefined
@@ -138,16 +146,19 @@ export class Engine {
     if (errors.length > 1) throw new AggregateError(errors, `실행 ${errors.length}건을 진행하지 못했습니다`)
   }
 
-  /** 모든 실행을 한 번씩 본다. 한 실행의 오류가 다른 실행을 막지 않는다. */
-  private async pass(errors: unknown[]): Promise<void> {
-    const { db } = this.deps.ctx
-    const attempt = async (work: () => Promise<void>) => {
+  /** 모든 실행을 한 번씩 보고 실행마다 마지막 오류를 돌려준다. 한 실행의 오류가 다른 실행을 막지 않는다. */
+  private async pass(): Promise<unknown[]> {
+    const { ctx } = this.deps
+    const { db } = ctx
+    assertLease(ctx)
+    const errors = new Map<string, unknown>()
+    const attempt = async (runId: string, work: () => Promise<void>) => {
       try {
         await work()
       } catch (error) {
         // lease를 잃었으면 더 할 수 있는 일이 없다.
         if (error instanceof LeaseLostError) throw error
-        errors.push(error)
+        errors.set(runId, error)
       }
     }
 
@@ -157,22 +168,22 @@ export class Engine {
          WHERE j.state = 'running' AND r.status IN ${ENDED}`,
       )
       .all() as { job_id: string; id: string; work_id: string }[]
-    for (const job of orphans) await attempt(() => reapJob(this.deps, job, job.job_id))
+    for (const job of orphans) await attempt(job.id, () => reapJob(this.deps, job, job.job_id))
 
     const open = db
       .prepare(`SELECT id FROM runs WHERE status NOT IN ('queued', 'needs_check', 'succeeded', 'failed', 'cancelled') ORDER BY created_at, rowid`)
       .pluck()
       .all() as string[]
-    for (const id of open) await attempt(() => this.advance(id))
+    for (const id of open) await attempt(id, () => this.advance(id))
 
     // 앞 실행이 끝나면 같은 업무의 다음 실행이 나온다. 준비하지 못한 실행은 이번에 다시 보지 않는다.
     const seen = new Set<string>()
     for (;;) {
       const next = this.nextRuns().filter((run) => !seen.has(run.id))
-      if (next.length === 0) return
+      if (next.length === 0) return [...errors.values()]
       for (const run of next) {
         seen.add(run.id)
-        await attempt(async () => {
+        await attempt(run.id, async () => {
           await prepareRun(this.deps, run, this.definition(run.work_id, run.version))
           await this.advance(run.id)
         })
@@ -204,7 +215,7 @@ export class Engine {
       const unknown = rows.find((r) => !isKnownStatus('step', r.status))
       if (unknown || !isKnownStatus('run', run.status)) {
         const row = unknown ?? rows.find((r) => r.status === 'running' || r.status === 'waiting')
-        writeTx(ctx, () => needsCheck(ctx, { run, row }, '이 버전이 모르는 상태입니다'))
+        writeTx(ctx, () => needsCheck(ctx, { run, row }, UNKNOWN_STATUS))
         return
       }
       if (rows.every((r) => r.status === 'succeeded')) {

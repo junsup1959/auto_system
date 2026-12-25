@@ -83,7 +83,7 @@
 | 인터페이스 | 메서드 | 약속 |
 |---|---|---|
 | `Clock` | `now(): number` | 엔진이 시각을 받는 곳 |
-| `JobRunner` | `start(spec)`, `query(jobId)`, `kill(jobId)` | `start`는 같은 `jobId`로 두 번 불러도 한 번만 실행. `command`는 인자 배열 |
+| `JobRunner` | `start(spec)`, `query(jobId)`, `kill(jobId)` | `start`는 같은 `jobId`로 두 번 불러도 한 번만 실행. `command`는 인자 배열. 세 요청은 Runner에 닿지 못했을 때만 거부하고, 응답이 없어도 제한 시간 안에 반드시 끝난다. 프로그램을 시작하지 못한 것은 `query`가 `exited`, `exitCode: null`, `outputTail`의 이유로 알린다 |
 | `SessionTransport` | `send(workId, msg)`, `status(workId)` | `status`는 `offline`, `connected` |
 
 상태 이름: `RunStatus`, `StepStatus`, `WorkStatus`, `MessageState`
@@ -108,6 +108,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `acquireLease(db, holder, ttlMs, now)` | `Lease`, 다른 holder의 lease가 유효하면 `null` |
 | `renewLease(db, lease, ttlMs, now)` | 잃었으면 `LeaseLostError` |
 | `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`. `fn`이 async 함수면 부르지 않고 `TypeError`, promise를 돌려주면 되돌리고 `TypeError` |
+| `assertLease(ctx)` | 쓰지 않고 확인만 한다. 잃었으면 `LeaseLostError` |
 | `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`. 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
 
 `transition`은 `<kind>.status` 이벤트(`payload`: `{ id, from, to, reason, data }`)를 남긴다.
@@ -141,7 +142,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 |---|---|
 | `startRun(workId, { request? })` | 실행 id. 활성 업무가 아니면 `Error`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
 | `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`), lease를 잃었으면 `LeaseLostError` |
-| `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`. Runner에 닿지 못한 것은 오류가 아니다 |
+| `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
 | `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나 산출물이 없으면 `Error` |
 | `readySteps(def, latest)`, `rewind(def, latest, retryStep)` | 시작할 수 있는 단계, 새 시도가 필요한 단계의 id. `latest`는 단계마다 가장 최근 시도 |
 
@@ -151,7 +152,8 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `runs.prepared` | `{ inputs: [{ id, path, files: [{ path, size, sha256 }], skipped }] }` |
 | `runs.rewound` | `{ retryStep, steps }` |
 | `jobs.status` | `{ id, state, exitCode }`. `state`는 `running`, `exited`, `unknown`이며 `running`에는 `exitCode`가 없다 |
-| `runner.unreachable` | `{ jobId, message }` |
+| `runner.unreachable` | `{ jobId, message }`. 연결이 끊긴 동안 작업마다 한 번 |
+| `runner.reachable` | `{ jobId }`. 끊겼던 작업의 연결이 돌아왔을 때 |
 
 ### 스크립트 규격
 
@@ -198,7 +200,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `effects` | key, run_id, action, target, state, result, planned_path, updated_at | key 고유. 감사 기록이라 외래 키 없음 |
 | `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `leases` | name, holder, epoch, expires_at | 기본키 name(이름당 1행) |
-| `events` | seq(자동 증가), type, work_id, run_id, payload, created_at | 추가만 한다 |
+| `events` | seq(자동 증가), type, work_id, run_id, payload, created_at | 추가만 한다. (run_id, seq) 색인 |
 | `users` | id, name, password_hash, created_at | name 고유 |
 | `auth_sessions` | id, user_id, secret_hash, created_at, expires_at, revoked_at | secret_hash 고유. → users |
 

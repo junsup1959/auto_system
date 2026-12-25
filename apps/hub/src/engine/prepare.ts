@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
-import { lstat, mkdir, open, readdir, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises'
+import { isAbsolute, join, relative, sep } from 'node:path'
 import type { WorkDefinition } from '@hub/protocol'
 import { resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
@@ -75,6 +75,20 @@ async function copyTree(from: string, to: string): Promise<{ files: CopiedFile[]
   return { files, skipped }
 }
 
+/** 둘 다 실제 경로여야 한다. path.relative는 Windows에서 대소문자를 구분하지 않는다. */
+function contains(folder: string, path: string): boolean {
+  const rel = relative(folder, path)
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+/** 작업 공간을 품은 입력은 복사가 자기 사본을 다시 복사해 끝나지 않는다. 자기 업무의 폴더도 입력으로 받지 않는다. */
+async function assertOutsideWorkspace(input: string, workspaceRoot: string, workDir: string): Promise<void> {
+  const source = await reading(input, realpath(input))
+  if (contains(source, await realpath(workspaceRoot)) || contains(await realpath(workDir), source)) {
+    throw new InputError(`작업 공간과 겹치는 폴더는 입력으로 쓸 수 없습니다: ${input} (작업 공간 ${workspaceRoot})`)
+  }
+}
+
 export function runDir(deps: Deps, run: Pick<RunRow, 'id' | 'work_id'>): string {
   return resolveInside(deps.workspaceRoot, `${run.work_id}/runs/${run.id}`)
 }
@@ -102,6 +116,7 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
 
     const inputs: ({ id: string; path: string } & Awaited<ReturnType<typeof copyTree>>)[] = []
     for (const { id, path } of def.inputs) {
+      await assertOutsideWorkspace(path, deps.workspaceRoot, join(parent, '..'))
       const copied = await copyTree(path, join(temp, 'in', id))
       if (copied.files.length === 0) throw new InputError(`입력 폴더에 파일이 없습니다: ${path}`)
       inputs.push({ id, path, ...copied })

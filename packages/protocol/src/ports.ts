@@ -16,6 +16,10 @@ export type JobReport =
   | { state: 'running' }
   | { state: 'exited'; exitCode: number | null; timedOut: boolean; outputTail: string; logPath: string }
 
+/**
+ * 세 요청은 Runner에 닿지 못했을 때만 거부(reject)한다. 응답이 없어도 구현이 제한 시간을 두고 반드시 끝낸다.
+ * 프로그램을 시작하지 못한 것은 거부하지 않고, query가 exitCode null인 exited와 outputTail의 이유로 알린다.
+ */
 export interface JobRunner {
   /** 같은 jobId로 두 번 불러도 한 번만 실행한다. */
   start(spec: JobSpec): Promise<void>

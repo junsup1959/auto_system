@@ -94,7 +94,8 @@
 3. 진행 중인 실행이 없는 활성 업무마다 대기 중인 실행 1건을 준비하고 진행한다. 순서는 `created_at`, 같으면 넣은 순서다. 실행이 끝나면 같은 tick에서 다음 실행을 시작한다. `needs_check`와 `waiting_*`도 진행 중으로 본다.
 
 - 동시에 불러도 하나만 돈다. 도는 중에 부르면 끝나기 전에 처음부터 한 번 더 본다.
-- 한 실행의 오류는 다른 실행을 막지 않는다. 모두 본 뒤 던진다(2건 이상이면 `AggregateError`). lease를 잃으면 바로 멈춘다.
+- 한 실행의 오류는 다른 실행을 막지 않는다. 모두 본 뒤 던진다(2건 이상이면 `AggregateError`). 여러 번 돌았으면 마지막에 본 오류만, 실행마다 하나씩 던진다. 그사이 풀린 실행은 알리지 않는다.
+- 돌 때마다 처음에, Runner의 답을 받은 뒤에, 작업을 죽이기 전에 lease를 확인한다. 쓸 것이 없어도 lease를 잃었으면 `LeaseLostError`로 멈춘다.
 - 처리기가 없는 단계 종류와 `command`를 쓰는 `check`는 `UnsupportedStep` 오류다. 상태는 바꾸지 않는다.
 - 이 버전이 모르는 실행 상태나 단계 상태를 만나면 `needs_check`로 바꾼다. 진행 중이던 단계가 없으면 실행만 바뀌며, 이때는 취소만 할 수 있다.
 - 일시정지한 업무는 새 실행과 새 단계를 시작하지 않는다. 이미 시작한 단계의 결과는 받고, 결과에 따른 재시도 준비와 실행 종료도 한다. 이미 시작한 단계의 복구(아래 표의 다시 시작)도 한다.
@@ -105,7 +106,7 @@
 2. 준비할 때 `runs/.tmp-<runId>-<lease 번호>/`에 `in/<입력 id>/`, `out/`, `templates/`를 만들고 입력과 버전 폴더의 양식을 복사한다. 입력 폴더 안의 링크와 junction은 복사하지 않는다. 사용자가 적은 입력 폴더 자체는 링크여도 읽는다.
 3. 한 트랜잭션에서 실행이 아직 `queued`이고 업무가 활성인지 확인하고, 임시 폴더를 `runs/<runId>/`로 바꾸고, `runs.prepared`(입력 파일마다 경로, 크기, sha256, 그리고 건너뛴 링크)를 남기고, `running`으로 바꾼다.
 
-도중에 꺼지면 `queued`로 남아 처음부터 다시 복사한다. 입력 폴더가 없거나, 읽을 수 없거나, 파일이 하나도 없으면 한 트랜잭션에서 `queued → running → failed`로 끝내고 이유에 경로를 적는다. 디스크 부족처럼 복사할 곳의 문제는 `tick`의 오류이고 실행은 `queued`로 남는다.
+도중에 꺼지면 `queued`로 남아 처음부터 다시 복사한다. 입력 폴더가 없거나, 읽을 수 없거나, 파일이 하나도 없거나, 작업 공간과 겹치면 한 트랜잭션에서 `queued → running → failed`로 끝내고 이유에 경로를 적는다. 작업 공간과 겹치는 입력은 실제 경로(junction과 대소문자를 푼 것)가 `workspaceRoot`와 같거나 그 상위이거나, 이 업무의 폴더(`<workspaceRoot>/<workId>/`)와 같거나 그 안인 것이다. 상위 폴더를 복사하면 자기 사본을 다시 복사해 끝나지 않는다. 디스크 부족처럼 복사할 곳의 문제는 `tick`의 오류이고 실행은 `queued`로 남는다.
 
 ### `script`와 `check` 단계
 
@@ -120,7 +121,7 @@
 | `exited`, 종료 코드 0 | `output`이 있으면 `out/`의 파일이 비어 있지 않아야 한다. 사본과 기록을 저장하고 `succeeded`. 아니면 실패 |
 | `exited`, 그 밖의 종료 코드, 종료 코드 없음, 시간 초과 | 실패 |
 | `unknown` | `check`이거나 `idempotent: true`면 같은 작업 id로 다시 시작한다. 아니면 단계와 실행이 `needs_check` |
-| 연결 오류(`start`도 같다) | 상태를 두고 `runner.unreachable`을 남긴 뒤 다음 tick에 다시 묻는다. 같은 작업에서 이어지면 이벤트는 한 번만 남긴다 |
+| 연결 오류(`start`도 같다) | 상태를 두고 `runner.unreachable`을 남긴 뒤 다음 tick에 다시 묻는다. 이어지는 동안 작업마다 한 번만 남기고, `unknown`이라 되풀이하는 시작도 `jobs.status`를 다시 남기지 않는다. 시작이나 `running` 응답으로 연결이 확인되면 `runner.reachable`을 남기고, 그 뒤에 끊기면 새로 기록한다 |
 
 단계 상태, 단계 결과(`{ exitCode, timedOut, outputTail }`), 산출물 기록, 작업 기록은 한 트랜잭션이다. 확장자가 `interpreters`에 없거나, 이전 산출물을 지울 수 없거나, 산출물 경로가 링크로 실행 폴더를 벗어나면 단계의 실패다.
 
@@ -134,11 +135,11 @@
 
 ### 취소
 
-`cancelRun`은 실행, 끝나지 않은 단계, `queued` 메시지를 한 트랜잭션에서 `cancelled`로 바꾼 뒤 작업을 죽인다. 이미 끝난 실행이면 `ForbiddenTransition`이다. 죽이지 못했거나 그 전에 Hub가 꺼지면, tick이 Runner가 `exited`나 `unknown`이라고 답할 때까지 다시 죽인다. 늦게 온 결과는 `jobs` 행만 고친다.
+`cancelRun`은 실행, 끝나지 않은 단계, `queued` 메시지를 한 트랜잭션에서 `cancelled`로 바꾼 뒤 작업을 죽인다. 이 버전이 모르는 상태의 실행과 단계는 같은 트랜잭션에서 `needs_check`를 거쳐 취소한다. 이미 끝난 실행이면 `ForbiddenTransition`이다. 죽이지 못했거나 그 전에 Hub가 꺼지면, tick이 Runner가 `exited`나 `unknown`이라고 답할 때까지 다시 죽인다. 늦게 온 결과는 `jobs` 행만 고친다.
 
 ### `needs_check` 확정
 
-`resolveStep`은 단계와 실행이 모두 `needs_check`일 때만 받는다.
+`resolveStep`은 단계와 실행이 모두 `needs_check`일 때만 받는다. 단계의 `result`에 `{ confirmedBy: 'user', outcome }`을 저장한다.
 
 - `succeeded`: `output`이 있으면 `out/`에 비어 있지 않은 파일이 있어야 한다. 없으면 오류이고 상태는 그대로다. 실행은 `running`이 되어 다음 단계로 간다.
 - `failed`: `onFail`을 따르지 않고 실행을 `failed`로 끝낸다.

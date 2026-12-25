@@ -2,7 +2,7 @@ import { rmSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import type { JobReport, JobSpec } from '@hub/protocol'
 import { appendEvent } from '../../db/events.ts'
-import { type Ctx, writeTx } from '../../db/lease.ts'
+import { assertLease, type Ctx, writeTx } from '../../db/lease.ts'
 import { transition } from '../transition.ts'
 import {
   type Deps, failStep, needsCheck, outputOf, outputPath, type RunRow, type Step, type StepHandler, storeOutput, type Task,
@@ -33,7 +33,11 @@ export const jobHandler: StepHandler = {
       unreachable(ctx, task.run, jobId, error)
       return false
     }
-    if (report.state === 'running') return false
+    assertLease(ctx)
+    if (report.state === 'running') {
+      reached(ctx, task.run, jobId)
+      return false
+    }
     if (report.state === 'unknown' && (step.kind === 'check' || step.idempotent)) return launch(deps, task)
 
     writeTx(ctx, () => {
@@ -73,7 +77,8 @@ async function launch(deps: Deps, task: Task): Promise<boolean> {
          ON CONFLICT (id) DO UPDATE SET command = excluded.command, started_at = excluded.started_at`,
       )
       .run(row.id, row.id, JSON.stringify(made.command), ctx.clock.now())
-    jobEvent(ctx, run, { id: row.id, state: 'running' })
+    // 연결되지 않아 되풀이하는 시작은 다시 적지 않는다.
+    if (!inOutage(ctx, run, row.id)) jobEvent(ctx, run, { id: row.id, state: 'running' })
     return made
   })
   if (!spec) return true
@@ -82,7 +87,9 @@ async function launch(deps: Deps, task: Task): Promise<boolean> {
     await runner.start(spec)
   } catch (error) {
     unreachable(ctx, run, row.id, error)
+    return false
   }
+  reached(ctx, run, row.id)
   return false
 }
 
@@ -125,26 +132,30 @@ function settle(deps: Deps, task: Task, step: JobStep, report: Extract<JobReport
 }
 
 /** 끝난 실행에 남은 작업을 정리한다. 실행과 단계의 상태는 바꾸지 않는다. */
-export async function reapJob({ ctx, runner }: Deps, run: JobRun, jobId: string): Promise<void> {
+export async function reapJob(deps: Deps, run: JobRun, jobId: string): Promise<void> {
+  const { ctx, runner } = deps
   let report: JobReport
   try {
     report = await runner.query(jobId)
-    if (report.state === 'running') await runner.kill(jobId)
   } catch (error) {
     unreachable(ctx, run, jobId, error)
     return
   }
+  if (report.state === 'running') return killJob(deps, run, jobId)
   const ended = report
-  if (ended.state !== 'running') writeTx(ctx, () => closeJob(ctx, run, jobId, ended))
+  writeTx(ctx, () => closeJob(ctx, run, jobId, ended))
 }
 
 /** Runner가 실제로 끝났다고 하기 전까지 작업 기록은 running으로 둔다. */
 export async function killJob({ ctx, runner }: Deps, run: JobRun, jobId: string): Promise<void> {
+  assertLease(ctx)
   try {
     await runner.kill(jobId)
   } catch (error) {
     unreachable(ctx, run, jobId, error)
+    return
   }
+  reached(ctx, run, jobId)
 }
 
 function closeJob(ctx: Ctx, run: JobRun, jobId: string, report: Exclude<JobReport, { state: 'running' }>): void {
@@ -159,17 +170,33 @@ function jobEvent(ctx: Ctx, run: JobRun, payload: unknown): void {
   appendEvent(ctx.db, { type: 'jobs.status', workId: run.work_id, runId: run.id, payload }, ctx.clock.now())
 }
 
-/** Runner에 닿지 못했다. 이어지는 동안 tick마다 쌓이지 않게 한 번만 적는다. */
-function unreachable(ctx: Ctx, run: JobRun, jobId: string, error: unknown): void {
-  writeTx(ctx, () => {
-    const last = ctx.db.prepare('SELECT type, payload FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1').get(run.id) as
-      | { type: string; payload: string }
-      | undefined
-    if (last?.type === 'runner.unreachable' && (JSON.parse(last.payload) as { jobId: string }).jobId === jobId) return
-    appendEvent(
-      ctx.db,
-      { type: 'runner.unreachable', workId: run.work_id, runId: run.id, payload: { jobId, message: String(error) } },
-      ctx.clock.now(),
+/** 이 작업에 대한 마지막 기록이 연결 실패인가 */
+function inOutage({ db }: Ctx, run: JobRun, jobId: string): boolean {
+  const last = db
+    .prepare(
+      `SELECT type FROM events WHERE run_id = ? AND type IN ('jobs.status', 'runner.unreachable', 'runner.reachable')
+         AND COALESCE(json_extract(payload, '$.jobId'), json_extract(payload, '$.id')) = ?
+       ORDER BY seq DESC LIMIT 1`,
     )
-  })
+    .pluck()
+    .get(run.id, jobId)
+  return last === 'runner.unreachable'
+}
+
+/** Runner에 닿지 못했다. 이어지는 동안 tick마다 쌓이지 않게 작업마다 한 번만 적는다. */
+function unreachable(ctx: Ctx, run: JobRun, jobId: string, error: unknown): void {
+  assertLease(ctx)
+  if (!inOutage(ctx, run, jobId)) runnerEvent(ctx, run, 'runner.unreachable', { jobId, message: String(error) })
+}
+
+/**
+ * 연결이 돌아왔다. 그래야 다음에 끊긴 것을 새로 적는다.
+ * unknown은 넣지 않는다. 시작 요청만 실패하는 동안 tick마다 두 이벤트가 번갈아 쌓인다.
+ */
+function reached(ctx: Ctx, run: JobRun, jobId: string): void {
+  if (inOutage(ctx, run, jobId)) runnerEvent(ctx, run, 'runner.reachable', { jobId })
+}
+
+function runnerEvent(ctx: Ctx, run: JobRun, type: string, payload: unknown): void {
+  writeTx(ctx, () => appendEvent(ctx.db, { type, workId: run.work_id, runId: run.id, payload }, ctx.clock.now()))
 }

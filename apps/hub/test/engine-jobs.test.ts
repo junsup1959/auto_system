@@ -520,3 +520,150 @@ test('lease를 잃은 Hub는 아무것도 시작하지 않는다', async () => {
   expect(h.run()).toBe('queued')
   expect(h.runner.started).toHaveLength(0)
 })
+
+/** 다른 Hub가 lease를 가져간 것 */
+const loseLease = () => h.db.prepare("UPDATE leases SET holder = 'other', epoch = epoch + 1").run()
+
+test('할 일이 기다리는 것뿐이어도 lease를 잃었으면 멈춘다', async () => {
+  h.start(single())
+  await h.tick()
+  loseLease()
+  await expect(h.tick()).rejects.toThrow(LeaseLostError)
+})
+
+test('작업 상태를 묻는 사이에 lease를 잃으면 멈춘다', async () => {
+  h.start(single())
+  await h.tick()
+  h.runner.beforeReply = loseLease
+  await expect(h.tick()).rejects.toThrow(LeaseLostError)
+  expect(h.run()).toBe('running')
+})
+
+test('lease를 잃은 Hub는 작업을 죽이지 않는다', async () => {
+  const run = h.start(single())
+  await h.tick()
+  h.runner.down = true
+  await h.engine.cancelRun(run, '그만')
+  h.runner.down = false
+  h.runner.beforeReply = () => { h.runner.beforeReply = undefined; loseLease() }
+  await expect(h.tick()).rejects.toThrow(LeaseLostError)
+  expect(h.runner.killed).toEqual([])
+})
+
+test('입력을 복사하는 사이에 lease를 잃으면 실행 폴더를 바꾸지 않는다', async () => {
+  const source = join(h.tmp, 'source')
+  mkdirSync(source)
+  for (let i = 0; i < 50; i++) writeFileSync(join(source, `${i}`), '1')
+  const run = h.start(work(['id: a, kind: script, run: a.py'], input(source)))
+  const runs = join(h.dirs.workspaces, 'w', 'runs')
+  const temp = join(runs, `.tmp-${run}-${h.ctx.lease.epoch}`)
+  const tick = h.tick().catch((e: unknown) => e)
+  while (!existsSync(join(temp, 'in', 'logs', '0'))) await setImmediate()
+  loseLease()
+  expect(await tick).toBeInstanceOf(LeaseLostError)
+  expect(h.run()).toBe('queued')
+  expect(existsSync(h.runDir('w'))).toBe(false)
+})
+
+test.each<[string, () => string]>([
+  ['작업 공간이면', () => h.dirs.workspaces],
+  ['대소문자만 다른 작업 공간이면', () => h.dirs.workspaces.toUpperCase()],
+  ['작업 공간의 상위 폴더면', () => h.tmp],
+  ['작업 공간을 가리키는 junction이면', () => {
+    const link = join(h.tmp, 'link')
+    symlinkSync(h.dirs.workspaces, link, 'junction')
+    return link
+  }],
+  ['이 업무의 폴더 안이면', () => join(h.dirs.workspaces, 'w', '자료')],
+])('입력 폴더가 %s 실행이 실패하고, 다른 업무는 진행한다', async (_, path) => {
+  mkdirSync(join(h.dirs.workspaces, 'w', '자료'), { recursive: true })
+  writeFileSync(join(h.dirs.workspaces, 'w', '자료', 'a'), '1')
+  const source = path()
+  const run = h.start(work(['id: a, kind: script, run: a.py'], input(source)))
+  const other = h.start(work(['id: a, kind: script, run: a.py'], '', 'w2'))
+  await h.tick()
+  expect([h.run(run), h.run(other)]).toEqual(['failed', 'running'])
+  expect(runReason(run)).toContain(source)
+  expect(runReason(run)).toContain('작업 공간')
+}, 5000)
+
+test('다른 업무의 폴더와, 이름이 작업 공간으로 시작하는 폴더는 입력으로 쓸 수 있다', async () => {
+  for (const [i, dir] of [join(h.dirs.workspaces, 'other'), `${h.dirs.workspaces}-2`].entries()) {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'a'), '1')
+    h.start(work(['id: a, kind: script, run: a.py'], input(dir), `w${i}`))
+    await h.tick()
+    expect(h.run()).toBe('running')
+  }
+})
+
+test('시작 요청만 계속 실패해도 이벤트가 쌓이지 않는다', async () => {
+  h.start(single(', idempotent: true'))
+  h.runner.down = 'start'
+  for (let i = 0; i < 10; i++) await h.tick()
+  expect(h.events('runner.unreachable')).toHaveLength(1)
+  expect(h.events('jobs.status')).toHaveLength(1)
+  h.runner.down = false
+  await h.tick()
+  expect(h.runner.started).toHaveLength(1)
+  expect(h.events('runner.reachable')).toEqual([{ jobId: h.stepRow('a').id }])
+})
+
+test('죽이는 요청만 계속 실패해도 이벤트가 쌓이지 않는다', async () => {
+  const run = h.start(single())
+  await h.tick()
+  h.runner.down = 'kill'
+  await h.engine.cancelRun(run, '그만')
+  for (let i = 0; i < 10; i++) await h.tick()
+  expect(h.events('runner.unreachable')).toHaveLength(1)
+  expect(h.events('runner.reachable')).toHaveLength(0)
+})
+
+test('연결이 돌아온 뒤 다시 끊기면 새로 기록한다', async () => {
+  h.start(single())
+  await h.tick()
+  for (const down of [true, true, false, false, true, true, false]) {
+    h.runner.down = down
+    await h.tick()
+  }
+  expect(h.events('runner.unreachable')).toHaveLength(2)
+  expect(h.events('runner.reachable')).toHaveLength(2)
+})
+
+test('여러 번 돌아도 막힌 실행은 한 번만 알리고, 그사이 풀린 실행은 알리지 않는다', async () => {
+  const text = work(['id: a, kind: script, run: a.py'])
+  const collab = work(['id: a, kind: collab, goal: g'])
+  const define = (definition: string) => h.db.prepare("UPDATE work_versions SET definition = ? WHERE work_id = 'w'").run(definition)
+  const run = h.start(text)
+  define(collab)
+  // 두 번째 업무의 요청이 나갈 때는 첫 업무를 이미 본 뒤다.
+  h.start(work(['id: a, kind: script, run: a.py'], '', 'w2'))
+  const again = (then: () => void) => {
+    h.runner.beforeReply = () => { h.runner.beforeReply = undefined; then(); void h.tick().catch(() => {}) }
+  }
+  again(() => {})
+  await expect(h.tick()).rejects.toThrow('collab')
+  again(() => define(text))
+  await h.tick()
+  expect(h.run(run)).toBe('running')
+})
+
+test('이 버전이 모르는 상태의 실행과 단계도 취소한다', async () => {
+  const run = h.start(single())
+  await h.tick()
+  h.db.prepare("UPDATE steps SET status = 'new_state'").run()
+  await h.engine.cancelRun(run, '그만')
+  expect([h.run(), h.step('a')]).toEqual(['cancelled', 'cancelled'])
+
+  const second = h.startRun('w')
+  await h.tick()
+  h.db.prepare("UPDATE runs SET status = 'new_state' WHERE id = ?").run(second)
+  await h.engine.cancelRun(second, '그만')
+  expect([h.run(), h.step('a')]).toEqual(['cancelled', 'cancelled'])
+})
+
+test.each(['succeeded', 'failed'] as const)('%s로 확정하면 사용자가 확정했다는 결과가 남는다', async (outcome) => {
+  const { stepId } = await toNeedsCheck(single())
+  h.engine.resolveStep(stepId, outcome)
+  expect(JSON.parse(h.stepRow('a').result!)).toEqual({ confirmedBy: 'user', outcome })
+})
