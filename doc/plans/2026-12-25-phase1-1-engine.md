@@ -415,7 +415,7 @@ test('되돌린 뒤에는 이전 승인을 쓸 수 없다', ...)
 
 ```ts
 export function effectKey(p: { runId: string; stepKey: string; target: string; sha256: string }): string
-export function nextVersionName(dir: string, name: string): string   // report.docx → report (2).docx → report (3).docx
+export function nextVersionName(existing: string[], name: string): string   // 폴더 목록은 쓰기 트랜잭션 밖에서 읽는다. report.docx → report (2).docx → report (3).docx
 export async function publishFile(ctx: Ctx, p: { runId: string; stepId: string; stepKey: string; target: string; dir: string; name: string; sha256: string; source: string }): Promise<{ state: 'done'; path: string } | { state: 'failed' | 'needs_check'; reason: string }>
 ```
 

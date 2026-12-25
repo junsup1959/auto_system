@@ -4,14 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 현재 상태
 
-업무 자동화 플랫폼(Windows PC 1대, 사용자 1명)을 만드는 저장소다. **아직 코드가 없다.** 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
+업무 자동화 플랫폼(Windows PC 1대, 사용자 1명)을 만드는 저장소다. 지금은 실행 엔진(`packages/protocol`, `apps/hub`)까지 있고, 서버, Runner, bridge, 웹은 아직 없다. 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
 
 - `[확정]`은 바꾸지 않는다. `[기본값]`을 바꾸려면 이유를 먼저 설명한다. `[검증]`은 0단계에서 실제로 확인한다.
 - 유료 서비스와 유료 MCP는 추가하지 않는다.
 
 ## 구현 순서 (18장)
 
-각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 0단계는 끝났다([결과](doc/phase0-results.md)). 지금 해야 할 단계는 **1단계**이며 [doc/plans/phase1-roadmap.md](doc/plans/phase1-roadmap.md)의 순서대로 한다. 단계를 마치면 이 줄을 고친다.
+각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 0단계는 끝났다([결과](doc/phase0-results.md)). 지금 해야 할 단계는 **1단계**이며 [doc/plans/phase1-roadmap.md](doc/plans/phase1-roadmap.md)의 순서대로 한다. 1-1(엔진)을 마쳤고 다음은 1-2(Runner)다. 단계를 마치면 이 줄을 고친다.
 
 0. 통신 검증 (버릴 코드). 시작 전에 Channels, hooks, 서브에이전트, CLI 공식 문서를 다시 확인하고 달라진 점을 알린다. 결과를 `doc/phase0-results.md`에 남기고 사용자 확인을 받는다. **(필수)** 항목이 하나라도 실패하면 멈추고 알린다.
 1. 엔진, 수동 실행. Supervisor, Runner, Caddy, lease, 추가 전용 마이그레이션도 이때 만든다.
@@ -27,12 +27,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 명령
 
-TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). `package.json`이 아직 없으므로 아래는 설계가 정한 이름이다. 만들 때 이 이름을 따르고, 실제 명령이 생기면 이 절을 갱신한다.
+TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). 준비는 Node.js 24 이상과 pnpm을 설치한 뒤 `pnpm install`이다.
 
 | 용도 | 명령 |
 |---|---|
 | 전체 테스트 (`automation-hub`의 `testCommand`) | `pnpm test:all` |
 | 테스트 1개 (Vitest 표준) | `pnpm vitest run <파일> -t "<이름>"` |
+| 타입 검사만 | `pnpm typecheck` |
+
+아래는 아직 없다. 설계가 정한 이름이므로 만들 때 따르고, 만들면 위 표로 옮긴다.
+
+| 용도 | 명령 |
+|---|---|
 | 초기 설치, 프로젝트 등록 | `scripts/init.ps1`, `scripts/init-project.ps1` |
 | 운영 시작, 업무 세션 시작 | `scripts/start-supervisor.ps1`, `scripts/start-work.ps1 <workId>` (`-All`) |
 | 배포, 상태, 되돌리기 | `hubctl deploy <커밋>`, `hubctl status`, `hubctl rollback` |
