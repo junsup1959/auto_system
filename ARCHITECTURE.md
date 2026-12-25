@@ -622,7 +622,7 @@ claude --name weekly-report `
 
 - `<root>`는 운영 폴더(16.2)다.
 - 다시 시작할 때는 `--session-id` 대신 `--resume <UUID>`를 쓴다. `/clear`를 하면 `session_id`가 바뀌므로, 처음 만든 UUID가 아니라 `SessionStart`가 마지막으로 알린 ID를 쓴다.
-- **확인 창 줄이기:** bridge를 로컬 마켓플레이스의 플러그인으로 만들고, `C:\Program Files\ClaudeCode\managed-settings.json`에 `channelsEnabled: true`와 `allowedChannelPlugins`를 등록한다. 그러면 위의 개발용 옵션 대신 `--channels plugin:<이름>@<마켓플레이스>`로 실행해 매번 뜨는 채널 경고가 없어진다. 개인 요금제에서 되는지는 [검증]한다. 안 되면 위의 개발용 옵션을 쓰고 시작할 때마다 PC에서 확인한다.
+- **확인 창 줄이기:** bridge를 로컬 마켓플레이스의 플러그인으로 만들고, `C:\Program Files\ClaudeCode\managed-settings.json`에 `channelsEnabled: true`와 `allowedChannelPlugins`를 등록한다. 그러면 위의 개발용 옵션 대신 `--channels plugin:<이름>@<마켓플레이스>`로 실행해 매번 뜨는 채널 경고가 없어진다. 0단계에서 Max 요금제로 되는 것을 확인했다. 이 방식에서는 bridge 도구 이름이 `mcp__plugin_<플러그인>_bridge__*`로 바뀌므로 허용 규칙도 맞춘다. 이 목록은 기본 허용 목록을 대신하므로 다른 채널 플러그인을 쓰려면 함께 적는다.
 - 폴더 신뢰는 저장소마다 처음 한 번 사용자가 확인한다. 확인 창에 자동으로 키를 입력해 우회하지 않는다.
 - 권한 모드는 `auto`다. 분류기가 명령을 검사하므로 확인 요청이 줄어든다. `bypassPermissions`는 쓰지 않는다. 꼭 확인할 명령은 `ask` 규칙에 넣는다.
 - 예약 시각에 세션이 닫혀 있으면 `waiting_session`으로 두고 알린다. 스크립트 단계는 그 전까지 진행한다.
@@ -697,6 +697,7 @@ interface SessionTransport {
 Channels는 수신 확인을 주지 않고, 채널이 등록되지 않은 세션에 보내면 오류 없이 사라진다. Hub가 `queued → sent → acked → done`으로 추적한다.
 
 - 전송 전에 DB에 저장한다.
+- bridge가 Hub에 연결돼도 채널은 등록되지 않았을 수 있다. 세션이 열릴 때마다 확인 메시지를 보내고, `ack`가 와야 업무를 보낸다. 오지 않으면 "채널 미등록"으로 알린다.
 - 바쁜 세션에 여러 건을 보내면 한꺼번에 전달되므로 업무마다 진행 중인 지시는 1건으로 제한한다. 사용자의 추가 메모와 협업 질문·답변만 예외다.
 - 시간 안에 `ack`가 없으면 `unconfirmed`로 표시한다. 중복 실행 위험이 있어 자동으로 다시 보내지 않고 사용자가 고른다.
 - 재전송해도 `message_id`를 유지하고, 모든 도구 호출은 같은 id로 두 번 와도 결과가 같아야 한다.
@@ -1280,7 +1281,7 @@ Hub가 응답하지 않아도 PC에서 `hubctl status`, `hubctl rollback`으로 
 - [x] bridge와 Claude Code가 협상한 MCP 프로토콜 개정판을 기록한다. `2026-07-28` 이전 개정판이어야 한다(9.2)
 - [x] 원격 승인과 거절이 각각 적용된다 **(필수)**
 - [x] 서브에이전트의 승인 요청도 채널로 오고 원격으로 답할 수 있다 **(필수)**
-- [ ] `managed-settings.json`의 허용 채널 등록으로 경고 없이 채널이 연결된다. 사용 중인 요금제에서 확인한다
+- [x] `managed-settings.json`의 허용 채널 등록으로 경고 없이 채널이 연결된다. 사용 중인 요금제에서 확인한다
 - [x] `auto` 모드에서 `ask` 규칙의 승인 요청이 채널로 전달된다. 원격 승인 시험은 `manual` 모드로도 한다
 - [x] bridge의 연결 대상을 끊었다가 다시 열어도 세션을 유지한 채 재연결된다
 - [x] 터미널에서 먼저 답해도 오류가 없다

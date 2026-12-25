@@ -310,12 +310,10 @@ node ctl.mjs status
 2. **관리자 PowerShell**에서 `C:\Program Files\ClaudeCode\managed-settings.json`을 만든다.
 
    ```powershell
-   $file = 'C:\Program Files\ClaudeCode\managed-settings.json'
-   if (Test-Path $file) { throw '이미 있습니다. 백업하고 직접 합치세요.' }
-   New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
-   $json = '{"channelsEnabled":true,"allowedChannelPlugins":[{"marketplace":"phase0-local","plugin":"phase0-bridge"}]}'
-   [IO.File]::WriteAllText($file, $json)
+   powershell -ExecutionPolicy Bypass -File .\managed-settings.ps1
    ```
+
+   `OK`가 나와야 한다. 이미 파일이 있으면 바꾸지 않고 멈춘다.
 3. 개발용 옵션 없이 시작한다.
 
    ```powershell
@@ -324,7 +322,7 @@ node ctl.mjs status
    node ctl.mjs send "ack하세요"
    ```
 
-- **성공:** 채널 경고 창 없이 시작되고 메시지가 `acked`가 된다. 사용 중인 요금제와 시작 화면의 채널 안내 문구를 적는다. 실패해도 필수 항목이 아니므로 개발용 옵션을 계속 쓴다.
+- **성공:** 채널 경고 창 없이 시작되고 메시지가 `acked`가 된다. 관리자 설정이 없어도 경고 없이 열리고 `connected: true`로 보이므로, `acked`까지 확인해야 한다. 사용 중인 요금제와 시작 화면의 채널 안내 문구를 적는다. 실패해도 필수 항목이 아니므로 개발용 옵션을 계속 쓴다.
 - 이 방식에서는 도구 이름이 `mcp__plugin_phase0-bridge_bridge__ack`처럼 바뀐다.
 
 되돌리기:
@@ -335,7 +333,7 @@ claude plugin uninstall phase0-bridge@phase0-local --scope local
 Pop-Location
 claude plugin marketplace remove phase0-local
 # 관리자 PowerShell. 2번에서 새로 만든 경우에만 지운다
-Remove-Item 'C:\Program Files\ClaudeCode\managed-settings.json'
+powershell -ExecutionPolicy Bypass -File C:\project\auto_system\phase0\managed-settings.ps1 -Remove
 ```
 
 플러그인을 지우지 않고 `config`나 `project`로 시작하면 bridge가 두 개 떠서 서로를 밀어낸다(`bridge_replaced` 이벤트).
