@@ -89,14 +89,15 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 | 함수 | 동작 |
 |---|---|
-| `openDb(file)` | DB를 열고 아래 "설정과 스크립트의 근거"의 pragma를 건다. 파일이 없으면 만들고, 폴더가 없으면 오류다 |
-| `migrate(db, dir?)` | `dir`(기본값 `db/migrations`)의 `.sql`을 이름순으로 적용하고 새로 적용한 파일 이름을 돌려준다 |
+| `openDb(file)` | DB를 열고 아래 "설정과 스크립트의 근거"의 pragma를 건다. 파일이 없으면 만들고, 폴더가 없으면 오류다. WAL 전환이 5초 안에 되지 않으면 `SQLITE_BUSY` 오류다 |
+| `migrate(db, dir?, now?)` | `dir`(기본값 `db/migrations`)의 `.sql`을 이름순으로 적용하고 새로 적용한 파일 이름을 돌려준다. `now`(기본값 현재 시각)가 `applied_at`이 된다 |
 | `appendEvent(db, { type, workId?, runId?, payload? }, now)` | 이벤트 1건을 넣고 `seq`를 돌려준다. `payload`는 JSON 문자열로 저장한다 |
 | `eventsAfter(db, seq, limit = 1000)` | `seq`보다 큰 이벤트를 순서대로 돌려준다. 행의 키는 컬럼 이름 그대로다(`work_id`, `run_id`, `created_at`, `payload`는 문자열) |
 
 ### 마이그레이션
 
 - 파일 하나와 그 `schema_migrations(name, sha256, applied_at)` 행이 한 트랜잭션이다. 도중에 실패하면 그 파일은 흔적이 남지 않고, 앞 파일은 적용된 채 남는다.
+- 파일에 `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`로 시작하는 문장이 있으면 그 파일은 실행하지 않고 거부한다(오류에 파일 이름과 단어를 적는다). 트리거의 `BEGIN ... END`와 주석, 문자열, 따옴표 이름 속의 단어는 받는다. 실행 뒤 트랜잭션이 끝나 있어도 적용 기록을 남기지 않는다.
 - `sha256`은 `CRLF`를 `LF`로 바꾼 내용으로 계산한다. 적용한 파일의 내용이 다르면 `이미 적용한 마이그레이션 파일이 바뀌었습니다: <이름>` 오류다.
 - 적용 기록에는 있고 폴더에는 없는 파일은 오류가 아니다. 직전 버전의 Hub가 새 DB에서 동작해야 한다.
 - 새 파일은 추가만 한다. `DROP`, `RENAME`을 쓰지 않는다(자동 테스트가 검사한다).
@@ -108,11 +109,11 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | 테이블 | 컬럼 | 키와 참조 |
 |---|---|---|
 | `projects` | id, name, folders, origin_url, base_branch, merge_policy, config | 기본키 id |
-| `works` | id, project_id, type, lifetime, name, status, trashed_at, trashed_from, purged_at, restart_required(0), automation_level(`L2`), priority(0), data_policy, current_version | 기본키 id. `project_id`에는 외래 키가 없다 |
+| `works` | id, project_id, type, lifetime, name, status, trashed_at, trashed_from, purged_at, restart_required(0), automation_level(`L2`), priority(0), data_policy, current_version | 기본키 id. `project_id`에는 외래 키가 없다(아래 설명) |
 | `work_versions` | work_id, version, definition, files_hash, approved_at | (work_id, version). → works |
 | `work_tokens` | token_hash, work_id, kind, issued_at, revoked_at | 기본키 token_hash. → works |
 | `sessions` | work_id, session_id, status, model, context_used, last_seen_at | 기본키 work_id(업무당 1행). → works |
-| `runs` | id, work_id, version, trigger_kind, request, status, started_at, ended_at | → works |
+| `runs` | id, work_id, version, trigger_kind, request, status, created_at(대기 순서), started_at, ended_at | → works |
 | `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(수정 요청 의견), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | → steps |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | → runs, steps |
@@ -124,15 +125,18 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `users` | id, name, password_hash, created_at | name 고유 |
 | `auth_sessions` | id, user_id, secret_hash, created_at, expires_at, revoked_at | secret_hash 고유. → users |
 
+`works.project_id`에 외래 키를 두지 않는 이유: 지금은 `projects` 행을 만드는 기능이 없어, 외래 키를 걸면 업무를 저장할 수 없다.
+
 `events`의 수정, 삭제, `INSERT OR REPLACE`를 통한 교체는 DB 트리거가 `RAISE(ABORT)`로 거부한다.
 
 ## 설정과 스크립트의 근거
 
-모두 `apps/hub/src/db/open.ts`의 `openDb`가 거는 SQLite 설정이다. `journal_mode`는 DB 파일에 남고 나머지는 연결에만 적용된다. 되돌리려면 해당 줄을 지운다(`journal_mode`는 `PRAGMA journal_mode = DELETE`도 실행해야 한다). 확인 날짜는 모두 2026-12-25다.
+모두 `apps/hub/src/db/open.ts`의 `openDb`가 거는 SQLite 설정과 재시도다. `journal_mode`는 DB 파일에 남고 나머지는 연결에만 적용된다. 되돌리려면 해당 줄을 지운다(`journal_mode`는 `PRAGMA journal_mode = DELETE`도 실행해야 한다). 확인 날짜는 모두 2026-12-25다.
 
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|
 | `journal_mode = WAL` | 쓰는 중에도 읽을 수 있어야 한다. DB 옆에 `-wal`, `-shm` 파일이 생기므로 DB를 복사할 때 함께 다뤄야 한다 | https://www.sqlite.org/pragma.html#pragma_journal_mode | WAL은 롤백 저널 대신 쓰기 전 로그로 트랜잭션을 구현하며, 한 번 켜면 DB를 다시 열어도 유지된다. |
 | `synchronous = FULL` (자체 결정) | 외부 반영을 기록한 커밋이 정전으로 사라지면 같은 동작을 다시 할 수 있다. 부작용은 커밋마다 디스크 동기화가 한 번 더 드는 것이다 | https://www.sqlite.org/pragma.html#pragma_synchronous , https://github.com/WiseLibs/better-sqlite3/blob/master/docs/compilation.md | WAL에서 `NORMAL`은 정전 때 커밋이 되돌아갈 수 있고 `FULL`은 지속성이 있다. better-sqlite3는 WAL 기본값을 `NORMAL`(1)로 빌드한다. |
 | `foreign_keys = ON` | 없는 실행의 단계 같은 행을 막는다. better-sqlite3가 기본으로 켜지만 빌드 설정에 기대지 않는다 | https://www.sqlite.org/foreignkeys.html#fk_enable | 외래 키 검사는 연결마다 켜야 하며 앞으로의 기본값을 가정하지 말라고 한다. |
-| `busy_timeout = 5000` | 마이그레이션 명령과 Hub가 함께 열었을 때 바로 실패하지 않고 5초까지 기다린다. 값은 자체 결정 | https://www.sqlite.org/pragma.html#pragma_busy_timeout | 잠겨 있을 때 기다리는 시간을 밀리초로 정한다. |
+| `busy_timeout = 5000` | WAL 전환 뒤의 읽기와 쓰기가 잠겨 있을 때 바로 실패하지 않고 5초까지 기다린다. WAL 전환에는 적용하지 않는다(아래 행). 값은 자체 결정 | https://www.sqlite.org/pragma.html#pragma_busy_timeout | 잠겨 있을 때 기다리는 시간을 밀리초로 정한다. |
+| WAL 전환 재시도: `SQLITE_BUSY`면 10 ms 간격으로 모두 5초까지, 그동안 `busy_timeout = 0` (자체 결정) | 두 프로세스가 새 DB 파일을 동시에 열면 `busy_timeout`이 있어도 한쪽이 바로 `SQLITE_BUSY`를 받는다(시험에서 재시도 전 40회 중 14회, 재시도 뒤 100회 중 0회). 5초가 지나면 연결을 닫고 오류를 그대로 던진다 | https://www.sqlite.org/c3ref/busy_handler.html | 교착이 생길 수 있다고 판단하면 busy handler를 부르지 않고 `SQLITE_BUSY`를 돌려준다. |

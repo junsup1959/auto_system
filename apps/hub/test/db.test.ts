@@ -1,8 +1,10 @@
 import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import { Worker } from 'node:worker_threads'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { appendEvent, eventsAfter } from '../src/db/events.ts'
 import { migrate } from '../src/db/migrate.ts'
 import { type Db, openDb } from '../src/db/open.ts'
@@ -126,7 +128,7 @@ function insertRun(): void {
   db.exec(`
     INSERT INTO works (id, project_id, type, lifetime, name, status, data_policy, current_version)
       VALUES ('w', 'p', 'document', 'once', '업무', 'active', 'external_ok', 1);
-    INSERT INTO runs (id, work_id, version, trigger_kind, status) VALUES ('r', 'w', 1, 'manual', 'queued');
+    INSERT INTO runs (id, work_id, version, trigger_kind, status, created_at) VALUES ('r', 'w', 1, 'manual', 'queued', 1);
     INSERT INTO steps (id, run_id, step_key, kind, status, attempt) VALUES ('s', 'r', 'draft', 'agent', 'pending', 1);
   `)
 }
@@ -157,4 +159,86 @@ test('새 버전이 쓴 상태 값도 저장할 수 있다', () => {
   insertRun()
   db.exec("UPDATE runs SET status = 'future_state'; UPDATE steps SET status = 'future_state', kind = 'future_kind';")
   expect(db.prepare('SELECT status FROM runs').pluck().get()).toBe('future_state')
+})
+
+const withFile = (sql: string) => {
+  const dir = copyMigrations()
+  writeFileSync(join(dir, '0002_x.sql'), sql)
+  return dir
+}
+const applied = () => db.prepare('SELECT name FROM schema_migrations').pluck().all()
+
+test.each([
+  ['COMMIT', 'CREATE TABLE half (id TEXT);\nCOMMIT;'],
+  ['COMMIT', 'CREATE TABLE half (id TEXT);\nCOMMIT;\n오류;'],
+  ['ROLLBACK', 'ROLLBACK; CREATE TABLE half (id TEXT);'],
+  ['END', 'CREATE TABLE half (id TEXT);\nEND;'],
+  ['BEGIN', 'BEGIN;\nCREATE TABLE half (id TEXT);'],
+  ['SAVEPOINT', 'CREATE TABLE half (id TEXT); SAVEPOINT a;'],
+  ['RELEASE', 'CREATE TABLE half (id TEXT); RELEASE a;'],
+  ['COMMIT', '\uFEFF-- 설명\n/* 설명 */ commit transaction;\nCREATE TABLE half (id TEXT);'],
+  ['COMMIT', 'CREATE TABLE half (id TEXT);\nCREATE TEMP TRIGGER t AFTER INSERT ON half BEGIN SELECT 1; END;\nCOMMIT'],
+])('트랜잭션 문장(%s)이 있는 파일은 실행하지 않고 거부한다', (word, sql) => {
+  migrate(db)
+  const dir = withFile(sql)
+  expect(() => migrate(db, dir)).toThrow(`트랜잭션 문장을 쓸 수 없습니다: 0002_x.sql (${word})`)
+  expect(tables()).not.toContain('half')
+  expect(applied()).toEqual(['0001_init.sql'])
+  expect(() => migrate(db, dir)).toThrow()
+})
+
+test('트리거의 BEGIN ... END와 주석, 문자열, 이름 속의 단어는 받는다', () => {
+  const dir = withFile(`
+    -- COMMIT;
+    /* ; ROLLBACK; */
+    CREATE TABLE "commit; end" ([rollback;] TEXT DEFAULT 'it''s; COMMIT;', \`;end\` TEXT);
+    CREATE TRIGGER IF NOT EXISTS t AFTER INSERT ON "commit; end"
+    BEGIN
+      SELECT CASE WHEN 1 THEN 'x;' END;
+      DELETE FROM "commit; end" WHERE 0;
+    END;
+  `)
+  expect(migrate(db, dir)).toEqual(['0001_init.sql', '0002_x.sql'])
+})
+
+test('실행 중에 트랜잭션이 끝나면 적용 기록을 남기지 않는다', () => {
+  const exec = db.exec.bind(db)
+  const spy = vi.spyOn(db, 'exec').mockImplementation((sql) => {
+    exec(sql)
+    if (sql.includes('CREATE TRIGGER')) exec('COMMIT')
+    return db
+  })
+  expect(() => migrate(db)).toThrow(/트랜잭션이 끝났습니다/)
+  spy.mockRestore()
+  expect(applied()).toEqual([])
+})
+
+test('적용 시각은 받은 값을 쓴다', () => {
+  migrate(db, undefined, 1234)
+  expect(db.prepare('SELECT applied_at FROM schema_migrations').pluck().all()).toEqual([1234])
+})
+
+test('실행에는 만든 시각이 있어야 한다', () => {
+  migrate(db)
+  insertRun()
+  expect(() => db.exec("INSERT INTO runs (id, work_id, version, trigger_kind, status) VALUES ('r2', 'w', 1, 'manual', 'queued')")).toThrow(/NOT NULL/)
+})
+
+test('다른 연결이 새 파일을 잠그고 있으면 기다렸다가 WAL로 연다', async () => {
+  const file = join(tmp, 'locked.db')
+  const holder = new Worker(
+    `const { parentPort, workerData } = require('node:worker_threads')
+     const db = new (require(workerData.lib))(workerData.file)
+     db.exec('BEGIN IMMEDIATE')
+     parentPort.postMessage('locked')
+     setTimeout(() => { db.exec('COMMIT'); db.close() }, 200)`,
+    { eval: true, workerData: { file, lib: createRequire(import.meta.url).resolve('better-sqlite3') } },
+  )
+  const exited = new Promise((resolve) => holder.once('exit', resolve))
+  await new Promise((resolve) => holder.once('message', resolve))
+  const second = openDb(file)
+  expect(second.pragma('journal_mode', { simple: true })).toBe('wal')
+  expect(second.pragma('busy_timeout', { simple: true })).toBe(5000)
+  second.close()
+  await exited
 })

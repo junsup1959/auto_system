@@ -63,6 +63,7 @@ CREATE TABLE runs (
   trigger_kind  TEXT NOT NULL,
   request       TEXT,
   status        TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
   started_at    INTEGER,
   ended_at      INTEGER
 );
