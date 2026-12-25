@@ -1,9 +1,9 @@
 # 프로세스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 실행 권한(lease)과 쓰기 트랜잭션, 실행·단계·업무·메시지의 상태 전이를 적었다. `writeTx`가 async 함수를 거부하는 것과 업무 저장·영구 삭제 순서를 더했다.
+변경 요약: 새 문서. 실행 권한(lease)과 쓰기 트랜잭션, 실행·단계·업무·메시지의 상태 전이를 적었다. `writeTx`가 async 함수를 거부하는 것과 업무 저장·영구 삭제 순서를 더했다. 실행 엔진의 흐름(준비, `script`·`check` 단계, 재시도, 복구, 취소, 확정)을 더했다.
 
-지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리다. 실행 엔진, 승인, 배포 절차는 아직 없다.
+지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`와 `check` 단계를 진행하는 실행 엔진이다. `agent`, `approval`, `action` 단계와 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다.
 
 ## 실행 권한 (lease)
 
@@ -83,6 +83,66 @@
 
 이벤트는 `type`이 `<kind>.status`, `payload`가 `{ id, from, to, reason, data }`다(`reason`, `data`는 넘기지 않으면 없다). `work_id`, `run_id`는 대상에서 찾아 채운다. 업무 이벤트와 실행에 속하지 않은 메시지의 이벤트는 `run_id`가 비어 있다.
 
+## 실행 흐름
+
+원본은 `apps/hub/src/engine/`이다. `Engine.tick()`은 부를 때마다 DB를 읽어 할 일을 정한다. 메모리에 진행 상태를 두지 않으므로 다시 시작한 뒤에도 같은 경로로 이어진다.
+
+### tick
+
+1. 끝난 실행(`succeeded`, `failed`, `cancelled`)에 `running`으로 남은 작업을 정리한다(아래 "취소").
+2. 진행 중인 실행을 만든 순서대로 하나씩 진행한다.
+3. 진행 중인 실행이 없는 활성 업무마다 대기 중인 실행 1건을 준비하고 진행한다. 순서는 `created_at`, 같으면 넣은 순서다. 실행이 끝나면 같은 tick에서 다음 실행을 시작한다. `needs_check`와 `waiting_*`도 진행 중으로 본다.
+
+- 동시에 불러도 하나만 돈다. 도는 중에 부르면 끝나기 전에 처음부터 한 번 더 본다.
+- 한 실행의 오류는 다른 실행을 막지 않는다. 모두 본 뒤 던진다(2건 이상이면 `AggregateError`). lease를 잃으면 바로 멈춘다.
+- 처리기가 없는 단계 종류와 `command`를 쓰는 `check`는 `UnsupportedStep` 오류다. 상태는 바꾸지 않는다.
+- 이 버전이 모르는 실행 상태나 단계 상태를 만나면 `needs_check`로 바꾼다. 진행 중이던 단계가 없으면 실행만 바뀌며, 이때는 취소만 할 수 있다.
+- 일시정지한 업무는 새 실행과 새 단계를 시작하지 않는다. 이미 시작한 단계의 결과는 받고, 결과에 따른 재시도 준비와 실행 종료도 한다. 이미 시작한 단계의 복구(아래 표의 다시 시작)도 한다.
+
+### 시작과 준비
+
+1. `startRun`이 활성 업무의 현재 버전으로 `queued` 실행과 모든 단계의 `pending` 행을 만들고 `runs.created`를 남긴다. 그 뒤 업무를 고쳐도 이 버전의 정의와 스크립트를 쓴다.
+2. 준비할 때 `runs/.tmp-<runId>-<lease 번호>/`에 `in/<입력 id>/`, `out/`, `templates/`를 만들고 입력과 버전 폴더의 양식을 복사한다. 입력 폴더 안의 링크와 junction은 복사하지 않는다. 사용자가 적은 입력 폴더 자체는 링크여도 읽는다.
+3. 한 트랜잭션에서 실행이 아직 `queued`이고 업무가 활성인지 확인하고, 임시 폴더를 `runs/<runId>/`로 바꾸고, `runs.prepared`(입력 파일마다 경로, 크기, sha256, 그리고 건너뛴 링크)를 남기고, `running`으로 바꾼다.
+
+도중에 꺼지면 `queued`로 남아 처음부터 다시 복사한다. 입력 폴더가 없거나, 읽을 수 없거나, 파일이 하나도 없으면 한 트랜잭션에서 `queued → running → failed`로 끝내고 이유에 경로를 적는다. 디스크 부족처럼 복사할 곳의 문제는 `tick`의 오류이고 실행은 `queued`로 남는다.
+
+### `script`와 `check` 단계
+
+실행 하나에서는 `needs`가 모두 `succeeded`인 `pending` 단계 중 정의에 먼저 적힌 것 하나만 진행한다.
+
+1. 한 트랜잭션에서 단계를 `running`으로 바꾸고, `output` 파일이 남아 있으면 지우고, `jobs`에 `running`을 저장한다. 작업 id는 `steps.id`다.
+2. `runner.start`를 부른다. 다음 tick부터 `runner.query`로 묻는다.
+
+| `runner.query`의 답 | 처리 |
+|---|---|
+| `running` | 다음 tick까지 기다린다 |
+| `exited`, 종료 코드 0 | `output`이 있으면 `out/`의 파일이 비어 있지 않아야 한다. 사본과 기록을 저장하고 `succeeded`. 아니면 실패 |
+| `exited`, 그 밖의 종료 코드, 종료 코드 없음, 시간 초과 | 실패 |
+| `unknown` | `check`이거나 `idempotent: true`면 같은 작업 id로 다시 시작한다. 아니면 단계와 실행이 `needs_check` |
+| 연결 오류(`start`도 같다) | 상태를 두고 `runner.unreachable`을 남긴 뒤 다음 tick에 다시 묻는다. 같은 작업에서 이어지면 이벤트는 한 번만 남긴다 |
+
+단계 상태, 단계 결과(`{ exitCode, timedOut, outputTail }`), 산출물 기록, 작업 기록은 한 트랜잭션이다. 확장자가 `interpreters`에 없거나, 이전 산출물을 지울 수 없거나, 산출물 경로가 링크로 실행 폴더를 벗어나면 단계의 실패다.
+
+모든 단계가 `succeeded`면 실행도 `succeeded`다.
+
+### 실패와 재시도
+
+- `onFail`이 없거나, 이 실행에서 그 단계가 실패한 횟수가 `max`를 넘으면 단계와 실행을 `failed`로 끝낸다. `max: 2`면 세 번째 실패에서 끝난다. 시작하지 않은 뒤 단계는 `pending`으로 남는다.
+- 그 밖에는 `retryStep`과 그 뒤에 이어진 단계마다 `attempt`를 올린 새 `pending` 행을 넣고 `runs.rewound`를 남긴다. 아직 `pending`인 단계는 그대로 쓴다. 단계의 현재 상태는 `attempt`가 가장 큰 행이다.
+- `retryStep`의 새 행 `feedback`에 실패한 단계, 이유, 출력의 끝부분을 넣는다.
+
+### 취소
+
+`cancelRun`은 실행, 끝나지 않은 단계, `queued` 메시지를 한 트랜잭션에서 `cancelled`로 바꾼 뒤 작업을 죽인다. 이미 끝난 실행이면 `ForbiddenTransition`이다. 죽이지 못했거나 그 전에 Hub가 꺼지면, tick이 Runner가 `exited`나 `unknown`이라고 답할 때까지 다시 죽인다. 늦게 온 결과는 `jobs` 행만 고친다.
+
+### `needs_check` 확정
+
+`resolveStep`은 단계와 실행이 모두 `needs_check`일 때만 받는다.
+
+- `succeeded`: `output`이 있으면 `out/`에 비어 있지 않은 파일이 있어야 한다. 없으면 오류이고 상태는 그대로다. 실행은 `running`이 되어 다음 단계로 간다.
+- `failed`: `onFail`을 따르지 않고 실행을 `failed`로 끝낸다.
+
 ## 업무 저장과 영구 삭제
 
 원본은 `apps/hub/src/works/works.ts`다. 입력과 거부 조건은 [functional-spec.md](functional-spec.md)에 있다.
@@ -108,3 +168,4 @@
 |---|---|---|---|
 | `writeTx`, `acquireLease`, `renewLease`를 `BEGIN IMMEDIATE`로 시작 (`apps/hub/src/db/lease.ts`) | lease를 확인한 뒤 커밋할 때까지 다른 연결이 lease를 가져가면 안 된다. 기본값(`DEFERRED`)은 읽은 뒤 쓰기로 올릴 때 `SQLITE_BUSY`가 날 수 있다. 부작용은 쓸 것이 없어도 쓰기 잠금을 잡는 것이며, 다른 연결은 `busy_timeout`(5초)까지 기다린다 | https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions | `IMMEDIATE`는 쓰기 문장을 기다리지 않고 바로 쓰기 트랜잭션을 시작하며, 다른 연결이 쓰는 중이면 `SQLITE_BUSY`가 날 수 있다. 쓰기 트랜잭션은 동시에 하나뿐이다. |
 | better-sqlite3의 `db.transaction(fn).immediate()` 사용, `transition` 안쪽은 `db.transaction(fn)`(savepoint) | 예외가 나면 자동으로 되돌린다. 안쪽 savepoint는 호출한 쪽이 오류를 잡아도 이벤트 없는 상태 변경이 남지 않게 한다 | https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md#transactionfunction---function | 함수가 정상 종료하면 커밋하고 예외면 되돌린다. 트랜잭션 안에서 부르면 savepoint가 되며, async 함수에는 쓸 수 없다. |
+| 입력 폴더의 항목 종류를 `lstat`으로 확인 (`apps/hub/src/engine/prepare.ts`) | 링크나 junction을 따라가 등록하지 않은 폴더의 파일을 복사하지 않는다. 되돌리려면 `copyTree`의 `isSymbolicLink` 줄을 지운다. 부작용은 링크로 넣은 자료가 빠지는 것이며 `runs.prepared`의 `skipped`에 남는다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fslstatpath-options-callback | 심볼릭 링크면 가리키는 파일이 아니라 링크 자체의 정보를 준다. junction은 공식 문서에 없음. 직접 시험: Windows 11, Node 24에서 junction도 링크로 나온다(`apps/hub/test/engine-jobs.test.ts`) |

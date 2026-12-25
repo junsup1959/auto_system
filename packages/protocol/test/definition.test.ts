@@ -37,6 +37,8 @@ test.each<[string, (d: any) => void, string]>([
   ['뒤 단계로 되돌리기', (d) => { d.steps[2].onFail = { retryStep: 'publish', max: 1 } }, 'steps.2.onFail.retryStep'],
   ['앞에 적었지만 이어지지 않은 단계로 되돌리기', (d) => { d.steps[2].needs = []; d.steps[2].onFail = { retryStep: 'draft' } }, 'steps.2.onFail.retryStep'],
   ['수정 요청을 뒤 단계로 되돌리기', (d) => { d.steps[4].onReject = { retryStep: 'publish' } }, 'steps.4.onReject.retryStep'],
+  ['대소문자만 다른 입력 id', (d) => { d.inputs.push({ ...d.inputs[0], id: 'LOGS' }) }, 'inputs.1.id'],
+  ['폴더 이름으로 쓸 수 없는 입력 id', (d) => { d.inputs[0].id = 'aux' }, 'inputs.0.id'],
   ['자료 정책 없음', (d) => { delete d.dataPolicy }, 'dataPolicy'],
   ['local_only에 agent', (d) => { d.dataPolicy = 'local_only' }, 'steps.1.kind'],
   ['local_only에 collab', (d) => { d.dataPolicy = 'local_only'; d.steps[1] = { id: 'draft', kind: 'collab', needs: ['collect'], goal: '요청' } }, 'steps.1.kind'],

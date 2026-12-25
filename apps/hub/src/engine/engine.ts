@@ -1,0 +1,247 @@
+import { randomUUID } from 'node:crypto'
+import { type JobRunner, parseDefinition, type SessionTransport, type WorkDefinition } from '@hub/protocol'
+import type { ArtifactStore } from '../artifacts/store.ts'
+import { appendEvent } from '../db/events.ts'
+import { type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
+import { InvalidDefinition, type Works } from '../works/works.ts'
+import { readySteps } from './graph.ts'
+import { prepareRun, runDir } from './prepare.ts'
+import {
+  type Deps, insertStep, latestSteps, needsCheck, type RunRow, type Step, type StepHandler, storeOutput, UnsupportedStep,
+} from './steps/handler.ts'
+import { DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob } from './steps/job.ts'
+import { isKnownStatus, transition } from './transition.ts'
+
+export interface Limits {
+  maxActiveSessions: number
+  ackTimeoutSec: number
+}
+
+export interface EngineDeps {
+  ctx: Ctx
+  works: Works
+  artifacts: ArtifactStore
+  runner: JobRunner
+  transport: SessionTransport
+  workspaceRoot: string
+  /** 확장자(소문자) -> 스크립트 경로 앞에 붙일 명령 */
+  interpreters?: Record<string, string[]>
+  limits?: Limits
+}
+
+const HANDLERS: Partial<Record<Step['kind'], StepHandler>> = {
+  script: jobHandler,
+  check: jobHandler,
+}
+
+const ENDED = `('succeeded', 'failed', 'cancelled')`
+const RUN = 'SELECT r.id, r.work_id, r.version, r.status, w.status AS work_status FROM runs r JOIN works w ON w.id = r.work_id'
+
+export class Engine {
+  private readonly deps: Deps
+  private ticking: Promise<void> | undefined
+  private again = false
+
+  constructor(deps: EngineDeps) {
+    this.deps = {
+      ...deps,
+      interpreters: deps.interpreters ?? DEFAULT_INTERPRETERS,
+      limits: deps.limits ?? { maxActiveSessions: 2, ackTimeoutSec: 120 },
+    }
+  }
+
+  /** 실행을 대기열에 넣는다. 진행은 tick이 한다. */
+  startRun(workId: string, opts: { request?: string } = {}): string {
+    const { ctx } = this.deps
+    const runId = randomUUID()
+    writeTx(ctx, () => {
+      const work = ctx.db.prepare('SELECT status, current_version AS version FROM works WHERE id = ?').get(workId) as
+        | { status: string; version: number }
+        | undefined
+      if (work?.status !== 'active') throw new Error(`활성 업무만 실행할 수 있습니다: ${workId}`)
+      const def = this.definition(workId, work.version)
+      ctx.db
+        .prepare(
+          `INSERT INTO runs (id, work_id, version, trigger_kind, request, status, created_at)
+           VALUES (?, ?, ?, 'manual', ?, 'queued', ?)`,
+        )
+        .run(runId, workId, work.version, opts.request ?? null, ctx.clock.now())
+      for (const step of def.steps) insertStep(ctx, runId, step)
+      appendEvent(ctx.db, { type: 'runs.created', workId, runId, payload: { version: work.version } }, ctx.clock.now())
+    })
+    return runId
+  }
+
+  /** 할 일이 없을 때까지 진행한다. 도는 중에 부르면 같은 tick이 한 번 더 본다. */
+  tick(): Promise<void> {
+    this.again = true
+    this.ticking ??= this.loop()
+    return this.ticking
+  }
+
+  /** 취소를 먼저 저장하고 작업을 죽인다. 죽이지 못한 작업은 tick이 이어서 정리한다. */
+  async cancelRun(runId: string, reason: string): Promise<void> {
+    const { ctx } = this.deps
+    const { db } = ctx
+    const ids = (sql: string) => db.prepare(sql).pluck().all(runId) as string[]
+    const run = writeTx(ctx, () => {
+      const row = this.run(runId)
+      transition(ctx, 'run', runId, 'cancelled', { reason })
+      for (const id of ids(`SELECT id FROM steps WHERE run_id = ? AND status NOT IN ${ENDED}`)) {
+        transition(ctx, 'step', id, 'cancelled', { reason })
+      }
+      for (const id of ids(`SELECT id FROM messages WHERE run_id = ? AND state = 'queued'`)) {
+        transition(ctx, 'message', id, 'cancelled', { reason })
+      }
+      return row
+    })
+    const jobs = ids(`SELECT j.id FROM jobs j JOIN steps s ON s.id = j.step_id WHERE s.run_id = ? AND j.state = 'running'`)
+    for (const jobId of jobs) await killJob(this.deps, run, jobId)
+  }
+
+  /** 사용자가 needs_check의 결과를 확정한다. */
+  resolveStep(stepId: string, outcome: 'succeeded' | 'failed'): void {
+    const { ctx } = this.deps
+    writeTx(ctx, () => {
+      const runId = ctx.db.prepare('SELECT run_id FROM steps WHERE id = ?').pluck().get(stepId) as string | undefined
+      if (runId === undefined) throw new Error(`단계가 없습니다: ${stepId}`)
+      const run = this.run(runId)
+      const row = latestSteps(ctx, runId).find((r) => r.id === stepId)
+      if (row?.status !== 'needs_check' || run.status !== 'needs_check') {
+        throw new Error(`확인을 기다리는 단계가 아닙니다: ${stepId}`)
+      }
+      const why = { reason: '사용자가 확정' }
+      if (outcome === 'succeeded') {
+        const def = this.definition(run.work_id, run.version)
+        const step = def.steps.find((s) => s.id === row.stepKey)!
+        const problem = storeOutput(this.deps, { run, def, step, row, dir: runDir(this.deps, run) })
+        if (problem !== undefined) throw new Error(`성공으로 확정할 수 없습니다. ${problem}`)
+      }
+      transition(ctx, 'step', stepId, outcome, why)
+      transition(ctx, 'run', runId, outcome === 'succeeded' ? 'running' : 'failed', why)
+    })
+  }
+
+  private async loop(): Promise<void> {
+    // ticking이 채워진 뒤에 시작한다.
+    await Promise.resolve()
+    const errors: unknown[] = []
+    try {
+      while (this.again) {
+        this.again = false
+        await this.pass(errors)
+      }
+    } finally {
+      this.ticking = undefined
+    }
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) throw new AggregateError(errors, `실행 ${errors.length}건을 진행하지 못했습니다`)
+  }
+
+  /** 모든 실행을 한 번씩 본다. 한 실행의 오류가 다른 실행을 막지 않는다. */
+  private async pass(errors: unknown[]): Promise<void> {
+    const { db } = this.deps.ctx
+    const attempt = async (work: () => Promise<void>) => {
+      try {
+        await work()
+      } catch (error) {
+        // lease를 잃었으면 더 할 수 있는 일이 없다.
+        if (error instanceof LeaseLostError) throw error
+        errors.push(error)
+      }
+    }
+
+    const orphans = db
+      .prepare(
+        `SELECT j.id AS job_id, r.id, r.work_id FROM jobs j JOIN steps s ON s.id = j.step_id JOIN runs r ON r.id = s.run_id
+         WHERE j.state = 'running' AND r.status IN ${ENDED}`,
+      )
+      .all() as { job_id: string; id: string; work_id: string }[]
+    for (const job of orphans) await attempt(() => reapJob(this.deps, job, job.job_id))
+
+    const open = db
+      .prepare(`SELECT id FROM runs WHERE status NOT IN ('queued', 'needs_check', 'succeeded', 'failed', 'cancelled') ORDER BY created_at, rowid`)
+      .pluck()
+      .all() as string[]
+    for (const id of open) await attempt(() => this.advance(id))
+
+    // 앞 실행이 끝나면 같은 업무의 다음 실행이 나온다. 준비하지 못한 실행은 이번에 다시 보지 않는다.
+    const seen = new Set<string>()
+    for (;;) {
+      const next = this.nextRuns().filter((run) => !seen.has(run.id))
+      if (next.length === 0) return
+      for (const run of next) {
+        seen.add(run.id)
+        await attempt(async () => {
+          await prepareRun(this.deps, run, this.definition(run.work_id, run.version))
+          await this.advance(run.id)
+        })
+      }
+    }
+  }
+
+  /** 진행 중인 실행이 없는 활성 업무마다 가장 먼저 만든 대기 실행 */
+  private nextRuns(): RunRow[] {
+    const queued = this.deps.ctx.db
+      .prepare(
+        `${RUN} WHERE r.status = 'queued' AND w.status = 'active' AND NOT EXISTS (
+           SELECT 1 FROM runs o WHERE o.work_id = r.work_id AND o.status <> 'queued' AND o.status NOT IN ${ENDED})
+         ORDER BY r.created_at, r.rowid`,
+      )
+      .all() as RunRow[]
+    const works = new Set<string>()
+    return queued.filter((run) => !works.has(run.work_id) && works.add(run.work_id))
+  }
+
+  /** 기다려야 할 때까지 한 단계씩 진행한다. 매번 DB를 다시 읽는다. */
+  private async advance(runId: string): Promise<void> {
+    const { ctx } = this.deps
+    for (;;) {
+      const run = this.run(runId)
+      if (['queued', 'needs_check', 'succeeded', 'failed', 'cancelled'].includes(run.status)) return
+      const rows = latestSteps(ctx, runId)
+
+      const unknown = rows.find((r) => !isKnownStatus('step', r.status))
+      if (unknown || !isKnownStatus('run', run.status)) {
+        const row = unknown ?? rows.find((r) => r.status === 'running' || r.status === 'waiting')
+        writeTx(ctx, () => needsCheck(ctx, { run, row }, '이 버전이 모르는 상태입니다'))
+        return
+      }
+      if (rows.every((r) => r.status === 'succeeded')) {
+        writeTx(ctx, () => transition(ctx, 'run', runId, 'succeeded'))
+        return
+      }
+
+      const def = this.definition(run.work_id, run.version)
+      const current = rows.find((r) => r.status === 'running' || r.status === 'waiting')
+      if (!current && run.work_status !== 'active') return
+      const key = current?.stepKey ?? readySteps(def, rows)[0]
+      const row = rows.find((r) => r.stepKey === key)
+      const step = def.steps.find((s) => s.id === key)
+      if (!row || !step) throw new Error(`진행할 단계를 찾을 수 없습니다: 실행 ${runId}`)
+
+      const handler = HANDLERS[step.kind]
+      if (!handler) throw new UnsupportedStep(step.kind, step.id)
+      const task = { run, def, step, row, dir: runDir(this.deps, run) }
+      const changed = current ? await handler.resume(this.deps, task) : await handler.start(this.deps, task)
+      if (!changed) return
+    }
+  }
+
+  private run(runId: string): RunRow {
+    const row = this.deps.ctx.db.prepare(`${RUN} WHERE r.id = ?`).get(runId) as RunRow | undefined
+    if (!row) throw new Error(`실행이 없습니다: ${runId}`)
+    return row
+  }
+
+  /** 실행이 시작할 때의 정의 */
+  private definition(workId: string, version: number): WorkDefinition {
+    const text = this.deps.ctx.db
+      .prepare('SELECT definition FROM work_versions WHERE work_id = ? AND version = ?')
+      .pluck()
+      .get(workId, version) as string
+    const parsed = parseDefinition(text)
+    if (!parsed.ok) throw new InvalidDefinition(parsed.problems)
+    return parsed.value
+  }
+}

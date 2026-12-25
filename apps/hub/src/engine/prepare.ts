@@ -1,0 +1,133 @@
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
+import { lstat, mkdir, open, readdir, rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { WorkDefinition } from '@hub/protocol'
+import { resolveInside } from '../artifacts/store.ts'
+import { appendEvent } from '../db/events.ts'
+import { writeTx } from '../db/lease.ts'
+import type { Deps, RunRow } from './steps/handler.ts'
+import { transition } from './transition.ts'
+
+interface CopiedFile {
+  /** '/'로 구분한 상대 경로 */
+  path: string
+  size: number
+  sha256: string
+}
+
+/** 원본의 문제. 실행을 실패로 끝낸다. 대상 쪽 문제(디스크 부족 등)는 그대로 던져 다음 tick에 다시 한다. */
+class InputError extends Error {}
+
+async function reading<T>(path: string, work: Promise<T>): Promise<T> {
+  try {
+    return await work
+  } catch (error) {
+    throw new InputError(`입력을 읽을 수 없습니다: ${path} (${(error as Error).message})`)
+  }
+}
+
+async function copyFile(from: string, to: string): Promise<Omit<CopiedFile, 'path'>> {
+  const source = await reading(from, open(from, 'r'))
+  try {
+    const { atime, mtime } = await reading(from, source.stat())
+    const target = await open(to, 'wx')
+    try {
+      const hash = createHash('sha256')
+      const buffer = Buffer.allocUnsafe(1024 * 1024)
+      let size = 0
+      for (;;) {
+        const { bytesRead } = await reading(from, source.read(buffer, 0, buffer.length))
+        if (bytesRead === 0) break
+        const chunk = buffer.subarray(0, bytesRead)
+        hash.update(chunk)
+        size += bytesRead
+        await target.writeFile(chunk)
+      }
+      await target.utimes(atime, mtime)
+      return { size, sha256: hash.digest('hex') }
+    } finally {
+      await target.close()
+    }
+  } finally {
+    await source.close()
+  }
+}
+
+/** 폴더 안의 링크와 junction은 복사하지 않고 skipped에 적는다. */
+async function copyTree(from: string, to: string): Promise<{ files: CopiedFile[]; skipped: string[] }> {
+  const files: CopiedFile[] = []
+  const skipped: string[] = []
+  const walk = async (rel: string) => {
+    await mkdir(join(to, rel), { recursive: true })
+    const names = await reading(join(from, rel), readdir(join(from, rel)))
+    for (const name of names.sort()) {
+      const path = rel === '' ? name : `${rel}/${name}`
+      const full = join(from, path)
+      // readdir의 종류는 클라우드 동기화 파일도 링크로 볼 수 있어 lstat을 쓴다.
+      const stat = await reading(full, lstat(full))
+      if (stat.isSymbolicLink()) skipped.push(path)
+      else if (stat.isDirectory()) await walk(path)
+      else files.push({ path, ...(await copyFile(full, join(to, path))) })
+    }
+  }
+  await walk('')
+  return { files, skipped }
+}
+
+export function runDir(deps: Deps, run: Pick<RunRow, 'id' | 'work_id'>): string {
+  return resolveInside(deps.workspaceRoot, `${run.work_id}/runs/${run.id}`)
+}
+
+/**
+ * 실행 폴더를 만들고 running으로 바꾼다. 원본에 문제가 있으면 failed로 끝낸다.
+ * 임시 폴더에 모두 복사한 뒤 상태와 함께 바꾸므로, 도중에 꺼지면 queued에서 처음부터 다시 한다.
+ */
+export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): Promise<void> {
+  const { ctx, works } = deps
+  const final = runDir(deps, run)
+  const parent = join(final, '..')
+  const prefix = `.tmp-${run.id}-`
+  // lease 번호를 넣어 이전 Hub의 복사와 섞이지 않게 한다.
+  const temp = join(parent, `${prefix}${ctx.lease.epoch}`)
+  /** 복사하는 사이에 취소하거나 일시정지했으면 false */
+  const waiting = () =>
+    ctx.db
+      .prepare(`SELECT 1 FROM runs r JOIN works w ON w.id = r.work_id WHERE r.id = ? AND r.status = 'queued' AND w.status = 'active'`)
+      .get(run.id) !== undefined
+
+  try {
+    await rm(temp, { recursive: true, force: true })
+    for (const name of ['in', 'out', 'templates']) await mkdir(join(temp, name), { recursive: true })
+
+    const inputs: ({ id: string; path: string } & Awaited<ReturnType<typeof copyTree>>)[] = []
+    for (const { id, path } of def.inputs) {
+      const copied = await copyTree(path, join(temp, 'in', id))
+      if (copied.files.length === 0) throw new InputError(`입력 폴더에 파일이 없습니다: ${path}`)
+      inputs.push({ id, path, ...copied })
+    }
+    const templates = join(works.versionDir(run.work_id, run.version), 'templates')
+    if (existsSync(templates)) await copyTree(templates, join(temp, 'templates'))
+
+    writeTx(ctx, () => {
+      if (!waiting()) return
+      mkdirSync(parent, { recursive: true })
+      rmSync(final, { recursive: true, force: true })
+      renameSync(temp, final)
+      for (const name of readdirSync(parent)) {
+        if (name.startsWith(prefix)) rmSync(join(parent, name), { recursive: true, force: true })
+      }
+      appendEvent(ctx.db, { type: 'runs.prepared', workId: run.work_id, runId: run.id, payload: { inputs } }, ctx.clock.now())
+      transition(ctx, 'run', run.id, 'running')
+    })
+  } catch (error) {
+    if (!(error instanceof InputError)) throw error
+    writeTx(ctx, () => {
+      if (!waiting()) return
+      transition(ctx, 'run', run.id, 'running')
+      transition(ctx, 'run', run.id, 'failed', { reason: error.message })
+    })
+  } finally {
+    await rm(temp, { recursive: true, force: true })
+  }
+}

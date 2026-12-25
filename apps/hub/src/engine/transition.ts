@@ -86,6 +86,11 @@ function isAllowed(kind: Kind, row: Row, to: string): boolean {
   return table[row.status]!.includes(to)
 }
 
+/** 이 버전이 아는 상태인가. 새 버전이 쓴 값이면 false다(16.4). */
+export function isKnownStatus(kind: Kind, status: string): boolean {
+  return Object.hasOwn(TABLE[kind], status)
+}
+
 /** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. */
 export function transition(
   ctx: Ctx,

@@ -108,6 +108,14 @@ export const workDefinitionSchema = z
     const byId = new Map<string, Step>()
     const outputs = new Set<string>()
 
+    // 입력은 in/<id> 폴더로 복사한다.
+    const inputs = new Set<string>()
+    def.inputs.forEach(({ id }, i) => {
+      if (!isInsidePath(id)) report(['inputs', i, 'id'], `폴더 이름으로 쓸 수 없는 id입니다: ${id}`)
+      if (inputs.has(id.toLowerCase())) report(['inputs', i, 'id'], `입력 id가 겹칩니다: ${id}`)
+      inputs.add(id.toLowerCase())
+    })
+
     def.steps.forEach((step, i) => {
       if (byId.has(step.id)) report(['steps', i, 'id'], `단계 id가 겹칩니다: ${step.id}`)
       else byId.set(step.id, step)

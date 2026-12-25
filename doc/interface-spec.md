@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다.
+변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check` 단계)이다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -61,6 +61,7 @@
 
 - 단계 `id`와 파일 산출물 이름은 겹치지 않는다. 산출물 이름은 대소문자와 `/`, `\`를 구분하지 않고 비교한다.
 - `show`와 `artifact`가 산출물을 가리킬 때는 `output`에 적은 글자 그대로 적어야 한다(대소문자, 구분자 포함).
+- `inputs`의 `id`는 대소문자를 구분하지 않고 겹치지 않으며, Windows 장치 이름(`aux` 등)은 쓸 수 없다. 입력을 이 이름의 폴더로 복사하기 때문이다.
 - `needs`는 있는 단계만 가리키고 순환하지 않는다.
 - `retryStep`은 자신이나 선행 단계(`needs`를 따라 거슬러 올라간 단계)다.
 - `show`는 선행 단계의 산출물, 선행 단계의 id, `diff`, `review`만 쓸 수 있다.
@@ -130,6 +131,46 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 `purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`)다.
 
+### 실행 엔진
+
+처리 순서는 [process-spec.md](process-spec.md)의 "실행 흐름"에 있다.
+
+`new Engine({ ctx, works, artifacts, runner, transport, workspaceRoot, interpreters?, limits? })`. `workspaceRoot`는 `Works`의 `workspaces`와 같은 폴더여야 한다. `interpreters`를 넘기면 아래 기본값을 모두 대신한다. `limits`는 `{ maxActiveSessions, ackTimeoutSec }`(기본값 2, 120)이고 `transport`와 함께 아직 쓰지 않는다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `startRun(workId, { request? })` | 실행 id. 활성 업무가 아니면 `Error`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
+| `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`), lease를 잃었으면 `LeaseLostError` |
+| `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`. Runner에 닿지 못한 것은 오류가 아니다 |
+| `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나 산출물이 없으면 `Error` |
+| `readySteps(def, latest)`, `rewind(def, latest, retryStep)` | 시작할 수 있는 단계, 새 시도가 필요한 단계의 id. `latest`는 단계마다 가장 최근 시도 |
+
+| 이벤트 | `payload` |
+|---|---|
+| `runs.created` | `{ version }` |
+| `runs.prepared` | `{ inputs: [{ id, path, files: [{ path, size, sha256 }], skipped }] }` |
+| `runs.rewound` | `{ retryStep, steps }` |
+| `jobs.status` | `{ id, state, exitCode }`. `state`는 `running`, `exited`, `unknown`이며 `running`에는 `exitCode`가 없다 |
+| `runner.unreachable` | `{ jobId, message }` |
+
+### 스크립트 규격
+
+`script`와 `check` 단계의 `run` 파일이 지켜야 하는 약속이다.
+
+| 항목 | 값 |
+|---|---|
+| 명령 | `[...interpreters[확장자], <버전 폴더>/scripts/<run>]`. 확장자는 대소문자를 구분하지 않는다. 다른 인자는 없다 |
+| 작업 폴더 | 실행 폴더 `<workspaceRoot>/<workId>/runs/<runId>/` |
+| `HUB_IN` | 입력 사본. `<HUB_IN>/<입력 id>/` |
+| `HUB_OUT` | 산출물을 쓰는 폴더. 단계의 `output`은 이 폴더 기준이며, 이 실행의 앞 단계가 만든 파일도 여기에 있다 |
+| `HUB_TEMPLATES` | 양식 사본. 양식이 없으면 빈 폴더 |
+| 성공 | 종료 코드 0. `output`이 있으면 비어 있지 않은 파일도 있어야 한다 |
+| 실패 | 그 밖의 종료 코드, `timeoutSec` 초과 |
+
+- `JobSpec.env`에는 위 세 변수만 넣는다. 경로는 모두 절대 경로다.
+- 단계를 시작하기 전에 `output` 파일을 지운다. 다른 파일은 지난 시도의 것이 남아 있을 수 있다.
+- `.ps1`은 스크립트를 중단시키는 오류나 `exit <번호>`가 있어야 0이 아닌 코드로 끝난다. 첫 줄에 `$ErrorActionPreference = 'Stop'`을 두는 것이 안전하다.
+
 ### 마이그레이션
 
 - 파일 하나와 그 `schema_migrations(name, sha256, applied_at)` 행이 한 트랜잭션이다. 도중에 실패하면 그 파일은 흔적이 남지 않고, 앞 파일은 적용된 채 남는다.
@@ -176,3 +217,11 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `foreign_keys = ON` | 없는 실행의 단계 같은 행을 막는다. better-sqlite3가 기본으로 켜지만 빌드 설정에 기대지 않는다 | https://www.sqlite.org/foreignkeys.html#fk_enable | 외래 키 검사는 연결마다 켜야 하며 앞으로의 기본값을 가정하지 말라고 한다. |
 | `busy_timeout = 5000` | WAL 전환 뒤의 읽기와 쓰기가 잠겨 있을 때 바로 실패하지 않고 5초까지 기다린다. WAL 전환에는 적용하지 않는다(아래 행). 값은 자체 결정 | https://www.sqlite.org/pragma.html#pragma_busy_timeout | 잠겨 있을 때 기다리는 시간을 밀리초로 정한다. |
 | WAL 전환 재시도: `SQLITE_BUSY`면 10 ms 간격으로 모두 5초까지, 그동안 `busy_timeout = 0` (자체 결정) | 두 프로세스가 새 DB 파일을 동시에 열면 `busy_timeout`이 있어도 한쪽이 바로 `SQLITE_BUSY`를 받는다(시험에서 재시도 전 40회 중 14회, 재시도 뒤 100회 중 0회). 5초가 지나면 연결을 닫고 오류를 그대로 던진다 | https://www.sqlite.org/c3ref/busy_handler.html | 교착이 생길 수 있다고 판단하면 busy handler를 부르지 않고 `SQLITE_BUSY`를 돌려준다. |
+
+아래는 스크립트 실행 명령의 기본값이다(`apps/hub/src/engine/steps/job.ts`의 `DEFAULT_INTERPRETERS`). 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 지우거나 `interpreters`로 다른 값을 넘긴다. 확인 날짜는 2026-12-25다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `.py`: `python -X utf8` | 한글 파일과 출력을 PC의 코드 페이지와 관계없이 UTF-8로 다룬다. PATH의 `python`을 쓰므로 Python이 설치돼 있어야 한다 | https://docs.python.org/3/using/cmdline.html#cmdoption-X | `-X utf8`은 Python의 UTF-8 모드를 켠다. |
+| `.ps1`: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` | 사용자 프로필에 따라 결과가 달라지지 않고, PC의 실행 정책이 등록한 스크립트를 막지 않게 한다. 부작용은 이 프로세스에서 실행 정책 검사가 꺼지는 것이며, 등록한 파일만 실행하므로 받아들인다. `-File`은 뒤에 경로가 오므로 마지막에 둔다 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe?view=powershell-5.1 | `-NoProfile`은 프로필을 읽지 않는다. `-ExecutionPolicy`는 그 세션에만 적용되고 레지스트리의 정책은 바꾸지 않는다. 스크립트가 `exit`로 끝나면 그 번호가 종료 코드가 되고, 스크립트를 중단시키는 오류는 1이다. |
+| `.mjs`: `process.execPath` | Hub와 같은 Node로 실행해 PATH의 다른 버전을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/process.html#processexecpath | Node 프로세스를 시작한 실행 파일의 절대 경로다. |
