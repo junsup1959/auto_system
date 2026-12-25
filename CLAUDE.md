@@ -46,7 +46,7 @@ TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). `p
 - **Supervisor** (`apps/supervisor`, `hubctl` 포함): Caddy, Hub, Runner의 시작과 감시, Hub 버전 전환과 되돌리기. 자동 배포 대상이 아니다.
 - **Hub** (`apps/hub`): API, 트리거, 실행 엔진, 승인, 외부 반영, Discord, SQLite. 버전을 바꿔 끼울 수 있어야 한다.
 - **Runner** (`apps/runner`): 스크립트와 테스트 프로세스. Hub가 죽거나 바뀌어도 작업이 유지된다.
-- **Claude 세션**: 업무 1개 = 세션 1개. 사용자가 PC에서 띄우며, **bridge** (`apps/bridge`, stdio MCP + Channels)가 Hub로 WebSocket을 맺는다. 실제 작업은 `work-*` 서브에이전트가 한다.
+- **Claude 세션**: 업무 1개 = 세션 1개. 사용자가 PC에서 띄우며, **bridge** (`apps/bridge`, stdio MCP + Channels)가 Hub로 WebSocket을 맺는다. 작업을 직접 할지 `work-*` 서브에이전트에 맡길지는 세션이 정한다.
 - `packages/protocol`: 위 프로세스들과 웹이 공유하는 zod 스키마와 타입.
 
 소스 저장소와 운영 폴더(`C:/hub/`, 16.2)는 완전히 분리한다. 업무 정의, 설정, `.run/`의 기준은 운영 폴더이고, 소스의 `works/`, `config/`는 초기값이다.
