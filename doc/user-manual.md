@@ -1,9 +1,9 @@
 # 사용 매뉴얼
 
 최종 수정일: 2026-12-26
-변경 요약: `apps/runner` 패키지의 설정(`type: module`, `typecheck`, `tsconfig.json`)을 더했다. `private: true`를 적은 파일의 수를 바로잡았다.
+변경 요약: `apps/runner` 패키지의 설정(`type: module`, `typecheck`, `tsconfig.json`)을 더했다. `private: true`를 적은 파일의 수를 바로잡았다. Runner를 직접 띄우고 끄는 방법과 `@hub/hub` 개발 의존성을 더했다.
 
-아직 실행할 수 있는 프로그램은 없다. 여기에는 개발 환경만 적는다.
+지금 실행할 수 있는 프로그램은 Runner뿐이다. Runner에 일을 시키는 Hub 프로세스는 아직 없으므로 평소에 띄울 필요는 없다.
 
 ## 개발 환경 설치
 
@@ -26,16 +26,42 @@ pnpm install     # 저장소 루트에서
 
 강제 종료 시험(`apps/hub/test/e2e-crash*.test.ts`)은 업무 하나를 끝까지 실행하면서 쓰기마다 Hub를 꺼 본다. 실패하면 `n=<몇 번째 쓰기> (<마지막으로 저장한 이벤트>)`와 이유가 나온다. 테스트는 임시 폴더만 쓰고 Claude를 부르지 않는다.
 
+## Runner 띄우고 끄기
+
+스크립트를 실행하는 프로세스다. **로그인한 자기 계정의 터미널에서** 띄운다. 서비스나 "로그온 여부에 관계없이 실행"하는 예약 작업으로 띄우면, 다시 떴을 때 아직 도는 프로그램을 알아보지 못할 수 있다.
+
+```powershell
+node apps/runner/src/main.ts "C:/hub-test"     # 저장소 루트에서. 데이터 폴더가 없으면 만든다
+```
+
+`Runner가 준비됐습니다: C:\hub-test`가 나오면 준비된 것이다. 이 창을 열어 둔다. 데이터 폴더마다 하나만 뜬다. 같은 폴더는 항상 같은 경로로 적는다. 링크나 다른 드라이브 문자로 적으면 다른 폴더로 보아 두 개가 뜰 수 있다.
+
+끄기 전에 도는 작업이 있는지 다른 터미널에서 확인한다. `running`이 0이면 창에서 Ctrl+C를 누른다.
+
+```powershell
+cd apps/runner
+@'
+import { RunnerClient } from '@hub/hub'
+console.log(await new RunnerClient({ dataDir: 'C:/hub-test' }).health())
+'@ | node --input-type=module -
+```
+
+Ctrl+C는 작업을 기다리지 않는다. 도는 스크립트는 함께 끝나고, 그 작업의 결과는 알 수 없는 것(`unknown`)이 된다.
+
+Runner는 `<데이터 폴더>/runner/`에 `token`(요청을 확인하는 비밀값), `runner.log`(문제 기록), `jobs/`(작업마다 기록과 출력)를 만든다. `token`은 다른 사람에게 보이지 않게 한다. 데이터 폴더를 읽을 수 있는 계정은 `token`도 읽을 수 있다.
+
 ## 문제 해결
 
 | 증상 | 해결 |
 |---|---|
 | 새 터미널에서 `pnpm`을 찾지 못함 | `%APPDATA%\npm`이 PATH에 있는지 확인한다 |
+| `이 데이터 폴더의 Runner가 이미 떠 있습니다` | 먼저 띄운 Runner를 그대로 쓰거나, 그것을 끄고 다시 띄운다 |
+| `Runner를 시작할 수 없습니다: ...` | 이유를 고치고 다시 띄운다. 같은 이유가 `<데이터 폴더>/runner/runner.log`에도 있다 |
 | `ERR_PNPM_IGNORED_BUILDS` | 의존성의 빌드 스크립트가 막힌 것이다. 필요한 패키지인지 확인한 뒤 `pnpm-workspace.yaml`의 `allowBuilds`에 적는다 |
 
 ## 설정과 스크립트의 근거
 
-확인 날짜: 2026-12-25. `apps/runner`를 더한 항목(package.json의 `type: module`, `scripts.typecheck`, tsconfig.json의 `extends`와 `include`)은 2026-12-26에 다시 확인했다.
+확인 날짜: 2026-12-25. `apps/runner`를 더한 항목(package.json의 `type: module`, `scripts.typecheck`, tsconfig.json의 `extends`와 `include`)과 Runner를 더한 두 항목(`@hub/hub`, `.ts` 직접 실행)은 2026-12-26에 다시 확인했다.
 
 이 설정들은 저장소의 파일만 바꾼다. 레지스트리, 작업 스케줄러, 권한은 건드리지 않는다. `pnpm install`은 `node_modules/`, `pnpm-lock.yaml`, `%LOCALAPPDATA%\pnpm\store`를 만든다. 되돌리려면 `node_modules/`를 지우고 lockfile은 Git으로 되돌린다(pnpm store는 다른 프로젝트와 함께 쓰므로 그대로 둔다).
 
@@ -46,6 +72,8 @@ pnpm install     # 저장소 루트에서
 | package.json `packageManager: pnpm@12.30.1` (루트) | 줄을 지운다 | 설치 결과가 PC마다 달라지지 않게 함. 지우면 각 PC의 pnpm 버전을 그대로 쓴다. 부작용: 버전이 다르면 pnpm이 적힌 버전을 내려받아 실행한다 | https://pnpm.io/package_json | 정확한 버전을 적으면 다른 버전의 pnpm으로 실행할 때 적힌 버전으로 바꿔 실행한다 |
 | package.json `engines.node: >=24` (루트) | 줄을 지운다 | Node.js 24 LTS를 기준으로 함(자체 결정). 없으면 낮은 버전에서 설치해도 알려 주지 않는다. 부작용: `engineStrict`를 켜지 않았으므로 낮은 버전에서는 설치를 막지 않고 경고만 한다 | https://pnpm.io/package_json | `engineStrict`가 꺼져 있으면 프로젝트의 `engines.node`가 맞지 않을 때 경고를 출력하고, 켜져 있으면 설치가 실패한다 |
 | `packages/protocol`과 `apps/hub`의 package.json `exports: ./src/index.ts` | 줄을 지운다 | 빌드 없이 원본을 다른 패키지가 가져다 쓰게 함. 지우면 `@hub/protocol`, `@hub/hub`를 이름으로 가져올 수 없다. 부작용: `exports`에 없는 파일은 가져올 수 없고, TypeScript를 해석하는 도구(Vitest 등)가 필요하다 | https://nodejs.org/api/packages.html | `exports`는 패키지의 진입점을 정하며 `main`보다 우선한다 |
+| `apps/runner`의 package.json `devDependencies`의 `@hub/hub: workspace:*` | 줄을 지우고 `pnpm install` | Runner의 테스트가 실제 `RunnerClient`로 요청함(실행에는 쓰지 않음). 지우면 `server.test.ts`가 실패한다. 부작용: Hub가 Runner 패키지에 의존하면 순환이 되므로, Hub는 `main.ts`를 경로로 띄운다 | https://pnpm.io/workspaces | `workspace:`로 적으면 작업 공간의 패키지만 쓰고, 없으면 설치가 실패한다. 순환 의존성이 있으면 경고하고 스크립트의 실행 순서를 보장하지 않는다 |
+| Runner를 빌드 없이 `node apps/runner/src/main.ts`로 실행 | 빌드 단계를 만들고 결과 파일을 실행한다 | 원본과 실행 파일이 어긋나지 않음(자체 결정). 부작용: `enum`처럼 JavaScript를 만들어야 하는 문법을 쓸 수 없고, 실행할 때 타입을 검사하지 않는다 | https://nodejs.org/docs/latest-v24.x/api/typescript.html#type-stripping | Node.js는 지울 수 있는 타입 문법만 쓴 `.ts` 파일을 그대로 실행하며 타입은 검사하지 않는다. v24.12.0부터 안정 기능이다 |
 | `pnpm-workspace.yaml`의 `packages: apps/*, packages/*` | 항목을 지우고 `pnpm install` | `phase0/`를 작업 공간 밖에 둠. 지우면 루트 패키지만 작업 공간에 들어가 `@hub/*`의 의존성이 설치되지 않는다. 부작용: 다른 위치의 패키지는 직접 추가해야 한다 | https://pnpm.io/pnpm-workspace_yaml | 이 파일이 작업 공간의 루트를 정하고 `packages`로 포함할 폴더를 고른다. 생략하면 루트 패키지만 포함한다 |
 | `pnpm-workspace.yaml`의 `allowBuilds: better-sqlite3: true` | 항목을 지우고 `pnpm install` | 빌드 스크립트 허용은 이것만 함. 13.2.0은 미리 빌드한 파일이 들어 있어 없어도 동작한다(직접 시험). 빌드가 필요한 버전에서 없으면 설치가 실패한다. 부작용: 허용한 패키지의 스크립트는 내 PC에서 실행된다 | https://pnpm.io/settings/build#allowbuilds , https://github.com/WiseLibs/better-sqlite3 | `allowBuilds`는 빌드 스크립트 실행을 허용하거나 막는 목록이고, `strictDepBuilds`(기본값 true)면 검토하지 않은 스크립트가 있을 때 설치가 실패한다. better-sqlite3는 주요 플랫폼용 빌드 파일을 제공한다 |
 | 루트 `scripts.typecheck: pnpm -r typecheck`, `packages/protocol`, `apps/hub`, `apps/runner`의 `scripts.typecheck: tsc --noEmit` | 줄을 지운다. 파일을 만들거나 바꾸지 않으므로 되돌릴 결과물은 없다 | 패키지마다 타입만 검사함. 지우면 타입 오류가 테스트에서 드러나지 않는다. 부작용: `typecheck` 스크립트가 없는 패키지는 검사하지 않고 넘어간다 | https://pnpm.io/cli/recursive , https://www.typescriptlang.org/tsconfig/noEmit.html | `-r`은 작업 공간의 각 패키지에서 명령을 실행한다. `noEmit`은 결과 파일을 만들지 않는다 |

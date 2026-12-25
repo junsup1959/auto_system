@@ -1,13 +1,13 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다. `apps/runner`의 모듈과 작업 폴더를 더했다. `recovery.ts`와 Windows 프로세스 조회를 더했다.
+변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다. `apps/runner`의 모듈과 작업 폴더를 더했다. `recovery.ts`와 Windows 프로세스 조회를 더했다. Runner 프로세스(`main.ts`, `server.ts`)와 토큰 파일을 더했다.
 
-지금은 라이브러리만 있다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
+실행할 수 있는 프로세스는 Runner뿐이고 Hub 쪽은 아직 라이브러리다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
 ## 모듈 연결
 
-화살표는 부르거나 읽고 쓰는 방향이다. 모듈 사이의 화살표는 실제로 실행되는 import와 같다. 다만 `prepare`, `job`, `agent`에서 `works`로(버전 폴더 경로), `approval`에서 `artifacts/store.ts`로(사본 확인) 가는 화살표는 import가 아니라 엔진이 넘겨준 객체를 부르는 것이다. 타입만 가져오는 import는 그리지 않았다. `states.ts`와 `ports.ts`는 타입뿐이라 `transition.ts`와 두 인터페이스로 가는 선만 그렸다.
+화살표는 부르거나 읽고 쓰는 방향이다. 모듈 사이의 화살표는 실제로 실행되는 import와 같다. 다만 `server.ts`에서 `jobs.ts`로 가는 화살표와 `prepare`, `job`, `agent`에서 `works`로(버전 폴더 경로), `approval`에서 `artifacts/store.ts`로(사본 확인) 가는 화살표는 import가 아니라 부르는 쪽이 넘겨준 객체를 부르는 것이다. 타입만 가져오는 import는 그리지 않았다. `states.ts`와 `ports.ts`는 타입뿐이라 `transition.ts`와 두 인터페이스로 가는 선만 그렸다.
 
 ```mermaid
 flowchart TB
@@ -36,7 +36,9 @@ flowchart TB
     client["runner/client.ts<br/>RunnerClient"]
   end
 
-  subgraph runnerPkg["apps/runner (@hub/runner)"]
+  subgraph runnerPkg["apps/runner (@hub/runner): Runner 프로세스"]
+    main["main.ts<br/>시작점, 처리하지 못한 오류 기록"]
+    server["server.ts<br/>pipe HTTP 서버, 토큰, 시작 순서"]
     jobs["jobs.ts<br/>Jobs: 실행, 제한 시간, 출력 한도, 종료"]
     command["command.ts<br/>프로그램 찾기, 명령줄, 환경 변수"]
     jobStore["store.ts<br/>기록, 출력, 결과 파일"]
@@ -45,6 +47,7 @@ flowchart TB
   end
   script["스크립트 프로세스"]
   jobFiles[("runner/jobs/작업<br/>job.json, output.log, result.json<br/>runner/runner.log")]
+  tokenFile[("runner/token")]
 
   sqlite[("SQLite 파일<br/>상태와 이벤트")]
   copies[("산출물 사본<br/>이름이 sha256")]
@@ -55,7 +58,6 @@ flowchart TB
 
   runnerPort{{"JobRunner"}}
   transportPort{{"SessionTransport"}}
-  runner["Runner 프로세스<br/>아직 없음"]:::missing
   bridge["bridge와 Claude 세션<br/>아직 없음"]:::missing
   fakeRunner["FakeRunner<br/>테스트용"]
   fakeTransport["FakeTransport<br/>테스트용"]
@@ -93,8 +95,11 @@ flowchart TB
   agent --> transportPort
   runnerPort --> client
   client --> wire
-  client -. "named pipe 위의 HTTP" .-> runner
-  runner -.-> jobs
+  client -- "named pipe 위의 HTTP" --> server
+  client -- "요청마다 읽기" --> tokenFile
+  main --> server & jobs & jobStore
+  server --> jobs & jobStore & wire
+  server -- "없을 때만 만들기" --> tokenFile
   jobs --> command & jobStore & processes & recovery
   recovery --> jobStore & processes & wire
   recovery -- "남은 프로그램 종료" --> script
@@ -110,7 +115,7 @@ flowchart TB
 ```
 
 - 상태와 이벤트는 모두 `writeTx`를 거쳐 SQLite에 쓴다. 엔진은 메모리에 진행 상태를 두지 않는다.
-- `JobRunner`, `SessionTransport`는 인터페이스다. `JobRunner`는 `RunnerClient`와 테스트의 가짜(`apps/hub/test/fakes.ts`)가 구현하고, `SessionTransport`를 구현한 것은 가짜뿐이다. `RunnerClient`가 요청을 보낼 Runner 프로세스는 아직 없다.
+- `JobRunner`, `SessionTransport`는 인터페이스다. `JobRunner`는 `RunnerClient`와 테스트의 가짜(`apps/hub/test/fakes.ts`)가 구현하고, `SessionTransport`를 구현한 것은 가짜뿐이다. Runner 프로세스는 `node apps/runner/src/main.ts <데이터 폴더>`로 직접 띄운다. 이를 자동으로 띄우는 프로세스는 아직 없다.
 - 세션이 Hub를 부르는 길(`ack`, `completeStep`, `failStep`, `sessionChanged`)은 `Engine`의 함수로만 있고, 부르는 프로세스가 없다.
 
 ## 업무 실행 순서
@@ -237,3 +242,35 @@ sequenceDiagram
 ```
 
 세션과 사용자는 답을 받지 못한 `ack`, `completeStep`, `failStep`, `decide`를 그대로 다시 불러도 된다. 이미 반영됐으면 바뀌는 것이 없다.
+
+## Runner의 시작과 종료
+
+```mermaid
+sequenceDiagram
+  participant hub as RunnerClient
+  participant runner as Runner (main.ts, server.ts)
+  participant pipe as named pipe
+  participant files as 데이터 폴더의 runner/
+  participant jobs as Jobs
+
+  runner->>pipe: 열기
+  alt 이미 다른 Runner가 열었음
+    Note over runner: 파일을 건드리지 않고 코드 1로 끝난다
+  end
+  runner->>files: 토큰 읽기, 없거나 형식이 틀리면 만들기
+  runner->>jobs: recover()
+  hub->>runner: 요청
+  runner-->>hub: 503 (토큰이 틀리면 401)
+  jobs-->>runner: 남은 작업을 모두 찾음
+  Note over runner: 준비됐다는 한 줄을 출력한다. recover가 실패하면 이유를 남기고 코드 1로 끝난다
+  hub->>runner: start, query, kill
+  runner->>jobs: 같은 이름의 함수
+  hub->>runner: POST /v1/shutdown (RunnerClient에는 아직 없음)
+  alt 도는 작업이 있음
+    runner-->>hub: 409
+  else 없음
+    runner-->>hub: 200
+    runner->>pipe: 닫기
+    Note over runner: 코드 0으로 끝난다
+  end
+```

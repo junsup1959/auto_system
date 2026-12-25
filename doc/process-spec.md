@@ -1,9 +1,9 @@
 # 프로세스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Runner가 죽었다가 다시 떴을 때 남은 프로그램을 찾고 기다리는 절차와 그 설정의 근거를 더했다.
+변경 요약: Runner가 죽었다가 다시 떴을 때 남은 프로그램을 찾고 기다리는 절차와 그 설정의 근거를 더했다. Runner 프로세스가 그 절차를 부르는 것과 띄우는 세션의 조건을 더했다.
 
-지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진이다. 다른 `action`, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 `Jobs`가 있으며 이를 띄우는 프로세스는 아직 없다.
+지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진이다. 다른 `action`, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 Runner 프로세스가 있다. 이를 자동으로 띄우고 감시하는 프로세스는 아직 없다.
 
 ## 실행 권한 (lease)
 
@@ -272,7 +272,9 @@ Hub가 꺼지면 새 Hub가 lease를 얻고(이전 lease가 만료됐거나 hold
 
 ### Runner가 죽었다가 다시 떴을 때
 
-Runner가 죽으면 직접 띄운 프로그램(본체)은 함께 죽지만, 그 프로그램이 띄운 프로그램은 계속 돌 수 있다. 이때 `unknown`이라고 답하면 Hub가 같은 스크립트를 하나 더 시작하므로, 남은 것이 모두 끝난 뒤에만 `unknown`이라고 답한다. 원본은 `apps/runner/src/recovery.ts`와 `processes.ts`다. 새 Runner는 요청에 답하기 전에 `Jobs.recover()`를 한 번 부른다.
+Runner가 죽으면 직접 띄운 프로그램(본체)은 함께 죽지만, 그 프로그램이 띄운 프로그램은 계속 돌 수 있다. 이때 `unknown`이라고 답하면 Hub가 같은 스크립트를 하나 더 시작하므로, 남은 것이 모두 끝난 뒤에만 `unknown`이라고 답한다. 원본은 `apps/runner/src/recovery.ts`와 `processes.ts`다. 새 Runner는 pipe를 연 뒤 요청에 답하기 전에 `Jobs.recover()`를 한 번 부르고, 끝날 때까지의 요청에는 503으로 답한다.
+
+Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다. 남은 프로그램을 찾을 때 지금 세션이 시작한 시각과 비교하므로, 서비스처럼 다른 세션에서 띄우면 살아 있는 작업을 `unknown`으로 볼 수 있다.
 
 1. `runner/jobs/`에서 `result.json`이 없는 작업을 고른다. `job.json`에 `pid`가 없거나 `lost: true`인 작업은 바로 `unknown`이다. 남은 것이 없으면 프로세스를 조회하지 않는다.
 2. Windows의 프로세스 목록을 한 번 조회해 작업마다 남은 프로그램을 찾는다.
@@ -288,7 +290,7 @@ Runner가 죽으면 직접 띄운 프로그램(본체)은 함께 죽지만, 그 
 
 | 문제 | 처리 |
 |---|---|
-| 처음 조회에 실패, 작업 폴더나 `result.json`, `job.json`을 읽을 수 없음 | `recover`가 실패한다. 모르는 채로 답하지 않도록 Runner는 요청을 받으면 안 된다 |
+| 처음 조회에 실패, 작업 폴더나 `result.json`, `job.json`을 읽을 수 없음 | `recover`가 실패한다. 모르는 채로 답하지 않도록 Runner는 이유를 stderr와 `runner.log`에 남기고 코드 1로 끝난다 |
 | 그 뒤의 조회에 실패 | `running`으로 두고 1초부터 5초까지 간격을 늘려 다시 한다. 처음과 12번째마다 `runner.log`에 남긴다 |
 | `job.json`의 내용이 잘못됨 | 남은 프로그램을 찾지 못하므로 `unknown`으로 답하고, Runner가 뜰 때마다 `runner.log`에 남긴다 |
 | 끝낼 수 없음(권한 등) | `running`으로 두고 되풀이하며 처음과 12번째마다 `runner.log`에 남긴다 |

@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다. Runner의 작업 실행(`Jobs`), 작업 폴더의 파일과 그 근거를 더했다. 다시 뜬 Runner의 `recover`와 프로세스 조회, `job.json`의 `launchedAt`, `lost`를 더했다.
+변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다. Runner의 작업 실행(`Jobs`), 작업 폴더의 파일과 그 근거를 더했다. 다시 뜬 Runner의 `recover`와 프로세스 조회, `job.json`의 `launchedAt`, `lost`를 더했다. Runner 프로세스의 서버(응답 코드, `shutdown`, 시작 순서)와 pipe, 토큰 파일의 접근 권한을 잰 결과를 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수와 작업을 실행하는 `Jobs`가 있고, 요청을 받는 Runner 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -93,7 +93,7 @@
 
 ## IPC: Hub와 Runner
 
-원본은 `packages/protocol/src/runner.ts`(규격)와 `apps/hub/src/runner/client.ts`(Hub 쪽)다. 요청을 받는 Runner 프로세스는 아직 없고, 테스트는 시험용 pipe 서버를 쓴다.
+원본은 `packages/protocol/src/runner.ts`(규격), `apps/hub/src/runner/client.ts`(Hub 쪽), `apps/runner/src/server.ts`와 `main.ts`(Runner 쪽)다.
 
 Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번호는 `RUNNER_PROTOCOL` = 1이다.
 
@@ -109,10 +109,26 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 | `POST /v1/jobs/start` | `JobSpec` (`jobSpecSchema`. `command`는 1개 이상, `timeoutSec`와 `maxOutputBytes`는 양의 정수) | `{}` | `start(spec)` |
 | `POST /v1/jobs/query` | `{ jobId }` | `JobReport` (`jobReportSchema`) | `query(jobId)` |
 | `POST /v1/jobs/kill` | `{ jobId }` | `{}` | `kill(jobId)` |
+| `POST /v1/shutdown` | 없음 | `{}`를 답한 뒤 Runner가 코드 0으로 끝난다 | 없음 |
 
 - 200이 아닌 응답의 본문은 `{ "error": "이유" }`(`runnerErrorSchema`)다.
+- 주소는 글자 그대로 비교한다. `shutdown`은 도는 작업이 없을 때만 받아들이며, 되찾은 작업도 도는 작업으로 센다. 받아들인 뒤에는 새 작업을 시작하지 않는다.
 - 응답에 모르는 키가 있으면 버리고 받는다. `exited`의 `outputTail`은 `OUTPUT_TAIL_CHARS`(8000)자까지로 정한 값이며, `RunnerClient`는 길이를 검사하지 않는다.
 - `new RunnerClient({ dataDir, timeoutMs? })`. `timeoutMs`(기본값 5000)는 연결부터 본문을 다 받을 때까지 전체에 건다. 요청마다 새 연결을 쓴다.
+
+Runner의 실패 응답은 아래 순서로 검사한다.
+
+| 코드 | 상황 | `error` |
+|---|---|---|
+| 401 | 토큰이 없거나 틀림. 다른 모든 검사보다 먼저 본다 | `토큰이 맞지 않습니다` |
+| 503 | 시작하면서 남은 작업을 찾는 중이거나, `shutdown`을 받아들인 뒤 | `Runner가 아직 준비되지 않았습니다`, `Runner가 끝나는 중입니다` |
+| 404 | 위 표에 없는 주소나 메서드 | `모르는 요청입니다` |
+| 413 | 본문이 1 MiB를 넘음. `Content-Length`가 아니라 받은 바이트를 센다 | `본문이 1 MiB를 넘습니다` |
+| 400 | 본문이 JSON이 아니거나 규격과 다름 | `본문이 JSON이 아닙니다`, `본문이 규격과 다릅니다: <항목 이름>`. 받은 값은 적지 않는다 |
+| 409 | 도는 작업이 있는데 `shutdown`을 요청 | `도는 작업이 <수>개 있습니다` |
+| 500 | `start`, `query`가 예외를 던짐. `unknown`으로 답하지 않는다. `runner.log`에도 남기며 같은 오류가 이어지면 한 번만 적는다 | `Jobs`의 이유 그대로. 예상하지 못한 오류는 메시지에 환경 변수의 값이 들어갈 수 있어 종류만 적는다: `예상하지 못한 오류 [<이름> <코드>]` |
+
+HTTP로 읽을 수 없는 요청은 Node가 직접 400으로 답하고 연결을 닫으며, 이때는 본문이 없다.
 
 `RunnerClient`는 아래에서 거부한다. 메시지에는 토큰을 담지 않는다(Runner가 보낸 이유에 든 토큰은 `***`로 바꾼다).
 
@@ -123,6 +139,37 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 | 제한 시간 안에 응답을 다 받지 못함 | `Runner가 <timeoutMs> ms 안에 답하지 않았습니다` |
 | 200이 아닌 응답 | `Runner가 요청을 거부했습니다: <이유>`. 이유는 1000자까지이며, 본문을 읽을 수 없으면 `응답 코드 <번호>` |
 | 200인데 JSON이 아니거나 규격과 다름 | `Runner의 응답을 읽을 수 없습니다: <경로>` |
+
+### Runner 프로세스
+
+`node apps/runner/src/main.ts <데이터 폴더>`. 폴더가 없으면 만든다. 상대 경로는 현재 폴더 기준이다.
+
+1. pipe를 연다. 이미 열려 있으면 아무 파일도 건드리지 않고 끝난다.
+2. 토큰을 준비한다. `runner/token`이 없거나, 비었거나, 형식(소문자 16진수 64자)이 틀리면 무작위 32바이트로 새로 만든다. 임시 파일에 쓰고 이름을 바꾼다. 있는데 읽을 수 없으면 새로 만들지 않고 실패한다.
+3. `Jobs.recover()`를 기다린다. 그동안의 요청은 503이다.
+4. stdout에 `Runner가 준비됐습니다: <데이터 폴더>` 한 줄을 출력하고 요청에 답한다. stdout에는 이 밖에 아무것도 쓰지 않는다.
+
+| 상황 | 처리 |
+|---|---|
+| 같은 데이터 폴더의 Runner가 있음 | stderr에 `Runner를 시작할 수 없습니다: 이 데이터 폴더의 Runner가 이미 떠 있습니다: <폴더>`, 종료 코드 1 |
+| 토큰을 준비할 수 없거나 `recover`가 실패 | stderr와 `runner/runner.log`에 이유, 종료 코드 1 |
+| 데이터 폴더를 주지 않았거나 인자가 둘 이상 | stderr에 사용법, 종료 코드 1 |
+| 준비된 뒤의 처리하지 못한 오류 | `runner.log`에 종류와 위치를 남기고 계속한다. 메시지는 적지 않는다 |
+
+`startServer({ dataDir, jobs }): Promise<{ close() }>`가 1~3을 하고, 실패하면 pipe를 닫고 거부한다. `shutdown`을 받아들이면 스스로 닫히고, 남은 일이 없는 프로세스는 끝난다. `close()`는 도는 작업을 끝내지 않는다.
+
+### pipe와 토큰 파일의 접근 권한
+
+요청을 막는 것은 pipe의 권한이 아니라 **토큰**이다. 이 PC에서 잰 결과는 아래와 같다(Windows 11 10.0.26100, Node 24.15.0, libuv 1.51.0, 2026-12-26).
+
+| 대상 | 잰 결과 |
+|---|---|
+| pipe의 DACL (`GetSecurityInfo`) | `(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;<만든 계정>)(A;;FR;;;WD)(A;;FR;;;AN)`. LocalSystem, 관리자, 만든 계정은 모든 권한, Everyone과 익명 계정은 읽기다. Windows의 기본값이며 Node는 더하거나 빼지 않는다 |
+| 원격 접속 | 막지 않는다. 같은 PC에서 `\\localhost\pipe\...`와 `\\<PC 이름>\pipe\...`(파일 공유 경로)로 읽기와 쓰기 모두 열렸다. 다른 PC에서는 시험하지 않았다. 파일 공유가 방화벽에서 열려 있고 위 계정으로 인증하면 닿을 수 있다고 보아야 한다 |
+| 토큰 파일 | 데이터 폴더의 권한을 그대로 물려받는다(`icacls`에서 모두 `(I)`). Runner는 권한을 바꾸지 않는다 |
+
+- 위 권한대로면 다른 계정은 읽기로만 연결할 수 있어 요청을 보내지 못한다(다른 계정으로 시험하지는 않았다). 관리자와 같은 계정의 프로그램은 요청을 보낼 수 있고 토큰 파일도 읽을 수 있으므로 막지 못한다.
+- 토큰을 지키는 것은 데이터 폴더의 권한이다. 이 PC에서 `C:\` 바로 아래에 만든 폴더는 `Users`의 읽기와 `Authenticated Users`의 수정 권한을 물려받아, PC의 다른 계정도 토큰을 읽을 수 있다. 다른 계정이 있는 PC에서는 데이터 폴더의 권한을 줄여야 한다. 이를 해 주는 스크립트는 아직 없다.
 
 ## Runner의 명령 만들기 (`@hub/runner`)
 
@@ -153,7 +200,7 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 | 함수 | 약속 |
 |---|---|
 | `new Jobs({ dataDir, baseEnv? })` | `baseEnv`(기본값 `process.env`)는 `childEnv`로 걸러 프로그램에 넘긴다 |
-| `recover(): Promise<void>` | 이전 Runner가 결과 없이 남긴 작업을 찾는다. 다른 함수보다 먼저 한 번 부른다. 부르기 전에 Runner가 pipe를 차지하고 있어야 한다. 그러지 않으면 아직 도는 다른 Runner의 작업을 남은 것으로 보고 끝낼 수 있다(pipe를 여는 프로세스는 아직 없다). 거부하면 요청에 답하면 안 된다: `프로세스 목록을 조회할 수 없습니다: <이유>`, `작업 폴더를`, `작업 결과를`, `작업 기록을` `읽을 수 없습니다 [코드]: <경로>` |
+| `recover(): Promise<void>` | 이전 Runner가 결과 없이 남긴 작업을 찾는다. 다른 함수보다 먼저 한 번 부른다. 부르기 전에 Runner가 pipe를 차지하고 있어야 한다. 그러지 않으면 아직 도는 다른 Runner의 작업을 남은 것으로 보고 끝낼 수 있다. `startServer`가 이 순서를 지킨다. 거부하면 요청에 답하면 안 된다: `프로세스 목록을 조회할 수 없습니다: <이유>`, `작업 폴더를`, `작업 결과를`, `작업 기록을` `읽을 수 없습니다 [코드]: <경로>` |
 | `start(spec): void` | 도는 중이거나 끝난 작업이면 아무 일도 하지 않는다. `작업 폴더에 기록할 수 없습니다 [코드]: <폴더>`나 규격에 맞지 않는 `jobId`, `query`와 같은 읽기 오류로 예외가 나면 아무것도 실행하지 않은 것이며 다시 부를 수 있다. 이전 `result.json`, `output.log`를 지우지 못한 때도 같다 |
 | `query(jobId): JobReport` | 도는 중이거나, 되찾은 작업의 프로그램이 남아 있으면 `running`. 끝났으면 `result.json`으로 답한다. `result.json`이 없거나 내용이 규격에 맞는 `exited`가 아니면 `unknown`. 있는데 읽을 수 없으면(다른 프로그램이 잠금 등) `작업 결과를 읽을 수 없습니다 [코드]: <경로>`로 예외 |
 | `kill(jobId): void` | 종료를 요청하고 바로 돌아온다. 끝났는지는 `query`로 본다 |
@@ -385,13 +432,19 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `.ps1`: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` | 사용자 프로필에 따라 결과가 달라지지 않고, PC의 실행 정책이 등록한 스크립트를 막지 않게 한다. 부작용은 이 프로세스에서 실행 정책 검사가 꺼지는 것이며, 등록한 파일만 실행하므로 받아들인다. `-File`은 뒤에 경로가 오므로 마지막에 둔다 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe?view=powershell-5.1 | `-NoProfile`은 프로필을 읽지 않는다. `-ExecutionPolicy`는 그 세션에만 적용되고 레지스트리의 정책은 바꾸지 않는다. 스크립트가 `exit`로 끝나면 그 번호가 종료 코드가 되고, 스크립트를 중단시키는 오류는 1이다. |
 | `.mjs`: `process.execPath` | Hub와 같은 Node로 실행해 PATH의 다른 버전을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/process.html#processexecpath | Node 프로세스를 시작한 실행 파일의 절대 경로다. |
 
-아래는 Hub와 Runner의 IPC 설정이다. 지금은 Hub 쪽 클라이언트만 있으며 PC 설정, 레지스트리, 작업 스케줄러는 바꾸지 않고 파일도 만들지 않는다. 되돌리려면 `packages/protocol/src/runner.ts`와 `apps/hub/src/runner/client.ts`의 해당 값을 고친다. 확인 날짜는 2026-12-26이다.
+아래는 Hub와 Runner의 IPC 설정이다. PC 설정, 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. Runner가 `<데이터 폴더>/runner/`에 `token`과 `runner.log`를 만들며, 되돌리려면 Runner를 끄고 그 폴더를 지운다. 값은 `packages/protocol/src/runner.ts`, `apps/hub/src/runner/client.ts`, `apps/runner/src/server.ts`, `main.ts`에서 고친다. 확인 날짜는 2026-12-26이다.
 
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|
 | 포트 대신 Windows named pipe 위의 HTTP (`socketPath`, 자체 결정) | 네트워크 포트를 열지 않고 다른 프로그램과 포트가 겹치지 않는다. 부작용은 Windows 전용이 되는 것이다 | https://nodejs.org/docs/latest-v24.x/api/net.html#identifying-paths-for-ipc-connections , https://nodejs.org/docs/latest-v24.x/api/http.html#httprequestoptions-callback | Windows의 IPC 경로는 `\\.\pipe\` 아래여야 하며, pipe는 만든 프로세스가 끝나면 없어진다. `http.request`의 `socketPath`로 연결한다. |
 | pipe 이름: 데이터 폴더 경로의 해시 16자리 (자체 결정) | 데이터 폴더가 다른 시험 환경과 운영 환경이 같은 Runner에 닿지 않게 한다. 링크처럼 같은 폴더를 다르게 적은 경로는 다른 이름이 된다 | 공식 문서에 없음 | 자체 결정한 값이다. `packages/protocol/test/runner.test.ts`로 시험한다 |
-| `<데이터 폴더>/runner/token`의 토큰 (자체 결정) | pipe 이름은 비밀이 아니므로 파일을 읽을 수 있는 쪽만 요청하게 한다. 같은 Windows 계정의 프로그램은 막지 못한다. pipe의 기본 접근 권한에 Node가 무엇을 더하거나 빼는지는 확인하지 않았다 | https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights | 보안 설명자를 지정하지 않은 pipe는 LocalSystem, 관리자, 만든 사람에게 모든 권한을, Everyone과 익명 계정에 읽기 권한을 준다. |
+| `<데이터 폴더>/runner/token`의 토큰 (자체 결정) | pipe 이름은 비밀이 아니므로 파일을 읽을 수 있는 쪽만 요청하게 한다. 같은 Windows 계정의 프로그램은 막지 못한다. 파일이 이미 있으면 그대로 써서, Runner가 다시 떠도 Hub의 요청이 거부되지 않는다 | https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights , https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptorandombytessize-callback | 보안 설명자를 주지 않고 만든 파일의 접근 목록은 상위 폴더에서 물려받는다. `randomBytes`는 암호에 쓸 수 있는 무작위 바이트를 만든다. |
+| pipe의 권한은 Windows의 기본값 그대로 | Node의 `listen`에는 pipe의 권한을 줄이거나 원격 접속을 거절하는 설정이 없다(늘리는 `readableAll`, `writableAll`은 쓰지 않는다). 부작용은 원격 접속을 pipe에서 막지 못하는 것이며 토큰으로 막는다 | https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights , https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea , https://nodejs.org/docs/latest-v24.x/api/net.html#serverlistenoptions-callback , https://github.com/nodejs/node/blob/v24.15.0/deps/uv/src/win/pipe.c | 보안 설명자가 `NULL`이면 LocalSystem, 관리자, 만든 사람에게 모든 권한을, Everyone과 익명 계정에 읽기 권한을 준다. `PIPE_REJECT_REMOTE_CLIENTS`를 주지 않으면 원격 접속도 이 권한으로 검사해 받는다. libuv의 원본은 보안 설명자에 `NULL`을 넘기고 그 플래그를 주지 않는다. `readableAll`, `writableAll`은 모든 사용자에게 읽기, 쓰기를 열며 기본값은 `false`다. |
+| pipe를 열지 못하면 끝냄 (Runner를 하나만 띄우는 장치) | 두 번째 Runner가 첫 번째의 작업을 남은 것으로 보고 끝내지 않게 한다. 잠금 파일과 달리 강제 종료돼도 남지 않는다 | https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea | `FILE_FLAG_FIRST_PIPE_INSTANCE`로 만들면 같은 이름의 두 번째 pipe는 만들지 못한다. libuv가 이 플래그를 쓰며 Node에서는 `EADDRINUSE`가 된다(직접 시험). |
+| 토큰은 sha256끼리 `timingSafeEqual`로 비교 | 걸린 시간으로 토큰을 짐작하지 못하게 한다. 길이가 다르면 예외가 나므로 해시로 길이를 맞춘다 | https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptotimingsafeequala-b | 비밀값 비교에 알맞은, 시간이 일정한 비교다. 길이가 다르면 오류를 던진다. |
+| 본문은 1 MiB까지 (`MAX_BODY_BYTES`, 자체 결정) | 큰 본문이 Runner의 메모리를 채우지 않게 한다. 넘으면 바로 답하고 나머지는 버린다. 부작용은 큰 환경 변수나 인자를 넘길 수 없는 것이다 | https://nodejs.org/docs/latest-v24.x/api/http.html#serverrequesttimeout | 요청 전체를 받는 시간의 기본 제한은 5분이며, 지나면 408로 답하고 연결을 닫는다. 끝나지 않는 본문은 이것으로 끊긴다. |
+| 준비된 뒤에는 `uncaughtException`에도 끝내지 않음 (자체 결정) | Runner가 끝나면 도는 스크립트가 함께 죽는다. 공식 문서는 계속 실행하는 것을 권하지 않지만, 도는 작업을 잃는 쪽이 더 나쁘다고 보았다. 부작용은 상태가 어긋난 채 돌 수 있는 것이며 `runner.log`로 알 수 있다 | https://nodejs.org/docs/latest-v24.x/api/process.html#event-uncaughtexception , https://nodejs.org/docs/latest-v24.x/api/process.html#event-unhandledrejection | 처리기를 두면 기본 동작(오류를 출력하고 코드 1로 종료)을 대신한다. 처리하지 않은 rejection도 이 이벤트가 된다. 이 이벤트 뒤에 평소처럼 계속하는 것은 안전하지 않다고 경고한다. |
+| `shutdown`의 답을 보낸 뒤 `closeAllConnections` | 요청을 다 보내지 않은 연결이 Runner의 종료를 붙잡지 않게 한다. 부작용은 그 연결이 답 없이 끊기는 것이다 | https://nodejs.org/docs/latest-v24.x/api/http.html#servercloseallconnections | 요청을 보내는 중이거나 답을 기다리는 연결까지 모두 닫는다. `server.close` 뒤에 부르도록 안내한다. |
 | `http.request`의 `agent: false` (요청마다 새 연결) | 기본 agent는 연결을 열어 두고 다시 쓰므로, 서버가 놀던 연결을 닫은 직후의 요청이 `EPIPE`로 실패해 멀쩡한 Runner를 거부한 것처럼 된다. 부작용은 요청마다 pipe를 새로 여는 것이다 | https://nodejs.org/docs/latest-v24.x/api/http.html#httpglobalagent , https://nodejs.org/docs/latest-v24.x/api/http.html#httprequestoptions-callback | 기본으로 쓰는 `http.globalAgent`는 keep-alive와 5초 제한이 켜져 있다. `agent: false`면 기본값의 새 `Agent`를 쓴다. |
 | `timeoutMs: 5000` (자체 결정) | 응답 없는 Runner가 엔진의 tick을 붙잡지 않게 한다. 로컬 요청이라 5초면 충분하다고 보았다. 부작용은 PC가 매우 느릴 때 거부되고 다음 tick에 다시 묻는 것이다 | https://nodejs.org/docs/latest-v24.x/api/globals.html#static-method-abortsignaltimeoutdelay , https://nodejs.org/docs/latest-v24.x/api/http.html#httprequestoptions-callback | `AbortSignal.timeout`은 정한 시간 뒤에 중단되는 신호를 만든다. `http.request`의 `signal`이 중단되면 요청을 `destroy`한 것처럼 동작한다. |
 | 응답 크기 1 MiB (자체 결정) | 잘못된 서버의 응답이 Hub의 메모리를 차지하지 않게 한다. 정상 응답에서 가장 큰 `outputTail`(8000자)보다 훨씬 크다 | 공식 문서에 없음 | 자체 결정한 값이다 |

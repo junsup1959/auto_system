@@ -213,6 +213,10 @@ importers:
       '@hub/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
+    devDependencies:
+      '@hub/hub':
+        specifier: workspace:*
+        version: link:../hub
 
   packages/protocol:
     dependencies:

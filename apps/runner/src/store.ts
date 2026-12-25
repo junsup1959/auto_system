@@ -93,7 +93,8 @@ export function listJobs(dataDir: string): string[] {
   }
 }
 
-function readText(path: string, what: string): string | undefined {
+/** 없으면 undefined, 읽지 못하면 예외. what은 "작업 결과를"처럼 조사까지 적는다. */
+export function readText(path: string, what: string): string | undefined {
   try {
     return retryLocked(() => readFileSync(path, 'utf8'))
   } catch (error) {
@@ -102,13 +103,15 @@ function readText(path: string, what: string): string | undefined {
   }
 }
 
+const writeJson = (path: string, value: unknown) => writeWhole(path, JSON.stringify(value))
+
 /** 도중에 꺼져도 일부만 써진 파일이 보이지 않게, 임시 이름에 쓰고 디스크에 내린 뒤 이름을 바꾼다. */
-function writeJson(path: string, value: unknown): void {
+export function writeWhole(path: string, text: string): void {
   const temp = `${path}.tmp`
   try {
     const fd = openSync(temp, 'w')
     try {
-      writeFileSync(fd, JSON.stringify(value))
+      writeFileSync(fd, text)
       fsyncSync(fd)
     } finally {
       closeSync(fd)
