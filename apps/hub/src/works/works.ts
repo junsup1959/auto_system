@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, wr
 import { dirname, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import {
-  activationProblems, isInsidePath, parseDefinition, type Problem, usesGitWorkspace, type WorkDefinition,
+  activationProblems, isInsidePath, jobIdSchema, parseDefinition, type Problem, usesGitWorkspace, type WorkDefinition,
   type WorkStatus,
 } from '@hub/protocol'
 import { type ArtifactStore, resolveInside } from '../artifacts/store.ts'
@@ -150,20 +150,30 @@ function assertNotLink(path: string): void {
 
 type Commit = typeof commitAll
 
+export interface WorkDirs {
+  works: string
+  versions: string
+  workspaces: string
+  /** Runner의 작업 폴더들이 든 폴더 */
+  jobs: string
+}
+
 export class Works {
   private readonly ctx: Ctx
-  private readonly dirs: { works: string; versions: string; workspaces: string }
+  private readonly dirs: WorkDirs
   private readonly artifacts: ArtifactStore
   private readonly commitStep: Commit
 
   constructor(
     ctx: Ctx,
-    dirs: { works: string; versions: string; workspaces: string },
+    dirs: WorkDirs,
     artifacts: ArtifactStore,
     commit: Commit = commitAll,
   ) {
     this.ctx = ctx
-    this.dirs = { works: resolve(dirs.works), versions: resolve(dirs.versions), workspaces: resolve(dirs.workspaces) }
+    this.dirs = {
+      works: resolve(dirs.works), versions: resolve(dirs.versions), workspaces: resolve(dirs.workspaces), jobs: resolve(dirs.jobs),
+    }
     this.artifacts = artifacts
     this.commitStep = commit
   }
@@ -280,11 +290,27 @@ export class Works {
   purge(workId: string): void {
     const work = this.row(workId)
     if (!work) throw new Error(`업무가 없습니다: ${workId}`)
+    if (work.purged_at === null && work.status !== 'trashed') throw new Error(`휴지통에 있는 업무만 영구 삭제할 수 있습니다: ${workId}`)
     const { db, clock } = this.ctx
+
+    const failed: string[] = []
+    const fail = (path: string, message: string) => {
+      failed.push(path)
+      writeTx(this.ctx, () => this.event('works.purge_failed', workId, { path, message }))
+    }
+    const jobs = db
+      .prepare('SELECT j.id, j.state FROM jobs j JOIN steps s ON s.id = j.step_id JOIN runs r ON r.id = s.run_id WHERE r.work_id = ? ORDER BY j.rowid')
+      .all(workId) as { id: string; state: string }[]
+    // 도는 스크립트의 파일을 지우지 않는다. 모르는 상태도 도는 것으로 본다.
+    for (const { id, state } of jobs) {
+      if (state !== 'exited' && state !== 'unknown') fail(join(this.dirs.jobs, id), '스크립트가 아직 실행 중일 수 있습니다')
+    }
+    if (failed.length > 0) {
+      throw new Error(`스크립트가 아직 실행 중일 수 있어 지우지 않았습니다. 끝난 뒤 다시 영구 삭제하세요: ${failed.join(', ')}`)
+    }
 
     // 표시를 먼저 남겨야 도중에 꺼져도 지운 파일을 쓰려는 일이 없다.
     if (work.purged_at === null) {
-      if (work.status !== 'trashed') throw new Error(`휴지통에 있는 업무만 영구 삭제할 수 있습니다: ${workId}`)
       writeTx(this.ctx, () => {
         db.prepare('UPDATE works SET purged_at = ? WHERE id = ?').run(clock.now(), workId)
         db.prepare(`UPDATE work_versions SET definition = '' WHERE work_id = ?`).run(workId)
@@ -292,17 +318,18 @@ export class Works {
         db.prepare('UPDATE runs SET request = NULL WHERE work_id = ?').run(workId)
         db.prepare('UPDATE steps SET result = NULL, feedback = NULL WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)').run(workId)
         db.prepare(`UPDATE artifacts SET path = '' WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)`).run(workId)
+        db.prepare(
+          'UPDATE jobs SET log_path = NULL WHERE step_id IN (SELECT s.id FROM steps s JOIN runs r ON r.id = s.run_id WHERE r.work_id = ?)',
+        ).run(workId)
         this.event('works.purged', workId)
       })
     }
 
-    const failed: string[] = []
     const attempt = (path: string, remove: () => void) => {
       try {
         remove()
       } catch (error) {
-        failed.push(path)
-        writeTx(this.ctx, () => this.event('works.purge_failed', workId, { path, message: String(error) }))
+        fail(path, String(error))
       }
     }
     // rmSync는 링크와 junction을 따라가지 않고 링크만 지운다.
@@ -314,6 +341,14 @@ export class Works {
     removeDir(this.dirs.works)
     removeDir(this.dirs.workspaces)
     this.publish(workId, `work: ${workId} 삭제`)
+    for (const { id } of jobs) {
+      const path = join(this.dirs.jobs, id)
+      attempt(path, () => {
+        // 폴더 이름이 아닌 id면 다른 폴더를 지울 수 있다.
+        jobIdSchema.parse(id)
+        rmSync(path, { recursive: true, force: true })
+      })
+    }
 
     // 영구 삭제하지 않은 다른 업무가 같은 내용을 쓰면 남긴다.
     const unused = db

@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다. Runner의 작업 실행(`Jobs`), 작업 폴더의 파일과 그 근거를 더했다. 다시 뜬 Runner의 `recover`와 프로세스 조회, `job.json`의 `launchedAt`, `lost`를 더했다. Runner 프로세스의 서버(응답 코드, `shutdown`, 시작 순서)와 pipe, 토큰 파일의 접근 권한을 잰 결과를 더했다.
+변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다. Runner의 작업 실행(`Jobs`), 작업 폴더의 파일과 그 근거를 더했다. 다시 뜬 Runner의 `recover`와 프로세스 조회, `job.json`의 `launchedAt`, `lost`를 더했다. Runner 프로세스의 서버(응답 코드, `shutdown`, 시작 순서)와 pipe, 토큰 파일의 접근 권한을 잰 결과를 더했다. `Works`의 `jobs` 폴더와 `resolveStep`의 거부 조건을 더했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
 
@@ -254,18 +254,18 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 | 함수 | 결과와 오류 |
 |---|---|
-| `new Works(ctx, { works, versions, workspaces }, artifacts, commit?)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더. `commit(dir, message, exclude)`은 커밋 단계이며 기본값은 git, 테스트가 바꿔 넣는다 |
+| `new Works(ctx, { works, versions, workspaces, jobs }, artifacts, commit?)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더. `jobs`는 Runner의 작업 폴더들이 든 `<데이터 폴더>/runner/jobs`이며 영구 삭제만 쓴다. `commit(dir, message, exclude)`은 커밋 단계이며 기본값은 git, 테스트가 바꿔 넣는다 |
 | `create(yaml, files)` | `{ workId, version: 1 }`. `InvalidDefinition`(`problems`), 쓴 적 있는 ID면 `Error` |
 | `update(workId, baseVersion, yaml, files)` | 새 버전 번호. `VersionConflict`, `InvalidDefinition` |
 | `revert(workId, version, baseVersion)` | 새 버전 번호. 없는 버전이거나 버전 폴더가 바뀌었으면 `Error` |
 | `activate(workId)` | `Problem[]`. 비어 있으면 `active`로 바꿨다 |
 | `setStatus(workId, to)` | `to`는 `active`, `paused`, `archived`, `trashed`. `active`의 검사 실패는 `InvalidDefinition` |
-| `restore(workId)`, `purge(workId)` | `purge`는 지우지 못한 파일이 있으면 `Error` |
+| `restore(workId)`, `purge(workId)` | `purge`는 지우지 못한 파일이 있거나, 스크립트가 아직 돌 수 있어 지우지 않았으면 `Error` |
 | `versionDir(workId, version)` | 버전 폴더의 절대 경로 |
 | `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)` |
 | `resolveInside(base, rel)` | `base` 안의 절대 경로. 밖, 특수 이름, 밖을 가리키는 링크면 `Error` |
 
-`purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`)다.
+`purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`, 스크립트가 아직 돌 수 있으면 `path`는 그 작업 폴더)다.
 
 ### 실행 엔진
 
@@ -278,7 +278,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `startRun(workId, { request? })` | 실행 id. 활성 업무가 아니면 `Error`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
 | `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
 | `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
-| `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Error`. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Error` |
+| `resolveStep(stepId, 'succeeded' \| 'failed')` | `Promise<void>`. `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Error`. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Error`. 작업이 있는 단계의 `succeeded`는 Runner의 답이 `running`이나 `exited`이거나 연결 오류여도 `Error`. lease를 잃었으면 `LeaseLostError` |
 | `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Error` |
 | `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Error`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
 | `artifactHash([{ name, sha256 }])` | 이름순으로 정렬한 JSON의 sha256(`approvals/approvals.ts`) |
@@ -301,7 +301,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `approval.status` | `{ id, from, to, reason }`. 상태 전이 이벤트 |
 | `effects.planned` | `{ key, path }`. 저장할 경로를 정하거나 바꿀 때마다 |
 | `effect.status` | `{ id, from, to, reason }`. 상태 전이 이벤트. `id`는 `effects.key` |
-| `jobs.status` | `{ id, state, exitCode }`. `state`는 `running`, `exited`, `unknown`이며 `running`에는 `exitCode`가 없다 |
+| `jobs.status` | `{ id, state, exitCode }`. `state`는 `running`, `exited`, `unknown`이며 `running`에는 `exitCode`가 없다. `unknown` 뒤의 `running`은 다시 시작한 것이 아니라 다시 지켜보는 것이다 |
 | `runner.unreachable` | `{ jobId, message }`. 연결이 끊긴 동안 작업마다 한 번 |
 | `runner.reachable` | `{ jobId }`. 끊겼던 작업의 연결이 돌아왔을 때. 시작 요청이 받아들여져 돌아온 것이면 `jobs.status`(`running`)도 함께 남긴다 |
 | `messages.send_failed` | `{ id, message }`. `transport.send`가 실패했을 때 |

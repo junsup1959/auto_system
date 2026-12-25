@@ -431,7 +431,7 @@ test('실행이 실패로 끝나면 진행 중이던 단계는 취소하고, 남
   // 새 버전이 두 단계를 함께 진행하다가 하나의 상태를 모르게 된 상황
   h.db.prepare("UPDATE steps SET status = 'new_state' WHERE step_key = 'b'").run()
   await h.tick()
-  h.engine.resolveStep(h.stepRow('b').id, 'failed')
+  await h.engine.resolveStep(h.stepRow('b').id, 'failed')
   expect([h.run(), h.step('a'), h.step('b'), jobRow(job).state]).toEqual(['failed', 'cancelled', 'failed', 'running'])
   await h.tick()
   expect(h.runner.killed).toEqual([job])
@@ -495,20 +495,20 @@ test('needs_check를 성공으로 확정하려면 산출물이 있어야 하고,
   const { stepId } = await toNeedsCheck(scriptOnly)
   await h.tick()
   expect(h.runner.started).toHaveLength(1)
-  expect(() => h.engine.resolveStep(stepId, 'succeeded')).toThrow('a.txt')
+  await expect(h.engine.resolveStep(stepId, 'succeeded')).rejects.toThrow('a.txt')
   expect([h.run(), h.step('a')]).toEqual(['needs_check', 'needs_check'])
   writeFileSync(join(h.runDir('w'), 'out', 'a.txt'), '확인함')
-  h.engine.resolveStep(stepId, 'succeeded')
+  await h.engine.resolveStep(stepId, 'succeeded')
   expect(artifacts()).toHaveLength(1)
   await h.tick()
   expect([h.run(), h.step('a'), h.step('b')]).toEqual(['running', 'succeeded', 'running'])
-  expect(() => h.engine.resolveStep(stepId, 'succeeded')).toThrow()
-  expect(() => h.engine.resolveStep(h.stepRow('b').id, 'failed')).toThrow()
+  await expect(h.engine.resolveStep(stepId, 'succeeded')).rejects.toThrow()
+  await expect(h.engine.resolveStep(h.stepRow('b').id, 'failed')).rejects.toThrow()
 })
 
 test('needs_check를 실패로 확정하면 onFail 없이 실행이 끝난다', async () => {
   const { stepId } = await toNeedsCheck(single(', onFail: { retryStep: a, max: 3 }'))
-  h.engine.resolveStep(stepId, 'failed')
+  await h.engine.resolveStep(stepId, 'failed')
   await h.tick()
   expect([h.run(), h.step('a'), h.attempts('a')]).toEqual(['failed', 'failed', 1])
 })
@@ -716,7 +716,7 @@ test('이 버전이 모르는 상태의 실행과 단계도 취소한다', async
 
 test.each(['succeeded', 'failed'] as const)('%s로 확정하면 사용자가 확정했다는 결과가 남는다', async (outcome) => {
   const { stepId } = await toNeedsCheck(single())
-  h.engine.resolveStep(stepId, outcome)
+  await h.engine.resolveStep(stepId, outcome)
   expect(JSON.parse(h.stepRow('a').result!)).toEqual({ confirmedBy: 'user', outcome })
 })
 

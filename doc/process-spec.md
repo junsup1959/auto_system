@@ -1,7 +1,7 @@
 # 프로세스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Runner가 죽었다가 다시 떴을 때 남은 프로그램을 찾고 기다리는 절차와 그 설정의 근거를 더했다. Runner 프로세스가 그 절차를 부르는 것과 띄우는 세션의 조건을 더했다.
+변경 요약: Runner가 죽었다가 다시 떴을 때 남은 프로그램을 찾고 기다리는 절차와 그 설정의 근거를 더했다. Runner 프로세스가 그 절차를 부르는 것과 띄우는 세션의 조건을 더했다. `unknown`으로 닫은 작업을 다시 지켜보는 때(취소, 실패 확정, 이어서 진행), 성공으로 확정하기 전에 Runner에 묻는 것, 영구 삭제가 작업 폴더를 지우는 것을 더했다.
 
 지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진이다. 다른 `action`, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 Runner 프로세스가 있다. 이를 자동으로 띄우고 감시하는 프로세스는 아직 없다.
 
@@ -138,7 +138,7 @@
 
 | `runner.query`의 답 | 처리 |
 |---|---|
-| `running` | 다음 tick까지 기다린다 |
+| `running` | 다음 tick까지 기다린다. 앞에서 `unknown`으로 닫은 작업이면 `jobs`를 `running`으로 되돌리고 `jobs.status`를 한 번 남긴다 |
 | `exited`, 종료 코드 0 | `output`이 있으면 `out/`의 파일이 비어 있지 않아야 한다. 사본과 기록을 저장하고 `succeeded`. 아니면 실패 |
 | `exited`, 그 밖의 종료 코드, 종료 코드 없음, 시간 초과 | 실패 |
 | `exited`, `outputExceeded: true` | 종료 코드가 0이어도 실패. 이유에 한도(`maxOutputBytes`)를 적는다 |
@@ -314,16 +314,29 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 
 `cancelRun`은 실행, 끝나지 않은 단계, 끝나지 않은 메시지를 한 트랜잭션에서 `cancelled`로 바꾼 뒤 작업을 죽인다. 이 버전이 모르는 상태의 실행과 단계는 같은 트랜잭션에서 `needs_check`를 거쳐 취소한다. 정의를 읽지 않으므로 읽을 수 없는 정의의 실행도 취소한다. 이미 끝난 실행이면 `ForbiddenTransition`이다. 그 뒤에 온 `ack`와 보고는 거부한다. 세션에 취소를 알리지는 않는다. 죽이지 못했거나 그 전에 Hub가 꺼지면, tick이 Runner가 `exited`나 `unknown`이라고 답할 때까지 다시 죽인다. 늦게 온 결과는 `jobs` 행만 고친다.
 
+앞에서 Runner가 모른다고 해 `unknown`으로 닫은 작업도 스크립트가 실제로는 돌고 있을 수 있다. 그래서 취소하는 트랜잭션에서 그 실행의 `unknown` 작업을 모두 `running`으로 되돌리고 작업마다 `jobs.status`를 한 번 남긴 뒤 위와 같이 정리한다. Runner가 여전히 모르면 다시 `unknown`으로 닫고 더 묻지 않는다. Runner에 닿지 못하면 닿을 때까지 tick마다 다시 묻는다. `failed` 확정도 같다.
+
 ### `needs_check` 확정
 
 `resolveStep`은 단계와 실행이 모두 `needs_check`일 때만 받는다. 단계의 `result`에 `{ confirmedBy: 'user', outcome }`을 저장한다.
 
 승인을 기다리던 실행이 모르는 단계 상태 때문에 `needs_check`가 됐다면, `succeeded`로 확정한 뒤 실행은 `running`이 되고 승인 단계가 아직 `waiting`이면 다음 tick이 새 승인을 만든다. 승인 단계 자체가 `needs_check`면 `failed` 확정, 취소, 이어서 진행만 할 수 있다.
 
+작업(`jobs`)이 있는 단계를 `succeeded`로 확정하면 Runner에 먼저 묻는다. 답을 기다리는 사이에 취소됐을 수 있으므로, 답을 받은 뒤 트랜잭션에서 단계와 실행이 아직 `needs_check`인지와 lease를 다시 확인한다. 작업이 없는 단계와 `failed`는 묻지 않는다.
+
+| Runner의 답 | 처리 |
+|---|---|
+| `unknown` | 확정한다 |
+| `running` | 아직 실행 중이라고 알리고 거부한다 |
+| `exited` | 결과가 확인됐으니 이어서 진행(`resumeRun`)하라고 알리고 거부한다 |
+| 연결 오류 | 끝났는지 확인할 수 없다고 알리고 거부한다 |
+
+거부하면 상태도 이벤트도 남기지 않는다.
+
 - `succeeded`: `output`이 있으면 `out/`에 비어 있지 않은 파일이 있어야 한다. 없으면 오류이고 상태는 그대로다. 실행은 `running`이 되어 다음 단계로 간다.
 - `approval` 단계는 `succeeded`로 확정할 수 없다. 승인은 `decide`로만 받는다.
 - `action` 단계는 외부 반영도 같은 트랜잭션에서 따라간다. `succeeded`면 `done`, `failed`면 `failed`다. 이미 `done`이면 그대로 둔다. 단계 결과와 `effects.result`에 `path`, `sha256`(승인한 내용), `found`, `foundAt`을 남긴다. `found`는 확정할 때 다시 본 것이 아니라 `foundAt`에 본 것이며 `matched`(같음), `differs`(다름), `missing`(없음), `unreachable`(읽을 수 없음)이다. 본 적이 없으면 단계 결과에 `not_checked`로 적고 `foundAt`은 없다. 저장을 시도한 기록이 없거나 `failed`면 `succeeded`로 확정할 수 없다. 대상 폴더의 파일은 건드리지 않는다.
-- `failed`: `onFail`을 따르지 않고 실행을 `failed`로 끝낸다.
+- `failed`: `onFail`을 따르지 않고 실행을 `failed`로 끝낸다. 스크립트가 아직 돌고 있으면 tick이 끝낸다(위의 "취소").
 - 정의를 읽을 수 없으면 `succeeded`는 그 이유를 알리고 거부한다. `failed`는 받으며, `action` 단계면 그 단계의 끝나지 않은 `file.publish`를 찾아 함께 `failed`로 둔다.
 
 ### `needs_check`에서 이어서 진행
@@ -353,9 +366,10 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 
 영구 삭제 순서:
 
-1. 한 트랜잭션에서 `purged_at`을 적고, 저장한 정의와 메시지 본문, 산출물 경로, 실행 요청(`runs.request`), 단계의 `result`와 `feedback`을 비우고, `works.purged` 이벤트를 남긴다. 행, 승인 기록, 외부 반영 기록, 이벤트는 감사 기록으로 그대로 둔다.
-2. `data/versions/<workId>/`, `works/<workId>/`(커밋), `workspaces/<workId>/`, 영구 삭제하지 않은 다른 업무가 쓰지 않는 산출물 사본을 지운다. 링크와 junction은 따라가지 않고 링크만 지운다.
-3. 지우지 못한 것은 `works.purge_failed` 이벤트(`path`, `message`)를 남기고 나머지를 계속 지운 뒤 오류를 던진다. 영구 삭제를 다시 부르면 남은 파일만 지운다. 자동으로 다시 부르는 코드는 아직 없다.
+1. 그 업무의 작업(`jobs`) 중 `exited`나 `unknown`이 아닌 것이 있으면 스크립트가 아직 돌 수 있으므로 아무것도 지우지 않는다. 작업마다 `works.purge_failed`를 남기고 오류를 던진다. tick이 작업을 정리한 뒤 다시 부른다.
+2. 한 트랜잭션에서 `purged_at`을 적고, 저장한 정의와 메시지 본문, 산출물 경로, 실행 요청(`runs.request`), 단계의 `result`와 `feedback`, 작업의 `jobs.log_path`를 비우고, `works.purged` 이벤트를 남긴다. 행, 승인 기록, 외부 반영 기록, 이벤트는 감사 기록으로 그대로 둔다.
+3. `data/versions/<workId>/`, `works/<workId>/`(커밋), `workspaces/<workId>/`, 그 업무의 작업 폴더(`runner/jobs/<jobId>/`), 영구 삭제하지 않은 다른 업무가 쓰지 않는 산출물 사본을 지운다. 링크와 junction은 따라가지 않고 링크만 지운다. 작업 폴더의 위치는 DB의 작업 id로 정하고 `log_path`는 쓰지 않는다. 폴더 이름으로 쓸 수 없는 id면 지우지 않고 실패로 다룬다.
+4. 지우지 못한 것은 `works.purge_failed` 이벤트(`path`, `message`)를 남기고 나머지를 계속 지운 뒤 오류를 던진다. 영구 삭제를 다시 부르면 남은 파일만 지운다. 자동으로 다시 부르는 코드는 아직 없다.
 
 ## 설정과 스크립트의 근거
 

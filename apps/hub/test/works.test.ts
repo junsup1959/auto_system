@@ -464,6 +464,74 @@ test('파일 삭제에 실패하면 경로를 남기고, 다시 영구 삭제하
   expect(eventTypes().filter((t) => t === 'works.purged')).toHaveLength(1)
 })
 
+/** 실행에 작업과 그 폴더를 만든다. 작업 id는 단계 id와 같다. */
+function addJob(runId: string, state = 'exited', jobId = `s-${runId}`): string {
+  db.prepare("INSERT OR IGNORE INTO steps (id, run_id, step_key, kind, status) VALUES (?, ?, 'collect', 'script', 'succeeded')").run(jobId, runId)
+  db.prepare("INSERT INTO jobs (id, step_id, command, state, log_path) VALUES (?, ?, '[]', ?, ?)").run(jobId, jobId, state, join(tmp, 'elsewhere', 'output.log'))
+  const dir = join(dirs.jobs, jobId)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'output.log'), '출력')
+  return dir
+}
+const purgeFailures = () =>
+  eventsAfter(db, 0).filter((e) => e.type === 'works.purge_failed').map((e) => JSON.parse(e.payload!) as { path: string; message: string })
+const logPaths = () => db.prepare('SELECT id FROM jobs WHERE log_path IS NOT NULL').pluck().all()
+
+test('영구 삭제하면 그 업무의 작업 폴더를 모두 지우고 다른 업무의 것은 남긴다', () => {
+  create()
+  create({ id: 'other' })
+  for (const [workId, run] of [[id, 'r1'], [id, 'r2'], ['other', 'r3']] as const) addRun(workId, run, 'succeeded')
+  const mine = [addJob('r1'), addJob('r2', 'unknown')]
+  const other = addJob('r3')
+  // log_path는 지울 위치로 쓰지 않는다.
+  mkdirSync(join(tmp, 'elsewhere'))
+  writeFileSync(join(tmp, 'elsewhere', 'output.log'), 'x')
+  trash()
+  works.purge(id)
+  expect([...mine, other].map((dir) => existsSync(dir))).toEqual([false, false, true])
+  expect(existsSync(join(tmp, 'elsewhere', 'output.log'))).toBe(true)
+  expect(logPaths()).toEqual(['s-r3'])
+})
+
+test('작업 폴더를 지우지 못하면 알리고, 다시 영구 삭제하면 마저 지운다', () => {
+  create()
+  for (const run of ['r1', 'r2']) addRun(id, run, 'succeeded')
+  const [locked, free] = [addJob('r1'), addJob('r2')]
+  trash()
+  broken.path = locked
+  expect(() => works.purge(id)).toThrow(locked)
+  expect(purgeFailures()).toEqual([{ path: locked, message: 'Error: EBUSY' }])
+  expect([existsSync(locked), existsSync(free)]).toEqual([true, false])
+  broken.path = ''
+  works.purge(id)
+  expect(existsSync(locked)).toBe(false)
+  expect(purgeFailures()).toHaveLength(1)
+})
+
+test.each(['running', 'new_state'])('아직 돌 수 있는 작업(%s)이 있으면 아무것도 지우지 않고 알리며, 끝난 뒤 다시 영구 삭제한다', (state) => {
+  create()
+  addRun(id, 'r', 'cancelled')
+  const dir = addJob('r', state)
+  trash()
+  expect(() => works.purge(id)).toThrow(/아직 실행 중/)
+  expect(purgeFailures()).toEqual([{ path: dir, message: expect.stringContaining('아직 실행 중') }])
+  expect(work().purged_at).toBeNull()
+  for (const path of [dir, join(dirs.versions, id), join(dirs.works, id)]) expect(existsSync(path)).toBe(true)
+  db.prepare("UPDATE jobs SET state = 'exited'").run()
+  works.purge(id)
+  expect([existsSync(dir), logPaths()]).toEqual([false, []])
+})
+
+test('폴더 이름으로 쓸 수 없는 작업 id는 지우지 않고 알린다', () => {
+  create()
+  addRun(id, 'r', 'succeeded')
+  addJob('r', 'exited', '..')
+  trash()
+  expect(() => works.purge(id)).toThrow(/지우지 못한/)
+  expect(purgeFailures()).toHaveLength(1)
+  expect(existsSync(join(tmp, 'runner', 'output.log'))).toBe(true)
+})
+
 test('영구 삭제는 junction을 따라 폴더 밖을 지우지 않는다', () => {
   create()
   const outside = join(tmp, 'outside')

@@ -38,6 +38,7 @@ export class FakeRunner implements JobRunner {
   /** 답하기 전에 부른다. 기다리는 사이에 일어난 일을 흉내 낸다. */
   beforeReply: (() => void) | undefined
   private readonly jobs = new Map<string, { spec: JobSpec; report: JobReport }>()
+  private readonly forgotten = new Map<string, { spec: JobSpec; report: JobReport }>()
 
   async start(spec: JobSpec): Promise<void> {
     this.reach('start')
@@ -78,7 +79,14 @@ export class FakeRunner implements JobRunner {
 
   /** Runner도 작업을 모르게 한다. */
   forget(jobId: string): void {
+    const job = this.jobs.get(jobId)
+    if (job) this.forgotten.set(jobId, job)
     this.jobs.delete(jobId)
+  }
+
+  /** 모른다고 했던 작업을 다시 안다. 스크립트는 그동안에도 돌고 있었다. */
+  recall(jobId: string): void {
+    this.jobs.set(jobId, this.forgotten.get(jobId)!)
   }
 
   /** 지금 실행 중인 작업 */
@@ -179,7 +187,7 @@ function onCommit(db: Db, after: () => void): void {
 export function setupHub(options: HubOptions = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'hub 실행 '))
   const dbFile = join(tmp, 'hub.db')
-  const dirs = { works: join(tmp, 'works'), versions: join(tmp, 'versions'), workspaces: join(tmp, 'workspaces') }
+  const dirs = { works: join(tmp, 'works'), versions: join(tmp, 'versions'), workspaces: join(tmp, 'workspaces'), jobs: join(tmp, 'runner', 'jobs') }
   const clock = new FakeClock(1000)
   const runner = new FakeRunner()
   const transport = new FakeTransport()

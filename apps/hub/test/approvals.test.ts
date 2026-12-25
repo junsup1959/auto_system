@@ -89,7 +89,8 @@ test('결과가 없는 단계는 null의 해시다', async () => {
   await h.tick()
   h.db.prepare("UPDATE steps SET status = 'needs_check' WHERE step_key = 'v'").run()
   h.db.prepare("UPDATE runs SET status = 'needs_check'").run()
-  h.engine.resolveStep(h.stepRow('v').id, 'succeeded')
+  h.runner.forget(h.stepRow('v').id)
+  await h.engine.resolveStep(h.stepRow('v').id, 'succeeded')
   h.db.prepare("UPDATE steps SET result = NULL WHERE step_key = 'v'").run()
   await h.tick()
   expect(shown()).toEqual([{ name: 'v', sha256: sha('null') }])
@@ -256,8 +257,8 @@ test('승인 단계는 사용자가 성공으로 확정할 수 없다', async ()
   h.db.prepare("UPDATE steps SET status = 'needs_check' WHERE step_key = 'confirm'").run()
   h.db.prepare("UPDATE runs SET status = 'needs_check'").run()
   expect(() => decide('approve')).toThrow('승인을 기다리는')
-  expect(() => h.engine.resolveStep(h.stepRow('confirm').id, 'succeeded')).toThrow('승인 단계')
-  h.engine.resolveStep(h.stepRow('confirm').id, 'failed')
+  await expect(h.engine.resolveStep(h.stepRow('confirm').id, 'succeeded')).rejects.toThrow('승인 단계')
+  await h.engine.resolveStep(h.stepRow('confirm').id, 'failed')
   expect(states()).toEqual(['invalidated'])
 })
 
@@ -335,7 +336,7 @@ test('승인을 기다리다 모르는 단계 상태를 만나면 확인으로 �
   await h.tick()
   expect(states()).toEqual(['invalidated'])
 
-  h.engine.resolveStep(h.stepRow('draft').id, 'succeeded')
+  await h.engine.resolveStep(h.stepRow('draft').id, 'succeeded')
   expect(h.run()).toBe('running')
   await h.restart().tick()
   await h.tick()
@@ -348,7 +349,7 @@ test('승인을 기다리다 모르는 단계 상태를 만나면 확인으로 �
 test('승인 단계의 상태를 모르면 실패로 확정할 수 있다', async () => {
   await unknownStatus('confirm')
   expect([...statuses(), ...states()]).toEqual(['needs_check', 'needs_check', 'invalidated'])
-  h.engine.resolveStep(h.stepRow('confirm').id, 'failed')
+  await h.engine.resolveStep(h.stepRow('confirm').id, 'failed')
   expect(h.run()).toBe('failed')
 })
 

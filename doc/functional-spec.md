@@ -1,7 +1,7 @@
 # 기능 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Runner의 스크립트 실행(시작, 제한 시간, 출력 한도, 종료, 결과)을 더했다. Runner가 다시 떴을 때 남은 프로그램을 찾는 기능을 더했다. Runner 프로세스가 생긴 것을 반영했다.
+변경 요약: Runner의 스크립트 실행(시작, 제한 시간, 출력 한도, 종료, 결과)을 더했다. Runner가 다시 떴을 때 남은 프로그램을 찾는 기능을 더했다. Runner 프로세스가 생긴 것을 반영했다. 취소, 확정, 영구 삭제에서 아직 돌 수 있는 스크립트를 다루는 방법을 더했다.
 
 지금은 `apps/hub`의 라이브러리 함수와 스크립트를 실행하는 Runner 프로세스(`apps/runner`)만 있고, 이를 부르는 Hub 프로세스, 화면, API는 없다. 호출하는 쪽이 사용자인지 확인하는 권한 검사도 아직 없다.
 
@@ -47,7 +47,7 @@
 | 보관 | `succeeded`, `failed`, `cancelled`가 아닌 실행이 있으면 거부한다 |
 | 휴지통 | 초안이나 보관에서만. 같은 트랜잭션에서 업무 토큰을 모두 폐기한다 |
 | 복원 | 지우기 전 상태(`draft` 또는 `archived`)로 돌아간다. 검증 없이 활성화되지 않는다 |
-| 영구 삭제 | 휴지통에서만. 저장한 정의, 메시지 본문, 산출물 경로와 파일, 실행 요청, 단계 결과와 의견을 지운다. 승인 기록(`approvals`), 이벤트, 외부 반영 기록은 감사 기록으로 남기므로 그 안의 내용은 남는다. `works/`의 git 이력에도 남는다. 순서는 [process-spec.md](process-spec.md) 참고 |
+| 영구 삭제 | 휴지통에서만. 저장한 정의, 메시지 본문, 산출물 경로와 파일, 실행 요청, 단계 결과와 의견, 스크립트의 출력과 기록(작업 폴더), 로그 경로를 지운다. 스크립트가 아직 돌 수 있으면 아무것도 지우지 않고 알린다. 승인 기록(`approvals`), 이벤트, 외부 반영 기록은 감사 기록으로 남기므로 그 안의 내용은 남는다. `works/`의 git 이력에도 남는다. 순서는 [process-spec.md](process-spec.md) 참고 |
 
 영구 삭제한 업무는 다시 영구 삭제(남은 파일 정리) 말고는 모든 기능이 거부한다.
 
@@ -65,8 +65,8 @@
 | 지시 | `agent` 단계의 목표, 요청, 열려 있는 수정 요청, 지난 실패, 지침, 앞 단계 결과를 업무의 세션에 한 번 보낸다. 세션이 없으면 연결될 때까지 기다린다. 동시에 일하는 업무는 기본 2개다 |
 | 보고 | 자기 업무의 진행 중인 단계만 완료나 실패로 보고할 수 있다. 완료는 정의한 산출물이 있어야 한다. 같은 보고가 두 번 와도 결과가 같다 |
 | 재전송 | 제한 시간(기본 120초) 안에 수신 확인이 없는 지시를 사용자가 다시 보낸다. 자동으로 보내지 않는다 |
-| 취소 | 끝나지 않은 실행. 실행 중인 스크립트를 죽이고 늦게 온 결과는 반영하지 않는다 |
-| 확정 | 결과를 알 수 없는 단계(`needs_check`)를 사용자가 성공이나 실패로 정한다. 성공은 산출물이 있어야 한다. 승인 단계는 성공으로 확정할 수 없다. 저장 단계는 저장을 시도한 기록이 있어야 성공으로 확정할 수 있다. 정의를 읽을 수 없으면 실패로만 확정할 수 있다 |
+| 취소 | 끝나지 않은 실행. 실행 중인 스크립트를 죽이고 늦게 온 결과는 반영하지 않는다. 결과를 모른다고 했던 스크립트도 실제로 돌고 있으면 죽인다 |
+| 확정 | 결과를 알 수 없는 단계(`needs_check`)를 사용자가 성공이나 실패로 정한다. 성공은 산출물이 있어야 한다. 스크립트가 아직 돌거나, 결과가 확인됐거나, Runner에 물을 수 없으면 성공으로 확정할 수 없다. 실패로 확정하면 아직 도는 스크립트를 죽인다. 승인 단계는 성공으로 확정할 수 없다. 저장 단계는 저장을 시도한 기록이 있어야 성공으로 확정할 수 있다. 정의를 읽을 수 없으면 실패로만 확정할 수 있다 |
 | 다룰 수 없는 실행 | 이 버전이 모르는 정의, 단계, 상태를 만난 실행은 멈추고 이유와 함께 `needs_check`로 둔다. 취소는 항상 할 수 있다 |
 | 이어서 진행 | `needs_check`인 실행을 사용자가 멈춘 자리에서 다시 진행하게 한다(`resumeRun`). 결과를 정하지 않으며, 여전히 알 수 없으면 다시 `needs_check`가 된다 |
 
@@ -154,4 +154,4 @@
 | git 명령 제한 시간 30초, `windowsHide` (자체 결정) | 멈춘 git 때문에 Hub가 계속 기다리지 않고, 콘솔 창을 띄우지 않는다. 넘으면 `works.git_failed`다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processexecfilesyncfile-args-options | `timeout`은 자식 프로세스의 최대 실행 시간이고 `windowsHide`는 Windows의 콘솔 창을 숨긴다 |
 | `fs/promises`의 `copyFile`에 `COPYFILE_EXCL` (`apps/hub/src/effects/publish.ts`) | 이름을 정한 뒤 다른 프로그램이 같은 이름을 만들어도 덮어쓰지 않는다. `rename`은 기존 파일을 덮어쓰므로 쓰지 않는다. 대상 폴더에 새 파일 1개를 만들며, 되돌리려면 그 파일을 지운다. 부작용: 복사하다 꺼지면 일부만 써진 파일이 남을 수 있어 `needs_check`로 확인받고, 복사하다 오류가 나면 Node가 쓰던 파일을 지우려 할 수 있다. 지웠고 폴더의 목록에 없으면 `failed`, 남았으면 `needs_check`라 결과는 사실과 같다. 이미 있던 남의 파일은 열기 전에 실패한다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisescopyfilesrc-dest-mode, https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesrenameoldpath-newpath | `COPYFILE_EXCL`이면 대상이 이미 있을 때 실패한다. 복사가 원자적이라는 보장은 없고, 대상을 연 뒤 오류가 나면 대상을 지우려고 시도한다. `COPYFILE_EXCL`을 예외로 두지 않으므로 이때도 적용된다고 본다. `fsPromises.rename`의 설명에는 덮어쓰기가 없고, 직접 시험한 결과 Windows 11, Node 24에서 기존 파일을 덮어쓴다 |
 | 저장할 이름을 대소문자 구분 없이 비교 (`nextVersionName`) | 대소문자만 다른 이름은 Windows에서 같은 파일이다 | https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file | 이름의 대소문자가 구분된다고 가정하지 말라고 안내한다. `OSCAR`, `Oscar`, `oscar`는 같은 이름으로 본다 |
-| 영구 삭제의 `rmSync(recursive, force)`가 junction을 따라가지 않음 | 작업 공간에 만든 junction으로 다른 폴더가 지워지면 안 된다 | 공식 문서에 없음 (https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrmsyncpath-options 에는 링크 처리 설명이 없다) | 직접 시험: Windows 11, Node 24에서 안쪽 junction과 대상 자체가 junction인 경우 모두 링크만 지워졌다. `apps/hub/test/works.test.ts`가 검사한다 |
+| 영구 삭제의 `rmSync(recursive, force)`가 junction을 따라가지 않음 | 작업 공간이나 작업 폴더(`runner/jobs/<jobId>/`)에 만든 junction으로 다른 폴더가 지워지면 안 된다 | 공식 문서에 없음 (https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrmsyncpath-options 에는 링크 처리 설명이 없다) | 직접 시험: Windows 11, Node 24에서 안쪽 junction과 대상 자체가 junction인 경우 모두 링크만 지워졌다. `apps/hub/test/works.test.ts`가 검사한다 |

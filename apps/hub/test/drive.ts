@@ -203,7 +203,7 @@ export function weeklyReport(scenario: Scenario = {}) {
     needsCheckAt = step.step_key
     confirmed = scenario.confirmAs ?? (finished.has(step.id) ? 'succeeded' : 'failed')
     // 만들지 않은 산출물은 성공으로 확정할 수 없다.
-    if (!finished.has(step.id) && step.step_key === 'render') expect(() => h.engine.resolveStep(step.id, 'succeeded')).toThrow('산출물이 없습니다')
+    if (!finished.has(step.id) && step.step_key === 'render') await expect(h.engine.resolveStep(step.id, 'succeeded')).rejects.toThrow('산출물이 없습니다')
     await call(() => h.engine.resolveStep(step.id, confirmed!))
   }
 

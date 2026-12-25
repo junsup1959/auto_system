@@ -614,7 +614,7 @@ test.each(['queued', 'sent', 'unconfirmed', 'acked'])('실행이 실패로 끝�
   // 이 버전이 모르는 상태는 needs_check가 되고 사용자가 실패로 확정한다.
   h.db.prepare("UPDATE steps SET status = 'new_state'").run()
   await h.tick()
-  h.engine.resolveStep(h.stepRow('draft').id, 'failed')
+  await h.engine.resolveStep(h.stepRow('draft').id, 'failed')
   expect(messages().map((m) => m.state)).toEqual(['cancelled', 'done'])
   expect(h.engine.ack('w', messages()[0]!.id)).toEqual(refused('끝난 실행입니다 (failed)'))
   expect(complete()).toEqual(refused('끝난 실행입니다 (failed)'))

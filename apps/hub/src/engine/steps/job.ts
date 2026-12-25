@@ -36,6 +36,7 @@ export const jobHandler: StepHandler = {
     assertLease(ctx)
     if (report.state === 'running') {
       reached(ctx, task.run, jobId)
+      if (jobState(ctx, jobId) === 'unknown') writeTx(ctx, () => reopenJob(ctx, task.run, jobId))
       return false
     }
     if (report.state === 'unknown' && (step.kind === 'check' || step.idempotent)) return launch(deps, task)
@@ -157,6 +158,39 @@ export async function killJob({ ctx, runner }: Deps, run: JobRun, jobId: string)
     return
   }
   reached(ctx, run, jobId)
+}
+
+const jobState = ({ db }: Ctx, jobId: string) => db.prepare('SELECT state FROM jobs WHERE id = ?').pluck().get(jobId) as string | undefined
+
+/** Runner에 작업이 있는 단계를 성공으로 확정할 수 없는 이유. Runner도 결과를 모를 때만 사용자가 정할 수 있다. */
+export async function confirmProblem({ ctx, runner }: Deps, stepId: string): Promise<string | undefined> {
+  if (jobState(ctx, stepId) === undefined) return undefined
+  let report: JobReport
+  try {
+    report = await runner.query(stepId)
+  } catch (error) {
+    return `스크립트가 끝났는지 확인할 수 없습니다 (${(error as Error).message})`
+  }
+  if (report.state === 'running') return '스크립트가 아직 실행 중입니다'
+  if (report.state === 'exited') return '스크립트의 결과가 확인됐습니다. 이어서 진행하세요'
+  return undefined
+}
+
+/**
+ * 끝나는 실행에서 결과를 모른다고 닫은 작업을 다시 지켜본다. 스크립트가 실제로는 돌고 있으면 tick이 끝낸다.
+ * 실행의 상태를 바꾸는 writeTx 안에서 부른다.
+ */
+export function reopenJobs(ctx: Ctx, run: JobRun): void {
+  const ids = ctx.db
+    .prepare(`SELECT j.id FROM jobs j JOIN steps s ON s.id = j.step_id WHERE s.run_id = ? AND j.state = 'unknown' ORDER BY j.rowid`)
+    .pluck()
+    .all(run.id) as string[]
+  for (const id of ids) reopenJob(ctx, run, id)
+}
+
+function reopenJob(ctx: Ctx, run: JobRun, jobId: string): void {
+  ctx.db.prepare(`UPDATE jobs SET state = 'running', ended_at = NULL WHERE id = ?`).run(jobId)
+  jobEvent(ctx, run, { id: jobId, state: 'running' })
 }
 
 function closeJob(ctx: Ctx, run: JobRun, jobId: string, report: Exclude<JobReport, { state: 'running' }>): void {

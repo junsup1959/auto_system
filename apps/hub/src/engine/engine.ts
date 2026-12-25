@@ -15,7 +15,7 @@ import {
 import { actionHandler } from './steps/action.ts'
 import { acceptReport, ackMessage, agentHandler, hasMessage, resendMessage, syncSession } from './steps/agent.ts'
 import { approvalHandler } from './steps/approval.ts'
-import { DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob } from './steps/job.ts'
+import { confirmProblem, DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob, reopenJobs } from './steps/job.ts'
 import { ENDED_SQL, isEnded, isKnownStatus, transition } from './transition.ts'
 
 export interface Limits {
@@ -103,49 +103,63 @@ export class Engine {
       // 모르는 상태에서는 needs_check로만 갈 수 있다. 남은 단계는 transition이 함께 취소한다.
       if (!isKnownStatus('run', row.status)) transition(ctx, 'run', runId, 'needs_check', { reason: UNKNOWN_STATUS })
       transition(ctx, 'run', runId, 'cancelled', { reason })
+      reopenJobs(ctx, row)
       return row
     })
     const jobs = ids(`SELECT j.id FROM jobs j JOIN steps s ON s.id = j.step_id WHERE s.run_id = ? AND j.state = 'running'`)
     for (const jobId of jobs) await killJob(this.deps, run, jobId)
   }
 
-  /** 사용자가 needs_check의 결과를 확정한다. */
-  resolveStep(stepId: string, outcome: 'succeeded' | 'failed'): void {
+  /** 사용자가 needs_check의 결과를 확정한다. 스크립트를 성공으로 확정할 때는 아직 돌거나 결과가 있는지 Runner에 먼저 묻는다. */
+  async resolveStep(stepId: string, outcome: 'succeeded' | 'failed'): Promise<void> {
     const { ctx } = this.deps
-    writeTx(ctx, () => {
-      const found = ctx.db.prepare('SELECT run_id, kind FROM steps WHERE id = ?').get(stepId) as
-        | { run_id: string; kind: Step['kind'] }
-        | undefined
-      if (!found) throw new Error(`단계가 없습니다: ${stepId}`)
-      const runId = found.run_id
-      const run = this.run(runId)
-      const row = latestSteps(ctx, runId).find((r) => r.id === stepId)
-      if (row?.status !== 'needs_check' || run.status !== 'needs_check') {
-        throw new Error(`확인을 기다리는 단계가 아닙니다: ${stepId}`)
-      }
-      const why = { reason: '사용자가 확정' }
-      // 승인은 decide로만 받는다. 확정으로 건너뛰면 보지 않은 것이 통과한다.
-      if (outcome === 'succeeded' && found.kind === 'approval') {
-        throw new Error(`승인 단계는 성공으로 확정할 수 없습니다: ${stepId}`)
-      }
-      // 실패는 정의를 읽을 수 없어도 확정할 수 있다. 성공은 산출물을 알아야 한다.
-      let task: Task | undefined
-      try {
-        task = this.task(runId, row)
-      } catch (error) {
-        if (!(error instanceof InvalidDefinition)) throw error
-        if (outcome === 'succeeded') throw new Error(`성공으로 확정하려면 이 버전이 업무 정의를 읽을 수 있어야 합니다. ${error.message}`)
-      }
-      const resolved = HANDLERS[found.kind]?.resolve?.(this.deps, { run, row }, task, outcome) ?? {}
-      const problem =
-        'problem' in resolved ? resolved.problem : task && outcome === 'succeeded' ? storeOutput(this.deps, task) : undefined
+    const refuse = (problem: string | undefined) => {
       if (problem !== undefined) throw new Error(`확정할 수 없습니다. ${problem}`)
+    }
+    // 받을 수 없는 요청은 Runner에 묻지 않고 거절한다.
+    this.confirmable(stepId, outcome)
+    if (outcome === 'succeeded') refuse(await confirmProblem(this.deps, stepId))
+    writeTx(ctx, () => {
+      // 묻는 사이에 취소됐을 수 있다.
+      const { kind, run, row, task } = this.confirmable(stepId, outcome)
+      const why = { reason: '사용자가 확정' }
+      const resolved = HANDLERS[kind]?.resolve?.(this.deps, { run, row }, task, outcome) ?? {}
+      refuse('problem' in resolved ? resolved.problem : task && outcome === 'succeeded' ? storeOutput(this.deps, task) : undefined)
       const record = 'record' in resolved ? resolved.record : undefined
       const result = JSON.stringify({ confirmedBy: 'user', outcome, ...record })
       ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(result, stepId)
       transition(ctx, 'step', stepId, outcome, why)
-      transition(ctx, 'run', runId, outcome === 'succeeded' ? 'running' : 'failed', why)
+      transition(ctx, 'run', run.id, outcome === 'succeeded' ? 'running' : 'failed', why)
+      if (outcome === 'failed') reopenJobs(ctx, run)
     })
+  }
+
+  /** 이 결과로 확정할 수 있는 단계를 읽는다. 확정할 수 없으면 이유를 던진다. */
+  private confirmable(stepId: string, outcome: 'succeeded' | 'failed') {
+    const { ctx } = this.deps
+    const found = ctx.db.prepare('SELECT run_id, kind FROM steps WHERE id = ?').get(stepId) as
+      | { run_id: string; kind: Step['kind'] }
+      | undefined
+    if (!found) throw new Error(`단계가 없습니다: ${stepId}`)
+    const { run_id: runId, kind } = found
+    const run = this.run(runId)
+    const row = latestSteps(ctx, runId).find((r) => r.id === stepId)
+    if (row?.status !== 'needs_check' || run.status !== 'needs_check') {
+      throw new Error(`확인을 기다리는 단계가 아닙니다: ${stepId}`)
+    }
+    // 승인은 decide로만 받는다. 확정으로 건너뛰면 보지 않은 것이 통과한다.
+    if (outcome === 'succeeded' && kind === 'approval') {
+      throw new Error(`승인 단계는 성공으로 확정할 수 없습니다: ${stepId}`)
+    }
+    // 실패는 정의를 읽을 수 없어도 확정할 수 있다. 성공은 산출물을 알아야 한다.
+    let task: Task | undefined
+    try {
+      task = this.task(runId, row)
+    } catch (error) {
+      if (!(error instanceof InvalidDefinition)) throw error
+      if (outcome === 'succeeded') throw new Error(`성공으로 확정하려면 이 버전이 업무 정의를 읽을 수 있어야 합니다. ${error.message}`)
+    }
+    return { kind, run, row, task }
   }
 
   /**

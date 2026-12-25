@@ -417,7 +417,7 @@ test.each<['succeeded' | 'failed', string[]]>([
   await approved()
   await crashAt(async (_r, _s, path) => writeFileSync(path, '일부'))
   await h.tick()
-  h.engine.resolveStep(h.stepRow('publish').id, outcome)
+  await h.engine.resolveStep(h.stepRow('publish').id, outcome)
   expect(states()).toEqual(expected)
   expect(JSON.parse(effects()[0]!.result)).toMatchObject({ confirmedBy: 'user' })
   await h.tick()
@@ -430,9 +430,9 @@ test('저장을 시도하지 않은 단계는 성공으로 확정할 수 없다'
   h.db.prepare("UPDATE steps SET status = 'future' WHERE step_key = 'publish'").run()
   await h.tick()
   expect(states()).toEqual(['needs_check', 'needs_check'])
-  expect(() => h.engine.resolveStep(h.stepRow('publish').id, 'succeeded')).toThrow('저장을 시도한 기록이 없')
+  await expect(h.engine.resolveStep(h.stepRow('publish').id, 'succeeded')).rejects.toThrow('저장을 시도한 기록이 없')
   expect(states()).toEqual(['needs_check', 'needs_check'])
-  h.engine.resolveStep(h.stepRow('publish').id, 'failed')
+  await h.engine.resolveStep(h.stepRow('publish').id, 'failed')
   expect(states()).toEqual(['failed', 'failed'])
 })
 
@@ -494,7 +494,7 @@ test('정의를 읽을 수 없어도 실패로 확정하면 반영 기록이 따
   h.db.prepare("UPDATE work_versions SET definition = 'future: 1'").run()
   await h.tick()
   expect(states()).toEqual(['needs_check', 'needs_check', 'needs_check', 'planned'])
-  h.engine.resolveStep(h.stepRow('publish').id, 'failed')
+  await h.engine.resolveStep(h.stepRow('publish').id, 'failed')
   expect(states()).toEqual(['failed', 'failed', 'needs_check', 'failed'])
   expect(JSON.parse(h.stepRow('publish').result!)).toMatchObject({ outcome: 'failed', path: at(), found: 'not_checked' })
 })
@@ -629,22 +629,22 @@ test.each<[string, NonNullable<typeof disk.copy>]>([
   await h.tick()
   const foundAt = h.clock.now()
   h.clock.advance(5000)
-  h.engine.resolveStep(h.stepRow('publish').id, 'succeeded')
+  await h.engine.resolveStep(h.stepRow('publish').id, 'succeeded')
   const seen = { path: at(), sha256: sha('보고서'), found, foundAt, confirmedBy: 'user' }
   expect(JSON.parse(h.stepRow('publish').result!)).toEqual({ ...seen, outcome: 'succeeded' })
   expect(JSON.parse(effects()[0]!.result)).toMatchObject(seen)
 })
 
 test('모르는 반영 상태에서 저장된 파일이 맞으면 그렇게 적고, 보지 않은 것은 보지 않았다고 적는다', async () => {
-  const confirm = () => {
-    h.engine.resolveStep(h.stepRow('publish').id, 'succeeded')
+  const confirm = async () => {
+    await h.engine.resolveStep(h.stepRow('publish').id, 'succeeded')
     return JSON.parse(h.stepRow('publish').result!)
   }
   await approved()
   await crashAt((real, ...args) => real(...args))
   h.db.prepare("UPDATE effects SET state = 'future'").run()
   await h.tick()
-  expect(confirm()).toMatchObject({ path: at(), found: 'matched' })
+  expect(await confirm()).toMatchObject({ path: at(), found: 'matched' })
   await h.tick()
 
   h.startRun('w')
@@ -653,7 +653,7 @@ test('모르는 반영 상태에서 저장된 파일이 맞으면 그렇게 적�
   await crashAt((real, ...args) => real(...args))
   h.db.prepare("UPDATE steps SET status = 'future' WHERE status = 'running'").run()
   await h.tick()
-  const result = confirm()
+  const result = await confirm()
   expect(result).toMatchObject({ path: at('report (2).md'), sha256: sha('새 글'), found: 'not_checked' })
   expect(result).not.toHaveProperty('foundAt')
 })

@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test } from 'vitest'
+import { LeaseLostError } from '../src/db/lease.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
 /** 새 버전의 Hub가 남긴 것을 이 버전이 읽지 못하는 경우(ARCHITECTURE.md 16.4) */
@@ -196,9 +197,9 @@ test('정의를 읽을 수 없어도 실패로는 확정하고, 성공은 이유
   await h.tick()
   const restore = await unreadable()
   const { id } = h.stepRow('a')
-  expect(() => h.engine.resolveStep(id, 'succeeded')).toThrow(/성공으로 확정하려면 .*업무 정의를 읽을 수 있어야/)
+  await expect(h.engine.resolveStep(id, 'succeeded')).rejects.toThrow(/성공으로 확정하려면 .*업무 정의를 읽을 수 있어야/)
   expect(both()).toEqual(['needs_check', 'needs_check'])
-  h.engine.resolveStep(id, 'failed')
+  await h.engine.resolveStep(id, 'failed')
   expect(both()).toEqual(['failed', 'failed'])
 
   restore()
@@ -206,7 +207,8 @@ test('정의를 읽을 수 없어도 실패로는 확정하고, 성공은 이유
   await h.tick()
   const again = await unreadable()
   again()
-  h.engine.resolveStep(h.stepRow('a').id, 'succeeded')
+  h.runner.forget(h.stepRow('a').id)
+  await h.engine.resolveStep(h.stepRow('a').id, 'succeeded')
   await h.tick()
   expect(both()).toEqual(['succeeded', 'succeeded'])
 })
@@ -259,4 +261,113 @@ test('Runner가 결과를 모르는 작업은 이어 가도 다시 실행하지 
   resume()
   await h.tick()
   expect([...both(), h.runner.started.length]).toEqual(['needs_check', 'needs_check', 1])
+})
+
+const job = () => h.db.prepare('SELECT state, ended_at FROM jobs').get() as { state: string; ended_at: number | null }
+const jobStates = () => h.events('jobs.status').map((e: { state: string }) => e.state)
+/** Runner가 모른다고 해 확인으로 넘어간 실행 */
+async function lost() {
+  const run = h.start(work([SCRIPT]))
+  await h.tick()
+  const { id } = h.stepRow('a')
+  h.runner.forget(id)
+  await h.tick()
+  expect([...both(), job().state]).toEqual(['needs_check', 'needs_check', 'unknown'])
+  return { run, id }
+}
+const ENDINGS: [string, (at: { run: string; id: string }) => Promise<void>][] = [
+  ['취소', ({ run }) => h.engine.cancelRun(run, '그만')],
+  ['실패 확정', ({ id }) => h.engine.resolveStep(id, 'failed')],
+]
+
+test('모른다고 해 닫은 작업을 이어 간 뒤 Runner가 도는 중이라고 하면 다시 지켜보고, 취소하면 죽인다', async () => {
+  const { run, id } = await lost()
+  h.runner.recall(id)
+  resume()
+  await h.tick()
+  await h.tick()
+  expect(job()).toEqual({ state: 'running', ended_at: null })
+  expect(jobStates()).toEqual(['running', 'unknown', 'running'])
+  await h.engine.cancelRun(run, '그만')
+  expect(h.runner.killed).toEqual([id])
+  await h.tick()
+  expect(job().state).toBe('exited')
+})
+
+test.each(ENDINGS)('%s한 실행의 스크립트가 실제로는 돌고 있으면 다음 tick이 끝낸다', async (_, end) => {
+  const at = await lost()
+  h.runner.recall(at.id)
+  await end(at)
+  expect(jobStates()).toEqual(['running', 'unknown', 'running'])
+  await h.tick()
+  await h.tick()
+  expect([h.runner.running(), job().state]).toEqual([[], 'exited'])
+  expect(h.runner.killed).toContain(at.id)
+})
+
+test.each(ENDINGS)('%s할 때 Runner가 꺼져 있었어도 다시 연결되면 스크립트를 끝낸다', async (_, end) => {
+  const at = await lost()
+  h.runner.recall(at.id)
+  h.runner.down = true
+  await end(at)
+  for (let i = 0; i < 5; i++) await h.tick()
+  expect([job().state, h.events('runner.unreachable').length]).toEqual(['running', 1])
+  h.runner.down = false
+  await h.restart().tick()
+  await h.tick()
+  expect([h.runner.running(), job().state]).toEqual([[], 'exited'])
+})
+
+test.each(ENDINGS)('%s한 뒤 Runner도 모르면 닫고 되풀이해 묻지 않는다', async (_, end) => {
+  await end(await lost())
+  await h.tick()
+  expect([job().state, jobStates()]).toEqual(['unknown', ['running', 'unknown', 'running', 'unknown']])
+  let asked = 0
+  h.runner.beforeReply = () => { asked++ }
+  await h.tick()
+  expect(asked).toBe(0)
+})
+
+test.each<[string, (id: string) => void, RegExp]>([
+  ['도는 중이면', (id) => h.runner.recall(id), /아직 실행 중/],
+  ['연결되지 않으면', () => { h.runner.down = true }, /확인할 수 없습니다.*연결할 수 없습니다/],
+  ['끝난 것을 알면', (id) => { h.runner.recall(id); h.runner.finish(0) }, /결과가 확인됐습니다.*이어서 진행/],
+])('Runner가 %s 성공으로 확정할 수 없고 아무것도 바뀌지 않는다', async (_, arrange, message) => {
+  const { id } = await lost()
+  arrange(id)
+  const events = () => h.db.prepare('SELECT COUNT(*) FROM events').pluck().get()
+  const before = events()
+  await expect(h.engine.resolveStep(id, 'succeeded')).rejects.toThrow(message)
+  expect([...both(), job().state, events()]).toEqual(['needs_check', 'needs_check', 'unknown', before])
+})
+
+test('성공으로 확정하려고 묻는 사이에 취소되면 확정하지 않는다', async () => {
+  const { run, id } = await lost()
+  let cancelled: Promise<void> | undefined
+  h.runner.beforeReply = () => {
+    h.runner.beforeReply = undefined
+    cancelled = h.engine.cancelRun(run, '그만')
+  }
+  await expect(h.engine.resolveStep(id, 'succeeded')).rejects.toThrow('확인을 기다리는 단계가 아닙니다')
+  await cancelled
+  expect(both()).toEqual(['cancelled', 'cancelled'])
+  expect(h.stepRow('a').result).toBeNull()
+})
+
+test('성공으로 확정하려고 묻는 사이에 lease를 잃으면 확정하지 않는다', async () => {
+  const { id } = await lost()
+  h.runner.beforeReply = () => { h.db.prepare('UPDATE leases SET epoch = epoch + 1').run() }
+  await expect(h.engine.resolveStep(id, 'succeeded')).rejects.toThrow(LeaseLostError)
+  expect(both()).toEqual(['needs_check', 'needs_check'])
+})
+
+test('작업이 없는 단계의 확정은 Runner에 묻지 않는다', async () => {
+  h.start(work([AGENT]))
+  await h.tick()
+  setMessage('future')
+  await h.tick()
+  expect(h.run()).toBe('needs_check')
+  h.runner.beforeReply = () => { throw new Error('물었다') }
+  await h.engine.resolveStep(h.stepRow('a').id, 'succeeded')
+  expect(h.step('a')).toBe('succeeded')
 })

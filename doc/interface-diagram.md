@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다. `apps/runner`의 모듈과 작업 폴더를 더했다. `recovery.ts`와 Windows 프로세스 조회를 더했다. Runner 프로세스(`main.ts`, `server.ts`)와 토큰 파일을 더했다.
+변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다. `apps/runner`의 모듈과 작업 폴더를 더했다. `recovery.ts`와 Windows 프로세스 조회를 더했다. Runner 프로세스(`main.ts`, `server.ts`)와 토큰 파일을 더했다. 성공으로 확정하기 전에 Runner에 묻는 것을 더했다.
 
 실행할 수 있는 프로세스는 Runner뿐이고 Hub 쪽은 아직 라이브러리다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -210,6 +210,7 @@ sequenceDiagram
     else unknown이고 되풀이할 수 없음
       hub->>db: 단계와 실행 needs_check
       user->>hub: resolveStep(succeeded 또는 failed)이나 resumeRun
+      Note over hub,runner: succeeded면 query로 여전히 unknown인지 먼저 확인한다
     end
   else 메시지가 queued
     hub->>db: 메시지 sent
