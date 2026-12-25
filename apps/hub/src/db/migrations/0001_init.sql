@@ -1,0 +1,194 @@
+-- 기본키는 앱이 만든 TEXT id, 시각은 epoch 밀리초, JSON은 TEXT다.
+-- 상태 컬럼에 CHECK를 걸지 않는다. 새 버전이 쓴 값을 직전 버전이 읽을 수 있어야 한다.
+-- 삭제는 따라 지우지 않는다(ON DELETE CASCADE 없음).
+
+CREATE TABLE projects (
+  id            TEXT PRIMARY KEY NOT NULL,
+  name          TEXT NOT NULL,
+  folders       TEXT,
+  origin_url    TEXT,
+  base_branch   TEXT,
+  merge_policy  TEXT,
+  config        TEXT
+);
+
+CREATE TABLE works (
+  id                TEXT PRIMARY KEY NOT NULL,
+  project_id        TEXT NOT NULL,
+  type              TEXT NOT NULL,
+  lifetime          TEXT NOT NULL,
+  name              TEXT NOT NULL,
+  status            TEXT NOT NULL,
+  trashed_at        INTEGER,
+  trashed_from      TEXT,
+  purged_at         INTEGER,
+  restart_required  INTEGER NOT NULL DEFAULT 0,
+  automation_level  TEXT NOT NULL DEFAULT 'L2',
+  priority          INTEGER NOT NULL DEFAULT 0,
+  data_policy       TEXT NOT NULL,
+  current_version   INTEGER NOT NULL
+);
+
+CREATE TABLE work_versions (
+  work_id      TEXT NOT NULL REFERENCES works (id),
+  version      INTEGER NOT NULL,
+  definition   TEXT NOT NULL,
+  files_hash   TEXT NOT NULL,
+  approved_at  INTEGER,
+  PRIMARY KEY (work_id, version)
+);
+
+-- 토큰 원문은 저장하지 않는다.
+CREATE TABLE work_tokens (
+  token_hash  TEXT PRIMARY KEY NOT NULL,
+  work_id     TEXT NOT NULL REFERENCES works (id),
+  kind        TEXT NOT NULL,
+  issued_at   INTEGER NOT NULL,
+  revoked_at  INTEGER
+);
+
+CREATE TABLE sessions (
+  work_id       TEXT PRIMARY KEY NOT NULL REFERENCES works (id),
+  session_id    TEXT,
+  status        TEXT NOT NULL,
+  model         TEXT,
+  context_used  INTEGER,
+  last_seen_at  INTEGER
+);
+
+CREATE TABLE runs (
+  id            TEXT PRIMARY KEY NOT NULL,
+  work_id       TEXT NOT NULL REFERENCES works (id),
+  version       INTEGER NOT NULL,
+  trigger_kind  TEXT NOT NULL,
+  request       TEXT,
+  status        TEXT NOT NULL,
+  started_at    INTEGER,
+  ended_at      INTEGER
+);
+
+-- 다시 실행할 때는 attempt를 올린 새 행을 넣는다.
+CREATE TABLE steps (
+  id          TEXT PRIMARY KEY NOT NULL,
+  run_id      TEXT NOT NULL REFERENCES runs (id),
+  step_key    TEXT NOT NULL,
+  kind        TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  attempt     INTEGER NOT NULL DEFAULT 1,
+  result      TEXT,
+  feedback    TEXT,
+  started_at  INTEGER,
+  ended_at    INTEGER,
+  UNIQUE (run_id, step_key, attempt)
+);
+
+CREATE TABLE jobs (
+  id          TEXT PRIMARY KEY NOT NULL,
+  step_id     TEXT NOT NULL REFERENCES steps (id),
+  command     TEXT NOT NULL,
+  state       TEXT NOT NULL,
+  exit_code   INTEGER,
+  log_path    TEXT,
+  started_at  INTEGER,
+  ended_at    INTEGER
+);
+
+CREATE TABLE artifacts (
+  id       TEXT PRIMARY KEY NOT NULL,
+  run_id   TEXT NOT NULL REFERENCES runs (id),
+  step_id  TEXT NOT NULL REFERENCES steps (id),
+  kind     TEXT NOT NULL,
+  path     TEXT NOT NULL,
+  sha256   TEXT NOT NULL,
+  version  INTEGER NOT NULL DEFAULT 1
+);
+
+-- 실행과 단계가 없는 승인(정의 변경 등)이 있어 run_id, step_id는 비울 수 있다.
+CREATE TABLE approvals (
+  id             TEXT PRIMARY KEY NOT NULL,
+  work_id        TEXT NOT NULL REFERENCES works (id),
+  run_id         TEXT REFERENCES runs (id),
+  step_id        TEXT REFERENCES steps (id),
+  kind           TEXT NOT NULL,
+  request_id     TEXT,
+  payload        TEXT,
+  artifact_hash  TEXT,
+  state          TEXT NOT NULL,
+  reason         TEXT,
+  decided_by     TEXT,
+  decided_via    TEXT,
+  decided_at     INTEGER
+);
+
+-- 감사 기록이라 업무나 실행을 지워도 남는다. 그래서 외래 키를 두지 않는다.
+CREATE TABLE effects (
+  key           TEXT NOT NULL UNIQUE,
+  run_id        TEXT NOT NULL,
+  action        TEXT NOT NULL,
+  target        TEXT NOT NULL,
+  state         TEXT NOT NULL,
+  result        TEXT,
+  planned_path  TEXT,
+  updated_at    INTEGER
+);
+
+CREATE TABLE messages (
+  id         TEXT PRIMARY KEY NOT NULL,
+  work_id    TEXT NOT NULL REFERENCES works (id),
+  run_id     TEXT REFERENCES runs (id),
+  step_id    TEXT REFERENCES steps (id),
+  direction  TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  state      TEXT NOT NULL,
+  sent_at    INTEGER
+);
+
+CREATE TABLE leases (
+  name        TEXT PRIMARY KEY NOT NULL,
+  holder      TEXT NOT NULL,
+  epoch       INTEGER NOT NULL,
+  expires_at  INTEGER NOT NULL
+);
+
+CREATE TABLE events (
+  seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+  type        TEXT NOT NULL,
+  work_id     TEXT,
+  run_id      TEXT,
+  payload     TEXT,
+  created_at  INTEGER NOT NULL
+);
+
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+BEGIN
+  SELECT RAISE(ABORT, '이벤트는 고칠 수 없습니다');
+END;
+
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+BEGIN
+  SELECT RAISE(ABORT, '이벤트는 지울 수 없습니다');
+END;
+
+-- INSERT OR REPLACE는 삭제 트리거를 부르지 않고 기존 행을 바꾼다.
+CREATE TRIGGER events_no_replace BEFORE INSERT ON events
+WHEN EXISTS (SELECT 1 FROM events WHERE seq = NEW.seq)
+BEGIN
+  SELECT RAISE(ABORT, '이벤트는 고칠 수 없습니다');
+END;
+
+CREATE TABLE users (
+  id             TEXT PRIMARY KEY NOT NULL,
+  name           TEXT NOT NULL UNIQUE,
+  password_hash  TEXT NOT NULL,
+  created_at     INTEGER NOT NULL
+);
+
+-- 세션 비밀값 원문은 저장하지 않는다.
+CREATE TABLE auth_sessions (
+  id           TEXT PRIMARY KEY NOT NULL,
+  user_id      TEXT NOT NULL REFERENCES users (id),
+  secret_hash  TEXT NOT NULL UNIQUE,
+  created_at   INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  revoked_at   INTEGER
+);
