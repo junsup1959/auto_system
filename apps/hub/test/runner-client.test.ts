@@ -88,6 +88,17 @@ describe('정상 응답', () => {
     expect(seen.slice(1).map(({ body }) => JSON.parse(body))).toEqual([spec, { jobId: 'job-1' }, { jobId: 'job-1' }])
   })
 
+  // 연결을 다시 쓰면 서버가 놀던 연결을 닫은 직후의 요청이 EPIPE로 거부된다.
+  test('요청마다 새 연결을 연다', async () => {
+    await serve(send(200, {}))
+    let connections = 0
+    server!.on('connection', () => connections++)
+    const runner = client()
+    await runner.kill('job-1')
+    await runner.kill('job-1')
+    expect(connections).toBe(2)
+  })
+
   test('토큰이 바뀌면 다음 요청은 새 토큰을 쓴다', async () => {
     await serve(send(200, {}))
     const runner = client()
@@ -132,12 +143,14 @@ describe('거부', () => {
   })
 
   test.each([
-    ['JSON이 아니다', `not json ${TOKEN}`],
-    ['outputExceeded가 빠졌다', { ...exited, outputExceeded: undefined }],
-    ['1 MiB를 넘는다', { ...exited, outputTail: 'a'.repeat(1024 * 1024) }],
-  ])('응답이 %s', async (_, body) => {
+    ['JSON이 아니다', `not json ${TOKEN}`, /응답을 읽을 수 없습니다: \/v1\/jobs\/query/],
+    ['outputExceeded가 빠졌다', { ...exited, outputExceeded: undefined }, /응답을 읽을 수 없습니다: \/v1\/jobs\/query/],
+    ['1 MiB를 넘는다', { ...exited, outputTail: 'a'.repeat(1024 * 1024) }, /응답이 1 MiB를 넘습니다/],
+  ])('응답이 %s', async (_, body, expected) => {
     await serve(send(200, body))
-    expect(await rejection(client().query('job-1'))).not.toContain(TOKEN)
+    const message = await rejection(client().query('job-1'))
+    expect(message).toMatch(expected)
+    expect(message).not.toContain(TOKEN)
   })
 
   test('start의 응답이 객체가 아니다', async () => {

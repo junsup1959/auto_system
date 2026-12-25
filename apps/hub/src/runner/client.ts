@@ -69,6 +69,8 @@ export class RunnerClient implements JobRunner {
       return await new Promise<Reply>((resolve, reject) => {
         const options = {
           socketPath: runnerPipe(this.dataDir), method, path, signal,
+          // 기본 agent는 연결을 다시 쓴다. 서버가 닫은 연결에 보내면 멀쩡한 Runner를 EPIPE로 거부한다.
+          agent: false,
           headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
         }
         const req = request(options, (res) => void readReply(res).then(resolve, reject))

@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
-최종 수정일: 2026-12-25
-변경 요약: 새 문서. Hub의 모듈과 `@hub/protocol`, 저장소와 폴더의 연결, 업무 실행 순서, 다시 시작한 뒤의 순서를 그렸다. `resumeRun`과 `handler`에서 `works`로 가는 선을 더했다.
+최종 수정일: 2026-12-26
+변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다.
 
 지금은 라이브러리만 있다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -17,6 +17,7 @@ flowchart TB
     definition["definition.ts<br/>work.yaml 검증, showSource, publishSource"]
     states["states.ts<br/>상태 이름"]
     ports["ports.ts<br/>JobRunner, SessionTransport, Clock"]
+    wire["runner.ts<br/>IPC 규격, pipe 이름, 토큰 위치"]
   end
 
   subgraph hub["apps/hub (@hub/hub)"]
@@ -32,6 +33,7 @@ flowchart TB
     transition["engine/transition.ts<br/>상태를 바꾸는 유일한 통로"]
     db["db/<br/>lease.ts(writeTx), events.ts, migrate.ts, open.ts"]
     store["artifacts/store.ts<br/>ArtifactStore, resolveInside"]
+    client["runner/client.ts<br/>RunnerClient"]
   end
 
   sqlite[("SQLite 파일<br/>상태와 이벤트")]
@@ -79,7 +81,9 @@ flowchart TB
   ports --- transportPort
   job --> runnerPort
   agent --> transportPort
-  runnerPort -.-> runner
+  runnerPort --> client
+  client --> wire
+  client -. "named pipe 위의 HTTP" .-> runner
   transportPort -.-> bridge
   runnerPort --> fakeRunner
   transportPort --> fakeTransport
@@ -88,7 +92,7 @@ flowchart TB
 ```
 
 - 상태와 이벤트는 모두 `writeTx`를 거쳐 SQLite에 쓴다. 엔진은 메모리에 진행 상태를 두지 않는다.
-- `JobRunner`, `SessionTransport`는 인터페이스다. 지금 이를 구현한 것은 테스트의 가짜(`apps/hub/test/fakes.ts`)뿐이다.
+- `JobRunner`, `SessionTransport`는 인터페이스다. `JobRunner`는 `RunnerClient`와 테스트의 가짜(`apps/hub/test/fakes.ts`)가 구현하고, `SessionTransport`를 구현한 것은 가짜뿐이다. `RunnerClient`가 요청을 보낼 Runner 프로세스는 아직 없다.
 - 세션이 Hub를 부르는 길(`ack`, `completeStep`, `failStep`, `sessionChanged`)은 `Engine`의 함수로만 있고, 부르는 프로세스가 없다.
 
 ## 업무 실행 순서
