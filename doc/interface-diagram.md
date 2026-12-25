@@ -1,0 +1,215 @@
+# 인터페이스 다이어그램
+
+최종 수정일: 2026-12-25
+변경 요약: 새 문서. Hub의 모듈과 `@hub/protocol`, 저장소와 폴더의 연결, 업무 실행 순서, 다시 시작한 뒤의 순서를 그렸다.
+
+지금은 라이브러리만 있다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
+
+## 모듈 연결
+
+화살표는 부르거나 읽고 쓰는 방향이다.
+
+```mermaid
+flowchart TB
+  host["엔진을 띄우고 tick을 부르는 Hub 프로세스, API, 화면<br/>아직 없음"]:::missing
+
+  subgraph protocol["packages/protocol (@hub/protocol)"]
+    definition["definition.ts<br/>work.yaml 검증, showSource, publishSource"]
+    states["states.ts<br/>상태 이름"]
+    ports["ports.ts<br/>JobRunner, SessionTransport, Clock"]
+  end
+
+  subgraph hub["apps/hub (@hub/hub)"]
+    works["works/works.ts, git.ts<br/>업무 저장, 상태, 영구 삭제"]
+    engine["engine/engine.ts<br/>startRun, tick, cancelRun, resolveStep"]
+    prepare["engine/prepare.ts<br/>실행 폴더 준비"]
+    graphs["engine/graph.ts<br/>다음 단계, 되돌아갈 단계"]
+    job["steps/job.ts<br/>script, check"]
+    agent["steps/agent.ts<br/>agent 지시와 보고"]
+    approval["steps/approval.ts, approvals/approvals.ts<br/>승인 만들기, 판정"]
+    action["steps/action.ts, effects/publish.ts<br/>file.publish"]
+    transition["engine/transition.ts<br/>상태를 바꾸는 유일한 통로"]
+    db["db/<br/>lease.ts(writeTx), events.ts, migrate.ts, open.ts"]
+    store["artifacts/store.ts<br/>ArtifactStore, resolveInside"]
+  end
+
+  sqlite[("SQLite 파일<br/>상태와 이벤트")]
+  copies[("산출물 사본<br/>이름이 sha256")]
+  versions[("업무 버전 폴더와 works/ git 저장소")]
+  space[("작업 공간<br/>workspaces/업무/runs/실행<br/>in, out, templates")]
+  inputs[/"입력 폴더 (읽기만)"/]
+  target[/"대상 폴더 (새 파일만 추가)"/]
+
+  runnerPort{{"JobRunner"}}
+  transportPort{{"SessionTransport"}}
+  runner["Runner 프로세스<br/>아직 없음"]:::missing
+  bridge["bridge와 Claude 세션<br/>아직 없음"]:::missing
+  fakeRunner["FakeRunner<br/>테스트용"]
+  fakeTransport["FakeTransport<br/>테스트용"]
+
+  host -.-> works
+  host -.-> engine
+  works --> definition
+  engine --> definition
+  engine --> works
+  engine --> graphs
+  engine --> prepare
+  engine --> job
+  engine --> agent
+  engine --> approval
+  engine --> action
+  works & prepare & job & agent & approval & action --> transition
+  transition --> db
+  db --> sqlite
+  works --> versions
+  prepare --> inputs
+  prepare --> space
+  prepare --> versions
+  job & agent --> space
+  job & agent & approval --> store
+  works --> store
+  store --> copies
+  action --> copies
+  action --> target
+  transition --> states
+
+  ports --- runnerPort
+  ports --- transportPort
+  job --> runnerPort
+  agent --> transportPort
+  runnerPort -.-> runner
+  transportPort -.-> bridge
+  runnerPort --> fakeRunner
+  transportPort --> fakeTransport
+
+  classDef missing stroke-dasharray: 5 5
+```
+
+- 상태와 이벤트는 모두 `writeTx`를 거쳐 SQLite에 쓴다. 엔진은 메모리에 진행 상태를 두지 않는다.
+- `JobRunner`, `SessionTransport`는 인터페이스다. 지금 이를 구현한 것은 테스트의 가짜(`apps/hub/test/fakes.ts`)뿐이다.
+- 세션이 Hub를 부르는 길(`ack`, `completeStep`, `failStep`, `sessionChanged`)은 `Engine`의 함수로만 있고, 부르는 프로세스가 없다.
+
+## 업무 실행 순서
+
+주간 보고서(`packages/protocol/test/fixtures/weekly-report.yaml`)에서 트리거를 비운 업무가 끝날 때까지의 호출이다. 사용자, 세션, Runner의 몫은 지금 테스트가 대신한다.
+
+```mermaid
+sequenceDiagram
+  actor user as 사용자
+  participant engine as Engine
+  participant db as SQLite
+  participant runner as JobRunner
+  participant session as SessionTransport와 세션
+  participant files as 작업 공간, 산출물 사본
+  participant target as 대상 폴더
+
+  user->>engine: startRun(workId)
+  engine->>db: 실행 queued, 단계 pending
+  Note over engine: 이 아래는 tick마다 DB를 읽고 이어 간다
+  engine->>files: 입력과 양식 복사
+  engine->>db: 실행 running
+
+  rect rgba(128, 128, 128, 0.12)
+    Note over engine,runner: script, check (collect, verify, render)
+    engine->>db: 단계 running, 작업 기록
+    engine->>runner: start(spec)
+    engine->>runner: query(jobId)
+    runner-->>engine: exited, 종료 코드 0
+    engine->>files: 산출물이 있으면 사본 보관
+    engine->>db: 결과, 산출물 기록, 단계 succeeded
+  end
+
+  rect rgba(128, 128, 128, 0.12)
+    Note over engine,session: agent (draft)
+    engine->>db: 단계 running, 메시지 queued
+    engine->>db: 메시지 sent
+    engine->>session: send(지시)
+    session->>engine: ack(messageId)
+    engine->>db: 메시지 acked
+    session->>files: out/에 산출물 쓰기
+    session->>engine: completeStep(runId, stepId)
+    engine->>files: 사본 보관
+    engine->>db: 산출물 기록, 메시지 done, 단계 succeeded
+  end
+
+  rect rgba(128, 128, 128, 0.12)
+    Note over user,db: approval (confirm)
+    engine->>db: 승인 pending, 실행 waiting_approval
+    user->>engine: decide(approvalId, artifactHash)
+    engine->>files: 사본의 해시 확인
+    engine->>db: 승인 approved, 단계 succeeded, 실행 running
+  end
+
+  rect rgba(128, 128, 128, 0.12)
+    Note over engine,target: action (publish)
+    engine->>db: 단계 running
+    engine->>db: 저장할 경로와 함께 effect planned
+    engine->>target: 사본을 새 파일로 복사
+    engine->>target: 저장한 파일의 해시 확인
+    engine->>db: effect done
+    engine->>db: 단계 succeeded
+  end
+  engine->>db: 실행 succeeded
+```
+
+`collect`와 `verify`, `render`는 순서대로 하나씩 진행한다. 실제 순서는 `collect → draft → verify → render → confirm → publish`다.
+
+## 다시 시작한 뒤의 순서
+
+Hub가 꺼지면 새 Hub가 lease를 얻고 `tick`을 부른다. 따로 복구하는 단계는 없고, 저장된 상태에 따라 아래 가운데 하나로 이어진다.
+
+```mermaid
+sequenceDiagram
+  actor user as 사용자
+  participant hub as 새 Hub
+  participant db as SQLite
+  participant runner as JobRunner
+  participant session as 세션
+  participant target as 대상 폴더
+
+  hub->>db: acquireLease (번호가 오른다)
+  Note over hub,db: 이전 Hub의 쓰기는 이제 LeaseLostError
+  hub->>db: tick이 끝나지 않은 실행을 읽는다
+
+  alt script, check가 running
+    hub->>runner: query(jobId)
+    alt running 또는 exited
+      runner-->>hub: 상태나 결과
+      Note over hub: 그대로 이어받는다
+    else unknown이고 check이거나 idempotent
+      hub->>runner: 같은 jobId로 start
+    else unknown이고 되풀이할 수 없음
+      hub->>db: 단계와 실행 needs_check
+      user->>hub: resolveStep(succeeded 또는 failed)
+    end
+  else 메시지가 queued
+    hub->>db: 메시지 sent
+    hub->>session: send(지시)
+  else 메시지가 sent
+    Note over hub: 나갔는지 알 수 없어 다시 보내지 않는다
+    alt 세션이 받았음
+      session->>hub: ack, completeStep
+    else 제한 시간이 지남
+      hub->>db: 메시지 unconfirmed
+      user->>hub: resend(messageId)
+      hub->>session: 같은 id로 send
+    end
+  else 승인이 pending
+    Note over hub: 판정을 기다린다
+    user->>hub: decide(approvalId, artifactHash)
+  else effect가 planned
+    hub->>target: 정해 둔 경로를 확인
+    alt 파일이 없음
+      hub->>target: 같은 경로로 복사
+      hub->>db: effect done
+    else 해시가 같음
+      hub->>db: effect done
+    else 내용이 다르거나 읽을 수 없음
+      hub->>db: effect, 단계, 실행 needs_check
+    end
+  else effect가 done
+    hub->>db: 단계 succeeded
+  end
+```
+
+세션과 사용자는 답을 받지 못한 `ack`, `completeStep`, `failStep`, `decide`를 그대로 다시 불러도 된다. 이미 반영됐으면 바뀌는 것이 없다.

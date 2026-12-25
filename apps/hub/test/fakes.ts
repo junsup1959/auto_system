@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -81,6 +81,11 @@ export class FakeRunner implements JobRunner {
     this.jobs.delete(jobId)
   }
 
+  /** 지금 실행 중인 작업 */
+  running(): JobSpec[] {
+    return [...this.jobs.values()].filter((job) => job.report.state === 'running').map((job) => job.spec)
+  }
+
   startsOf(jobId: string): number {
     return this.started.filter((spec) => spec.jobId === jobId).length
   }
@@ -134,6 +139,42 @@ export interface HubOptions {
   interpreters?: EngineDeps['interpreters']
 }
 
+let blank: Buffer | undefined
+/** 마이그레이션까지 마친 빈 DB 파일. 새 파일을 WAL로 바꾸는 디스크 동기화(약 40 ms)를 시험 파일마다 한 번만 기다린다. */
+function blankDb(): Buffer {
+  if (blank) return blank
+  const dir = mkdtempSync(join(tmpdir(), 'hub-blank-'))
+  try {
+    const db = openDb(join(dir, 'hub.db'))
+    migrate(db)
+    db.close()
+    return (blank = readFileSync(join(dir, 'hub.db')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+const LEASE_MS = 60_000
+
+/** crashAfterWrite가 던진다. 커밋한 자리에서 그 Hub의 코드를 멈추는 표시다. */
+export class HubCrashed extends Error {}
+
+/** 가장 바깥 트랜잭션이 커밋될 때마다 부른다. lease를 얻은 뒤에 걸면 writeTx의 커밋만 남는다. */
+function onCommit(db: Db, after: () => void): void {
+  const transaction = db.transaction.bind(db) as Db['transaction']
+  db.transaction = ((fn: () => unknown) => {
+    const tx = transaction(fn)
+    // transition의 안쪽 트랜잭션(savepoint)은 아직 커밋이 아니다.
+    if (db.inTransaction) return tx
+    const immediate = () => {
+      const result = tx.immediate()
+      after()
+      return result
+    }
+    return { immediate }
+  }) as unknown as Db['transaction']
+}
+
 /** 임시 폴더의 DB와 가짜 Runner, 세션으로 엔진을 띄운다. */
 export function setupHub(options: HubOptions = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'hub 실행 '))
@@ -143,10 +184,31 @@ export function setupHub(options: HubOptions = {}) {
   const runner = new FakeRunner()
   const transport = new FakeTransport()
 
-  function boot() {
+  /** 지금까지의 writeTx 커밋 수 */
+  let writes = 0
+  /** 이 번호의 커밋 직후에 꺼진다. */
+  let crashAt = Infinity
+  let lastWrite = ''
+  let filesAtCrash: string[] = []
+  let signal = Promise.withResolvers<void>()
+
+  function boot(holder = 'hub') {
     const db = openDb(dbFile)
+    // 디스크 동기화를 기다리지 않아 빠르다. 정전이 아니라 프로세스가 꺼진 것을 흉내 내므로 커밋은 그대로 남는다.
+    db.pragma('synchronous = OFF')
     migrate(db)
-    const ctx: Ctx = { db, clock, lease: acquireLease(db, 'hub', 60_000, clock.now())! }
+    const lease = acquireLease(db, holder, LEASE_MS, clock.now())
+    if (!lease) throw new Error('다른 Hub의 lease가 아직 유효합니다')
+    const ctx: Ctx = { db, clock, lease }
+    onCommit(db, () => {
+      writes++
+      if (writes !== crashAt) return
+      const last = db.prepare('SELECT type, payload FROM events ORDER BY seq DESC LIMIT 1').get() as { type: string; payload: string }
+      const { to } = JSON.parse(last.payload) as { to?: string }
+      lastWrite = to === undefined ? last.type : `${last.type} ${to}`
+      h.crash()
+      throw new HubCrashed(`${writes}번째 쓰기 직후에 꺼졌습니다`)
+    })
     const artifacts = new ArtifactStore(join(tmp, 'artifacts'))
     const works = new Works(ctx, dirs, artifacts, () => {})
     const process = { alive: true }
@@ -157,8 +219,21 @@ export function setupHub(options: HubOptions = {}) {
     return { db, ctx, artifacts, works, process, engine }
   }
 
+  writeFileSync(dbFile, blankDb())
   let hub = boot()
+  let boots = 1
   let lastRun = ''
+
+  /** 임시 폴더의 모든 파일. DB를 닫은 뒤에 부른다. */
+  const files = () =>
+    (readdirSync(tmp, { recursive: true }) as string[]).sort().map((name) => {
+      const { size, mtimeMs } = statSync(join(tmp, name))
+      return `${name} ${size} ${mtimeMs}`
+    })
+  const stop = () => {
+    hub.process.alive = false
+    hub.db.close()
+  }
 
   const h = {
     tmp, dirs, clock, runner, transport,
@@ -169,7 +244,9 @@ export function setupHub(options: HubOptions = {}) {
     get engine() { return hub.engine },
 
     /** 업무를 만들어 켜고 실행한다. 빠진 스크립트 파일은 채워 넣는다. */
-    start(yaml: string, files: WorkFiles = {}): string {
+    start: (yaml: string, files: WorkFiles = {}): string => h.startRun(h.register(yaml, files)),
+    /** 업무를 만들어 켜기만 한다. */
+    register(yaml: string, files: WorkFiles = {}): string {
       const parsed = parseDefinition(yaml)
       if (!parsed.ok) throw new Error(JSON.stringify(parsed.problems))
       const scripts: WorkFiles = {}
@@ -177,28 +254,57 @@ export function setupHub(options: HubOptions = {}) {
       const { workId } = hub.works.create(yaml, { ...scripts, ...files })
       const problems = hub.works.activate(workId)
       if (problems.length > 0) throw new Error(JSON.stringify(problems))
-      return h.startRun(workId)
+      return workId
     },
     /** 이미 있는 업무를 한 번 더 실행한다. */
     startRun(workId: string): string {
       lastRun = hub.engine.startRun(workId)
       return lastRun
     },
+    /** 아래 함수들이 기본으로 보는 실행을 바꾼다. */
+    follow(runId: string): void {
+      lastRun = runId
+    },
     tick: () => hub.engine.tick(),
 
     /** Hub 프로세스가 갑자기 꺼진 것. Runner와 세션은 그대로다. */
     crash(): void {
-      hub.process.alive = false
-      hub.db.close()
+      stop()
+      filesAtCrash = files()
+      signal.resolve()
+    },
+    /**
+     * 지금부터 n번째 writeTx가 커밋된 직후에 crash한다. 그 뒤 이 Hub의 코드는 표시가 던져져 되감길 뿐이다.
+     * DB는 닫혔고 Runner와 세션에도 닿지 못하며, 파일을 건드렸는지는 lateFiles로 확인한다.
+     */
+    crashAfterWrite(n: number): void {
+      crashAt = writes + n
+    },
+    get writes() { return writes },
+    get dead() { return !hub.process.alive },
+    /** 꺼질 때 풀린다. */
+    get died() { return signal.promise },
+    /** 꺼지기 직전 쓰기가 남긴 마지막 이벤트 */
+    get lastWrite() { return lastWrite },
+    /** 꺼진 뒤에 생기거나 바뀐 파일 */
+    lateFiles: () => files().filter((f) => !filesAtCrash.includes(f)),
+    /** 다른 holder의 새 Hub가 이어받는다. 꺼진 Hub의 lease가 만료돼야 하므로 그만큼 시각을 옮긴다. */
+    takeOver() {
+      if (hub.process.alive) throw new Error('Hub가 아직 떠 있습니다')
+      clock.advance(LEASE_MS)
+      signal = Promise.withResolvers()
+      hub = boot(`hub-${++boots}`)
+      return h
     },
     /** 새 lease 번호로 다시 띄운다. */
     restart() {
-      if (hub.process.alive) h.crash()
+      if (hub.process.alive) stop()
+      signal = Promise.withResolvers()
       hub = boot()
       return h
     },
     close(): void {
-      if (hub.process.alive) h.crash()
+      if (hub.process.alive) stop()
       rmSync(tmp, { recursive: true, force: true })
     },
 

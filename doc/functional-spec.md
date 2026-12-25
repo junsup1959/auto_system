@@ -1,7 +1,7 @@
 # 기능 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 관리와 산출물 사본을 적었다. 활성 업무 수정 검사, git 업무의 프로젝트 고정, 영구 삭제 범위, 업무 폴더 다시 쓰기를 더했다. 업무 실행을 더했다. Claude에게 맡기는 단계를 더했다. 승인을 더했다. 외부 반영(`file.publish`)을 더했다. 폴더에 닿을 수 없을 때의 처리, 다른 저장이 정해 둔 이름, 확정할 때 남기는 기록을 더했다.
+변경 요약: 새 문서. 업무 관리와 산출물 사본을 적었다. 활성 업무 수정 검사, git 업무의 프로젝트 고정, 영구 삭제 범위, 업무 폴더 다시 쓰기를 더했다. 업무 실행을 더했다. Claude에게 맡기는 단계를 더했다. 승인을 더했다. 외부 반영(`file.publish`)을 더했다. 폴더에 닿을 수 없을 때의 처리, 다른 저장이 정해 둔 이름, 확정할 때 남기는 기록을 더했다. 강제 종료 뒤 이어 가기를 더하고, hook 시험의 파일 이름을 바로잡았다.
 
 지금은 `apps/hub`의 라이브러리 함수만 있고 이를 부르는 화면과 API는 없다. 호출하는 쪽이 사용자인지 확인하는 권한 검사도 아직 없다.
 
@@ -55,11 +55,12 @@
 
 ## 업무 실행
 
-`Engine`이 활성 업무를 실행한다. 지금은 `script`, `check`, `agent`, `approval` 단계와 `action` 단계의 `file.publish`를 진행한다. `agent`를 실제 세션과 잇는 구현은 아직 없다. 처리 순서와 예외는 [process-spec.md](process-spec.md)의 "실행 흐름", 함수와 스크립트 규격은 [interface-spec.md](interface-spec.md)에 있다.
+`Engine`이 활성 업무를 실행한다. 지금은 `script`, `check`, `agent`, `approval` 단계와 `action` 단계의 `file.publish`를 진행한다. `agent`를 실제 세션과 잇는 구현은 아직 없다. 처리 순서와 예외는 [process-spec.md](process-spec.md)의 "실행 흐름", 함수와 스크립트 규격은 [interface-spec.md](interface-spec.md), 호출 순서는 [interface-diagram.md](interface-diagram.md)에 있다.
 
 | 기능 | 내용 |
 |---|---|
 | 실행 | 활성 업무만. 업무마다 1건씩 진행하고 나머지는 만든 순서대로 기다린다 |
+| 이어 가기 | Hub가 어느 때 꺼져도 다시 띄우면 저장된 상태에서 이어 간다. 이미 끝난 스크립트, 보낸 지시, 저장한 파일은 되풀이하지 않는다. 결과를 알 수 없으면 `needs_check`나 `unconfirmed`로 두고 사용자에게 맡긴다. 자리마다의 처리는 [process-spec.md](process-spec.md)의 "강제 종료와 이어 가기" |
 | 재시도 | 단계의 `onFail`대로 `max`번까지. 지정이 없으면 바로 실패한다 |
 | 지시 | `agent` 단계의 목표, 요청, 의견, 지침, 앞 단계 결과를 업무의 세션에 한 번 보낸다. 세션이 없으면 연결될 때까지 기다린다. 동시에 일하는 업무는 기본 2개다 |
 | 보고 | 자기 업무의 진행 중인 단계만 완료나 실패로 보고할 수 있다. 완료는 정의한 산출물이 있어야 한다. 같은 보고가 두 번 와도 결과가 같다 |
@@ -115,7 +116,7 @@
 |---|---|---|---|
 | `git -c <이름>=<값>` | PC마다 다른 git 설정에 기대지 않고, 전역 설정을 고치지 않는다 | https://git-scm.com/docs/git#Documentation/git.txt--cltnamegtltvaluegt | `-c`로 넘긴 값은 설정 파일의 값을 덮어쓴다 |
 | `user.name=hub`, `user.email=hub@localhost` (자체 결정) | 전역 작성자 설정이 없어도 커밋하고, 개인 정보를 넣지 않는다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-username | 두 값이 커밋의 작성자와 커미터가 된다. `GIT_AUTHOR_NAME` 같은 환경 변수가 있으면 그 값이 우선한다 |
-| `core.hooksPath=/dev/null` | PC에 설정한 hook이 Hub의 커밋에서 실행되지 않게 한다. 직접 시험: Git for Windows 2.54.0에서 저장소의 `pre-commit`이 실행되지 않았다(`apps/hub/test/works.test.ts`) | https://git-scm.com/docs/git-config#Documentation/git-config.txt-corehooksPath | hook을 `$GIT_DIR/hooks` 대신 지정한 경로에서 찾는다 |
+| `core.hooksPath=/dev/null` | PC에 설정한 hook이 Hub의 커밋에서 실행되지 않게 한다. 직접 시험: Git for Windows 2.54.0에서 저장소의 `pre-commit`이 실행되지 않았다(`apps/hub/test/works-git.test.ts`) | https://git-scm.com/docs/git-config#Documentation/git-config.txt-corehooksPath | hook을 `$GIT_DIR/hooks` 대신 지정한 경로에서 찾는다 |
 | `core.excludesFile=/dev/null` | 전역 무시 목록(`*.log` 등) 때문에 업무 파일이 커밋에서 빠지지 않게 한다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreexcludesFile | 추적하지 않을 경로 패턴 파일을 정하며, 기본값은 사용자 폴더의 `git/ignore`다 |
 | `core.autocrlf=false` | 저장한 줄 끝을 바꾸지 않는다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreautocrlf | `true`면 작업 폴더는 CRLF, 저장소는 LF가 된다 |
 | `git add --all -- . :(exclude)<workId>`, `git diff --cached --name-only` | 다 쓰지 못한 업무 폴더를 커밋에서 빼고, 올린 것이 있을 때만 커밋한다. 없으면 일부만 쓴 파일이 커밋된다 | https://git-scm.com/docs/gitglossary#Documentation/gitglossary.txt-pathspec | `exclude`(`!`, `^`) 지정자에 걸리는 경로는 대상에서 빠진다 |

@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다. `agent` 단계의 지시와 보고를 더했다. 승인 함수, `approvals.created`, `approvals.created_at`을 더했다. 외부 반영 함수와 이벤트, `publishSource`를 더했다.
+변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다. `agent` 단계의 지시와 보고를 더했다. 승인 함수, `approvals.created`, `approvals.created_at`을 더했다. 외부 반영 함수와 이벤트, `publishSource`를 더했다. 테스트용 구현과 테스트 DB 설정의 근거를 더했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`)이다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
 
@@ -81,7 +81,7 @@
 
 ## 내부 인터페이스 (`@hub/protocol`)
 
-타입 정의만 있고 구현은 아직 없다. 원본은 `packages/protocol/src/ports.ts`, `states.ts`다.
+타입 정의만 있고 실제 구현은 아직 없다. 원본은 `packages/protocol/src/ports.ts`, `states.ts`다. 테스트는 `apps/hub/test/fakes.ts`의 `FakeClock`, `FakeRunner`, `FakeTransport`를 쓴다. 연결은 [interface-diagram.md](interface-diagram.md)에 있다.
 
 | 인터페이스 | 메서드 | 약속 |
 |---|---|---|
@@ -267,6 +267,12 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `foreign_keys = ON` | 없는 실행의 단계 같은 행을 막는다. better-sqlite3가 기본으로 켜지만 빌드 설정에 기대지 않는다 | https://www.sqlite.org/foreignkeys.html#fk_enable | 외래 키 검사는 연결마다 켜야 하며 앞으로의 기본값을 가정하지 말라고 한다. |
 | `busy_timeout = 5000` | WAL 전환 뒤의 읽기와 쓰기가 잠겨 있을 때 바로 실패하지 않고 5초까지 기다린다. WAL 전환에는 적용하지 않는다(아래 행). 값은 자체 결정 | https://www.sqlite.org/pragma.html#pragma_busy_timeout | 잠겨 있을 때 기다리는 시간을 밀리초로 정한다. |
 | WAL 전환 재시도: `SQLITE_BUSY`면 10 ms 간격으로 모두 5초까지, 그동안 `busy_timeout = 0` (자체 결정) | 두 프로세스가 새 DB 파일을 동시에 열면 `busy_timeout`이 있어도 한쪽이 바로 `SQLITE_BUSY`를 받는다(시험에서 재시도 전 40회 중 14회, 재시도 뒤 100회 중 0회). 5초가 지나면 연결을 닫고 오류를 그대로 던진다 | https://www.sqlite.org/c3ref/busy_handler.html | 교착이 생길 수 있다고 판단하면 busy handler를 부르지 않고 `SQLITE_BUSY`를 돌려준다. |
+
+아래는 테스트에만 쓰는 설정이다(`apps/hub/test/fakes.ts`의 `setupHub`). 임시 폴더의 DB 연결에만 적용되고 운영 DB는 바꾸지 않는다. 되돌리려면 해당 줄을 지운다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `synchronous = OFF` | 쓰기마다 Hub를 꺼 보는 시험이 디스크 동기화를 기다리지 않게 한다. 없으면 이 시험이 두 배 넘게 걸린다. 부작용은 정전을 시험하지 못하는 것이다 | https://www.sqlite.org/pragma.html#pragma_synchronous | 데이터를 운영체제에 넘긴 뒤 동기화하지 않고 진행한다. 프로그램이 죽어도 데이터는 안전하지만, 운영체제가 죽거나 정전되면 DB가 손상될 수 있다. |
 
 아래는 `limits`의 기본값이다(`apps/hub/src/engine/engine.ts`). `Engine`에 `limits`를 넘기면 바뀐다. PC 설정은 바꾸지 않는다.
 
