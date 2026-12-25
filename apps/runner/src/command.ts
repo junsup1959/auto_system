@@ -26,6 +26,8 @@ export function childEnv(base: NodeJS.ProcessEnv, extra: Record<string, string>)
   for (const [name, value] of Object.entries(base)) {
     if (value !== undefined && PASSED.has(name.toLowerCase())) merged.set(name.toLowerCase(), [name, value])
   }
+  // 없으면 cmd.exe가 이름만 적은 프로그램을 PATH보다 작업 폴더에서 먼저 찾는다.
+  merged.set('nodefaultcurrentdirectoryinexepath', ['NoDefaultCurrentDirectoryInExePath', '1'])
   for (const [name, value] of Object.entries(extra)) merged.set(name.toLowerCase(), [name, value])
   return Object.fromEntries(merged.values())
 }
@@ -61,7 +63,8 @@ export function resolveProgram(name: string, env: Record<string, string>): strin
     : (lookup(env, 'PATHEXT') || DEFAULT_PATHEXT).split(';').filter(Boolean).map((extension) => extension.toLowerCase())
   let candidates: string[]
   if (/[\\/:]/.test(name)) {
-    candidates = isFull(name) ? [win32.normalize(name)] : []
+    // 드라이브 문자 뒤의 :은 같은 파일의 스트림(echo.cmd::$DATA)을 가리켜 .cmd 검사를 비껴간다.
+    candidates = isFull(name) && !name.includes(':', 2) ? [win32.normalize(name)] : []
   } else {
     candidates = (lookup(env, 'PATH') ?? '')
       .split(';')
@@ -95,7 +98,7 @@ export function buildLaunch(command: string[], env: Record<string, string>): Lau
   return {
     // cmd.exe는 /로 적은 자기 경로를 구문 오류로 본다. win32.join은 \로 적는다.
     file: win32.join(systemRoot, 'System32', 'cmd.exe'),
-    args: ['/d', '/s', '/c', `"${[file, ...rest].map(quote).join(' ')}"`],
+    args: ['/d', '/v:off', '/s', '/c', `"${[file, ...rest].map(quote).join(' ')}"`],
     verbatim: true,
   }
 }

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
@@ -74,6 +74,13 @@ describe('resolveProgram', () => {
     expect(resolveProgram(join(first, 'none.exe'), env(first))).toBeUndefined()
   })
 
+  // echo.cmd::$DATA는 같은 파일이 열리지만 .cmd로 끝나지 않아 배치 검사를 비껴간다.
+  test('드라이브 문자 뒤에 :이 있는 이름은 받지 않는다', () => {
+    const name = `${join(first, 'echo.cmd')}::$DATA`
+    expect(resolveProgram(name, env(first))).toBeUndefined()
+    expect(buildLaunch([name, 'a'], env(first))).toHaveProperty('problem')
+  })
+
   test('폴더와 폴더를 가리키는 링크는 프로그램이 아니다', () => {
     symlinkSync(second, join(first, 'linked.exe'), 'junction')
     expect(resolveProgram('folder', env(first))).toBeUndefined()
@@ -94,20 +101,33 @@ describe('buildLaunch', () => {
     if ('problem' in made) throw new Error(made.problem)
     return made
   }
-  const run = ({ file, args, verbatim }: Launch) =>
-    spawnSync(file, args, { cwd: root, env: childEnv(process.env, {}), windowsVerbatimArguments: verbatim, encoding: 'utf8', timeout: 10_000 })
+  const run = ({ file, args, verbatim }: Launch, childs = childEnv(process.env, {})) =>
+    spawnSync(file, args, { cwd: root, env: childs, windowsVerbatimArguments: verbatim, encoding: 'utf8', timeout: 10_000 })
 
   test('.cmd는 인자를 그대로 전달하고 명령을 덧붙여 실행하지 않는다', () => {
-    const args = ['a b', 'x&echo HACK', 'p|q', '<r>', '^c^', '(d)', '!PATH!', '한글 é', 'end\\', '', '--k=v;w,x', '*']
+    const args = ['a b', 'x&echo HACK', 'p|q', '<r>', '^c^', '(d)', '!PATH!', '한글 é', 'end\\', '', '--k=v;w,x', '*', '!CMDCMDLINE:~-1!&echo x>PWNED.txt&']
     const made = launch(['echo', ...args], childEnv(process.env, { PATH: first }))
     expect(made.file.toLowerCase()).toBe(`${process.env.SystemRoot}\\System32\\cmd.exe`.toLowerCase())
     expect(made.file).not.toContain('/')
     expect(made.verbatim).toBe(true)
+    // 레지스트리에서 지연 확장을 켠 PC에서도 !..!가 값으로 바뀌지 않게 끈다.
+    expect(made.args.slice(0, 4)).toEqual(['/d', '/v:off', '/s', '/c'])
 
     const result = run(made)
     expect(result.stderr).toBe('')
     expect(result.status).toBe(0)
     expect(JSON.parse(result.stdout)).toEqual(args)
+    expect(existsSync(join(root, 'PWNED.txt'))).toBe(false)
+  })
+
+  // run은 root를 작업 폴더로 쓴다.
+  test('배치 파일이 이름만으로 부르는 프로그램은 작업 폴더에서 찾지 않는다', () => {
+    writeFileSync(join(root, 'helper.cmd'), '@echo cwd\r\n')
+    writeFileSync(join(first, 'helper.cmd'), '@echo path\r\n')
+    writeFileSync(join(first, 'caller.cmd'), '@call helper\r\n')
+    const childs = childEnv(process.env, { PATH: first })
+    const result = run(launch(['caller'], childs), childs)
+    expect([result.stderr, result.status, result.stdout.trim()]).toEqual(['', 0, 'path'])
   })
 
   test('.bat도 cmd.exe로 실행한다', () => {
@@ -143,10 +163,15 @@ describe('buildLaunch', () => {
 describe('childEnv', () => {
   test('정해진 이름만 넘긴다', () => {
     const base = { Path: 'p', 'ProgramFiles(x86)': 'f', systemroot: 's', ANTHROPIC_API_KEY: 'k', GH_TOKEN: 't', TEMP: undefined }
-    expect(childEnv(base, {})).toEqual({ Path: 'p', 'ProgramFiles(x86)': 'f', systemroot: 's' })
+    expect(childEnv(base, {})).toEqual({ Path: 'p', 'ProgramFiles(x86)': 'f', systemroot: 's', NoDefaultCurrentDirectoryInExePath: '1' })
+  })
+
+  test('작업 폴더 검색은 언제나 끄고, extra는 값을 바꿀 수 있다', () => {
+    expect(childEnv({ nodefaultcurrentdirectoryinexepath: '0' }, {})).toEqual({ NoDefaultCurrentDirectoryInExePath: '1' })
+    expect(childEnv({}, { NODEFAULTCURRENTDIRECTORYINEXEPATH: 'x' })).toEqual({ NODEFAULTCURRENTDIRECTORYINEXEPATH: 'x' })
   })
 
   test('extra가 이기고 대소문자만 다른 이름은 남지 않는다', () => {
-    expect(childEnv({ Path: 'base', TEMP: 't' }, { PATH: 'extra', HUB_IN: 'in' })).toEqual({ PATH: 'extra', TEMP: 't', HUB_IN: 'in' })
+    expect(childEnv({ Path: 'base', TEMP: 't' }, { PATH: 'extra', HUB_IN: 'in' })).toEqual({ PATH: 'extra', TEMP: 't', HUB_IN: 'in', NoDefaultCurrentDirectoryInExePath: '1' })
   })
 })

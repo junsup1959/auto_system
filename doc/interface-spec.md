@@ -134,12 +134,17 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 | `resolveProgram(name, env)` | 프로그램의 절대 경로. 못 찾으면 `undefined` |
 | `buildLaunch(command, env)` | `{ file, args, verbatim }` 또는 `{ problem }`(이유). `verbatim`은 `spawn`의 `windowsVerbatimArguments` 값이다 |
 
-- `childEnv`는 `base`에서 `PATH`, `PATHEXT`, `SystemRoot`, `SystemDrive`, `windir`, `COMSPEC`, `TEMP`, `TMP`, `USERPROFILE`, `USERNAME`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles`, `ProgramFiles(x86)`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`만 넘기고 `extra`를 모두 더한다. 이름은 대소문자를 가리지 않으며 같은 이름은 `extra`가 이긴다.
-- 이름에 `\`, `/`, `:`가 있으면 드라이브 문자나 `\\`로 시작하는 절대 경로일 때만 받는다. 없으면 `PATH`의 절대 경로 항목을 순서대로 본다. 빈 항목, 상대 경로, 현재 폴더는 보지 않고, 항목을 감싼 큰따옴표는 벗긴다.
+- `childEnv`는 `base`에서 `PATH`, `PATHEXT`, `SystemRoot`, `SystemDrive`, `windir`, `COMSPEC`, `TEMP`, `TMP`, `USERPROFILE`, `USERNAME`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles`, `ProgramFiles(x86)`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`만 넘기고, `NoDefaultCurrentDirectoryInExePath=1`을 늘 더한 뒤 `extra`를 모두 더한다. 그래서 배치 파일이 작업 폴더의 파일을 실행하려면 `.\이름`으로 적어야 한다. 이름은 대소문자를 가리지 않으며 같은 이름은 `extra`가 이긴다.
+- 이름에 `\`, `/`, `:`가 있으면 드라이브 문자나 `\\`로 시작하는 절대 경로일 때만 받는다. 드라이브 문자 뒤에 `:`이 더 있으면 받지 않는다(`echo.cmd::$DATA` 같은 스트림 표기). 없으면 `PATH`의 절대 경로 항목을 순서대로 본다. 빈 항목, 상대 경로, 현재 폴더는 보지 않고, 항목을 감싼 큰따옴표는 벗긴다.
 - 이름에 확장자가 있으면 그 이름만 찾는다. 없으면 폴더마다 `PATHEXT`(없으면 `.COM;.EXE;.BAT;.CMD`) 순서로 붙여 본다. 폴더와 폴더를 가리키는 링크는 고르지 않는다.
 - 있는지는 `lstat`으로 본다. 링크 모양의 항목은 `stat`이 실패해도 있는 것으로 본다. Microsoft Store 연결용 `python.exe`만 있으면 그것이 골라지며, 실패는 실행해야 드러난다.
-- `.cmd`, `.bat`은 `<SystemRoot>\System32\cmd.exe /d /s /c "<명령>"`으로 실행한다. `<명령>`은 경로와 인자를 하나씩 큰따옴표로 감싸(끝의 `\`는 두 배) 공백으로 이은 것이고 `verbatim`은 `true`다. 그 밖의 프로그램은 인자 배열을 그대로 넘기며 `verbatim`은 `false`다.
+- `.cmd`, `.bat`은 `<SystemRoot>\System32\cmd.exe /d /v:off /s /c "<명령>"`으로 실행한다. `<명령>`은 경로와 인자를 하나씩 큰따옴표로 감싸(끝의 `\`는 두 배) 공백으로 이은 것이고 `verbatim`은 `true`다. 그 밖의 프로그램은 인자 배열을 그대로 넘기며 `verbatim`은 `false`다.
 - `problem`이 되는 경우: 프로그램을 찾지 못함, `.cmd`, `.bat`의 경로나 인자에 `"`, `%`, 줄바꿈, NUL이 있음, `.cmd`, `.bat`인데 `SystemRoot`가 없음.
+
+`.cmd`, `.bat`의 알려진 한계:
+
+- `cmd.exe`의 명령줄은 약 8191자까지다. 넘어도 `buildLaunch`는 거부하지 않으며, 실행하면 배치 파일이 돌지 않고 0이 아닌 코드로 끝난다.
+- 위의 인용은 배치 파일이 인자를 받는 데까지만 지킨다. 배치 파일이 `%1`, `%~1`을 따옴표 없이 쓰거나 스스로 `setlocal enabledelayedexpansion`을 하면 인자의 글이 명령으로 해석될 수 있다.
 
 ## DB (`@hub/hub`)
 
@@ -366,9 +371,11 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|
 | `.cmd`, `.bat`은 `cmd.exe`를 직접 띄워 실행 (`shell: true`를 쓰지 않음) | 그냥 `spawn`하면 `EINVAL`이고(직접 시험: Node 24.15.0), `shell: true`는 인자를 셸 문자열로 합친다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#spawning-bat-and-cmd-files-on-windows , https://nodejs.org/en/blog/vulnerability/april-2024-security-releases-2 | `.cmd`, `.bat`은 그 자체로 실행 파일이 아니므로 `cmd.exe`의 인자로 띄울 수 있다. 2024년 4월 보안 수정부터 `shell` 없이 `spawn`에 넘기면 `EINVAL`이다. |
-| `cmd.exe /d /s /c`와 명령 전체를 감싼 따옴표 | `/s`로 바깥 따옴표만 벗겨져 안의 인자별 따옴표가 남는다. `/d`는 레지스트리의 AutoRun 명령이 섞여 실행되지 않게 한다 | https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd | `/s`는 `/c` 뒤 글의 첫 따옴표와 마지막 따옴표만 벗긴다. `/d`는 AutoRun 명령을 끈다. `&`, 파이프, 괄호 같은 특수 문자는 따옴표로 감싸야 한다. |
+| `cmd.exe /d /v:off /s /c`와 명령 전체를 감싼 따옴표 | `/s`로 바깥 따옴표만 벗겨져 안의 인자별 따옴표가 남는다. `/d`는 레지스트리의 AutoRun 명령이 섞여 실행되지 않게 한다. `/v:off`는 레지스트리에서 지연 확장을 켠 PC에서 인자의 `!...!`가 값으로 바뀌어 명령이 실행되는 것을 막는다(직접 시험: `/v:on`이면 `%*`를 넘기는 배치 파일에서 인자에 적은 명령이 실행됐다) | https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd | `/s`는 `/c` 뒤 글의 첫 따옴표와 마지막 따옴표만 벗긴다. `/d`는 AutoRun 명령을 끄고 `/v:off`는 지연 환경 변수 확장을 끈다. `&`, 파이프, 괄호 같은 특수 문자는 따옴표로 감싸야 한다. |
 | `windowsVerbatimArguments: true` | Node가 따옴표를 다시 붙이면 위의 명령줄이 달라진다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processspawncommand-args-options | 켜면 Windows에서 인자에 따옴표나 이스케이프를 더하지 않는다. |
 | `.cmd`, `.bat`에서 `"`, `%`, 줄바꿈, NUL 거부 (자체 결정) | 따옴표로 감싸도 `"` 뒤의 `&` 명령이 실행되고 `%PATHEXT%`가 값으로 바뀐다(직접 시험: Windows 11, 2026-12-25). 부작용은 이런 인자를 `.cmd`에 줄 수 없는 것이다 | 공식 문서에 없음 (https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd 는 `%이름%`이 값으로 바뀐다고만 적는다) | 직접 시험한 결과가 근거다. 그대로 전달되는 문자는 `apps/runner/test/command.test.ts`가 검사한다 |
 | 프로그램은 `PATH`의 절대 경로에서만 찾음 (자체 결정) | 작업 폴더에는 Claude가 만든 파일이 있어 가짜 `python.exe`가 실행될 수 있다. 부작용은 상대 경로로 적은 명령이 실패하는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | 있는지를 `lstat`으로 확인 | Store 연결용 `python.exe`를 없는 것으로 보고 뒤쪽 폴더의 다른 프로그램을 고르지 않는다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fslstatpath-options-callback (Store 연결용 파일은 공식 문서에 없음) | 링크면 가리키는 파일이 아니라 링크 자체의 정보를 준다. 직접 시험: 이 PC의 `%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe`는 `lstat`에 링크로 나오고 `stat`은 `EACCES`다. |
 | 환경 변수는 정해진 이름만 넘김 (자체 결정) | Runner의 토큰이나 API 키가 스크립트로 새지 않게 한다. 부작용은 다른 변수가 필요한 스크립트가 실패하는 것이며 이름을 더한다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processspawncommand-args-options | Windows의 환경 변수 이름은 대소문자를 구분하지 않고, `env`에 대소문자만 다른 키가 있으면 사전 순서의 첫 항목만 넘어간다. |
+| `NoDefaultCurrentDirectoryInExePath=1`을 스크립트의 환경 변수에 넣음 | 없으면 배치 파일이 이름만 적은 `python`을 `PATH`보다 작업 폴더에서 먼저 찾아, 작업 폴더의 `python.cmd`가 실행된다(직접 시험). 이 프로세스와 그 자식에만 적용되고 PC 설정은 바꾸지 않는다. 부작용은 작업 폴더의 파일을 실행하려면 `.\이름`으로 적어야 하는 것이다 | https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-needcurrentdirectoryforexepathw | `cmd.exe`는 이 함수로 현재 폴더를 검색할지 정한다. 이름에 `\`가 없으면 변수의 값이 아니라 있는지를 보며, 있으면 `PATH`만 검색한다. |
+| 긴 명령줄은 거부하지 않고 실행에 맡김 (자체 결정) | 넘으면 0이 아닌 코드로 끝나 실패로 드러난다(직접 시험: Windows 11, 인자 8000자는 실행되고 8300자는 실행되지 않고 종료 코드 1) | https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation | 명령 프롬프트에서 쓸 수 있는 글은 8191자까지이며 배치 파일 처리에도 적용된다. |

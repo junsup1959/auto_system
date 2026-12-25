@@ -35,7 +35,7 @@ pnpm install     # 저장소 루트에서
 
 ## 설정과 스크립트의 근거
 
-확인 날짜: 2026-12-25 (모든 항목)
+확인 날짜: 2026-12-25. `apps/runner`를 더한 항목(package.json의 `type: module`, `scripts.typecheck`, tsconfig.json의 `extends`와 `include`)은 2026-12-26에 다시 확인했다.
 
 이 설정들은 저장소의 파일만 바꾼다. 레지스트리, 작업 스케줄러, 권한은 건드리지 않는다. `pnpm install`은 `node_modules/`, `pnpm-lock.yaml`, `%LOCALAPPDATA%\pnpm\store`를 만든다. 되돌리려면 `node_modules/`를 지우고 lockfile은 Git으로 되돌린다(pnpm store는 다른 프로젝트와 함께 쓰므로 그대로 둔다).
 
