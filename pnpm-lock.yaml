@@ -208,6 +208,12 @@ importers:
         specifier: ^9.6.0
         version: 9.6.0
 
+  apps/runner:
+    dependencies:
+      '@hub/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+
   packages/protocol:
     dependencies:
       yaml:

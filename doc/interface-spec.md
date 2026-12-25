@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다.
+변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. Runner 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수만 있고, Runner 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -123,6 +123,23 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 | 제한 시간 안에 응답을 다 받지 못함 | `Runner가 <timeoutMs> ms 안에 답하지 않았습니다` |
 | 200이 아닌 응답 | `Runner가 요청을 거부했습니다: <이유>`. 이유는 1000자까지이며, 본문을 읽을 수 없으면 `응답 코드 <번호>` |
 | 200인데 JSON이 아니거나 규격과 다름 | `Runner의 응답을 읽을 수 없습니다: <경로>` |
+
+## Runner의 명령 만들기 (`@hub/runner`)
+
+원본은 `apps/runner/src/command.ts`다. 프로세스를 띄우지 않는 함수이며, 이를 부르는 Runner 프로세스는 아직 없다.
+
+| 함수 | 결과 |
+|---|---|
+| `childEnv(base, extra)` | 프로그램에 줄 환경 변수 |
+| `resolveProgram(name, env)` | 프로그램의 절대 경로. 못 찾으면 `undefined` |
+| `buildLaunch(command, env)` | `{ file, args, verbatim }` 또는 `{ problem }`(이유). `verbatim`은 `spawn`의 `windowsVerbatimArguments` 값이다 |
+
+- `childEnv`는 `base`에서 `PATH`, `PATHEXT`, `SystemRoot`, `SystemDrive`, `windir`, `COMSPEC`, `TEMP`, `TMP`, `USERPROFILE`, `USERNAME`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles`, `ProgramFiles(x86)`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`만 넘기고 `extra`를 모두 더한다. 이름은 대소문자를 가리지 않으며 같은 이름은 `extra`가 이긴다.
+- 이름에 `\`, `/`, `:`가 있으면 드라이브 문자나 `\\`로 시작하는 절대 경로일 때만 받는다. 없으면 `PATH`의 절대 경로 항목을 순서대로 본다. 빈 항목, 상대 경로, 현재 폴더는 보지 않고, 항목을 감싼 큰따옴표는 벗긴다.
+- 이름에 확장자가 있으면 그 이름만 찾는다. 없으면 폴더마다 `PATHEXT`(없으면 `.COM;.EXE;.BAT;.CMD`) 순서로 붙여 본다. 폴더와 폴더를 가리키는 링크는 고르지 않는다.
+- 있는지는 `lstat`으로 본다. 링크 모양의 항목은 `stat`이 실패해도 있는 것으로 본다. Microsoft Store 연결용 `python.exe`만 있으면 그것이 골라지며, 실패는 실행해야 드러난다.
+- `.cmd`, `.bat`은 `<SystemRoot>\System32\cmd.exe /d /s /c "<명령>"`으로 실행한다. `<명령>`은 경로와 인자를 하나씩 큰따옴표로 감싸(끝의 `\`는 두 배) 공백으로 이은 것이고 `verbatim`은 `true`다. 그 밖의 프로그램은 인자 배열을 그대로 넘기며 `verbatim`은 `false`다.
+- `problem`이 되는 경우: 프로그램을 찾지 못함, `.cmd`, `.bat`의 경로나 인자에 `"`, `%`, 줄바꿈, NUL이 있음, `.cmd`, `.bat`인데 `SystemRoot`가 없음.
 
 ## DB (`@hub/hub`)
 
@@ -343,3 +360,15 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `http.request`의 `agent: false` (요청마다 새 연결) | 기본 agent는 연결을 열어 두고 다시 쓰므로, 서버가 놀던 연결을 닫은 직후의 요청이 `EPIPE`로 실패해 멀쩡한 Runner를 거부한 것처럼 된다. 부작용은 요청마다 pipe를 새로 여는 것이다 | https://nodejs.org/docs/latest-v24.x/api/http.html#httpglobalagent , https://nodejs.org/docs/latest-v24.x/api/http.html#httprequestoptions-callback | 기본으로 쓰는 `http.globalAgent`는 keep-alive와 5초 제한이 켜져 있다. `agent: false`면 기본값의 새 `Agent`를 쓴다. |
 | `timeoutMs: 5000` (자체 결정) | 응답 없는 Runner가 엔진의 tick을 붙잡지 않게 한다. 로컬 요청이라 5초면 충분하다고 보았다. 부작용은 PC가 매우 느릴 때 거부되고 다음 tick에 다시 묻는 것이다 | https://nodejs.org/docs/latest-v24.x/api/globals.html#static-method-abortsignaltimeoutdelay , https://nodejs.org/docs/latest-v24.x/api/http.html#httprequestoptions-callback | `AbortSignal.timeout`은 정한 시간 뒤에 중단되는 신호를 만든다. `http.request`의 `signal`이 중단되면 요청을 `destroy`한 것처럼 동작한다. |
 | 응답 크기 1 MiB (자체 결정) | 잘못된 서버의 응답이 Hub의 메모리를 차지하지 않게 한다. 정상 응답에서 가장 큰 `outputTail`(8000자)보다 훨씬 크다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+
+아래는 Runner의 명령 만들기(`apps/runner/src/command.ts`)다. 명령을 만들 뿐 PC 설정, 레지스트리, 파일은 바꾸지 않는다. 되돌리려면 해당 줄을 고친다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `.cmd`, `.bat`은 `cmd.exe`를 직접 띄워 실행 (`shell: true`를 쓰지 않음) | 그냥 `spawn`하면 `EINVAL`이고(직접 시험: Node 24.15.0), `shell: true`는 인자를 셸 문자열로 합친다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#spawning-bat-and-cmd-files-on-windows , https://nodejs.org/en/blog/vulnerability/april-2024-security-releases-2 | `.cmd`, `.bat`은 그 자체로 실행 파일이 아니므로 `cmd.exe`의 인자로 띄울 수 있다. 2024년 4월 보안 수정부터 `shell` 없이 `spawn`에 넘기면 `EINVAL`이다. |
+| `cmd.exe /d /s /c`와 명령 전체를 감싼 따옴표 | `/s`로 바깥 따옴표만 벗겨져 안의 인자별 따옴표가 남는다. `/d`는 레지스트리의 AutoRun 명령이 섞여 실행되지 않게 한다 | https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd | `/s`는 `/c` 뒤 글의 첫 따옴표와 마지막 따옴표만 벗긴다. `/d`는 AutoRun 명령을 끈다. `&`, 파이프, 괄호 같은 특수 문자는 따옴표로 감싸야 한다. |
+| `windowsVerbatimArguments: true` | Node가 따옴표를 다시 붙이면 위의 명령줄이 달라진다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processspawncommand-args-options | 켜면 Windows에서 인자에 따옴표나 이스케이프를 더하지 않는다. |
+| `.cmd`, `.bat`에서 `"`, `%`, 줄바꿈, NUL 거부 (자체 결정) | 따옴표로 감싸도 `"` 뒤의 `&` 명령이 실행되고 `%PATHEXT%`가 값으로 바뀐다(직접 시험: Windows 11, 2026-12-25). 부작용은 이런 인자를 `.cmd`에 줄 수 없는 것이다 | 공식 문서에 없음 (https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd 는 `%이름%`이 값으로 바뀐다고만 적는다) | 직접 시험한 결과가 근거다. 그대로 전달되는 문자는 `apps/runner/test/command.test.ts`가 검사한다 |
+| 프로그램은 `PATH`의 절대 경로에서만 찾음 (자체 결정) | 작업 폴더에는 Claude가 만든 파일이 있어 가짜 `python.exe`가 실행될 수 있다. 부작용은 상대 경로로 적은 명령이 실패하는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| 있는지를 `lstat`으로 확인 | Store 연결용 `python.exe`를 없는 것으로 보고 뒤쪽 폴더의 다른 프로그램을 고르지 않는다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fslstatpath-options-callback (Store 연결용 파일은 공식 문서에 없음) | 링크면 가리키는 파일이 아니라 링크 자체의 정보를 준다. 직접 시험: 이 PC의 `%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe`는 `lstat`에 링크로 나오고 `stat`은 `EACCES`다. |
+| 환경 변수는 정해진 이름만 넘김 (자체 결정) | Runner의 토큰이나 API 키가 스크립트로 새지 않게 한다. 부작용은 다른 변수가 필요한 스크립트가 실패하는 것이며 이름을 더한다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processspawncommand-args-options | Windows의 환경 변수 이름은 대소문자를 구분하지 않고, `env`에 대소문자만 다른 키가 있으면 사전 순서의 첫 항목만 넘어간다. |
