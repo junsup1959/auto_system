@@ -21,6 +21,17 @@
 - 시험은 고정된 시간을 기다리지 않고 조건을 짧게 되풀이해 확인한다. 전체 시험은 1분을 넘기지 않는다.
 - 문서에 적는 공식 문서는 실제로 열어 확인한다(CLAUDE.md).
 
+**구현 전 점검에서 정한 것**
+
+- `Clock` 규칙은 엔진에만 적용한다. Runner는 실제 시각을 쓴다.
+- 실패한 요청의 응답은 `{ "error": "이유" }`이고 `RunnerClient`의 오류 메시지에 그 이유가 들어간다. 그래야 폴더를 만들 수 없다는 이유가 이벤트에 남는다.
+- `unknown`인 작업을 다시 시작할 때는 이전 `result.json`과 `output.log`를 먼저 지운다.
+- 되찾은(Runner가 다시 뜬 뒤 남아 있는) 작업에도 처음 시작한 때부터 잰 제한 시간을 적용한다. 스크립트가 띄워 둔 프로그램 때문에 영원히 `running`으로 남지 않게 한다. 그래서 `job.json`에 `timeoutSec`도 남긴다.
+- 되찾은 작업을 끌 때는 끄기 직전에 후손을 다시 조회한다. pid가 그 사이 다른 프로그램에 재사용됐을 수 있다.
+- 본체의 pid를 지금 다른 프로세스가 쓰고 있으면, 그 프로세스가 시작한 뒤에 생긴 자식은 우리 것이 아니다.
+- `apps/runner`의 시험은 `RunnerClient`를 쓰므로 `@hub/hub`를 개발 의존성으로 둔다. Hub는 Runner 패키지에 의존하지 않고 `main.ts`를 경로로 띄운다.
+- 문서 보관은 1-2 전체를 작업 1건으로 본다. 문서마다 처음 고치는 작업이 `doc/old/<이름>_2026-12-26.md`로 한 번만 보관한다.
+
 ## 미리 확인한 Windows 동작
 
 2026-12-25에 이 PC(Windows 11, Node 24.15.0)에서 직접 시험했다.
@@ -77,7 +88,7 @@ apps/hub/src/runner/client.ts        RunnerClient
 
 ---
 
-### 작업 1: 규격과 Hub 쪽 클라이언트
+### Task 1: 규격과 Hub 쪽 클라이언트
 
 **Files:** Create `packages/protocol/src/runner.ts`, `apps/hub/src/runner/client.ts`. Modify `packages/protocol/src/{index,ports}.ts`, `apps/hub/src/index.ts`. Test `packages/protocol/test/runner.test.ts`, `apps/hub/test/runner-client.test.ts`
 
@@ -117,7 +128,7 @@ export class RunnerClient implements JobRunner {
 - [ ] **4.** 같은 시험과 `pnpm typecheck`가 통과한다.
 - [ ] **5.** `doc/interface-spec.md`에 IPC 절을 추가하고 커밋한다: `feat(protocol): define the runner protocol and the hub client`
 
-### 작업 2: 프로그램 찾기와 명령 만들기
+### Task 2: 프로그램 찾기와 명령 만들기
 
 **Files:** Create `apps/runner/{package.json,tsconfig.json}`, `apps/runner/src/command.ts`. Test `apps/runner/test/command.test.ts`
 
@@ -144,7 +155,7 @@ args = ['/d', '/s', '/c', `"${[file, ...rest].map(quote).join(' ')}"`]
 - [ ] **4.** 시험과 타입 검사가 통과한다.
 - [ ] **5.** 근거(Node의 `.cmd` 거부, `cmd /s`의 따옴표 규칙)를 `doc/interface-spec.md`에 적고 커밋한다: `feat(runner): resolve programs and quote batch arguments`
 
-### 작업 3: 작업 실행
+### Task 3: 작업 실행
 
 **Files:** Create `apps/runner/src/{store,jobs,processes}.ts`. Test `apps/runner/test/jobs.test.ts`
 
@@ -177,7 +188,7 @@ export function killTree(pid: number): Promise<void> // taskkill /PID <pid> /T /
 - [ ] **4.** 시험과 타입 검사가 통과하고, 시험이 띄운 프로세스가 남지 않는다.
 - [ ] **5.** `doc/functional-spec.md`에 스크립트 실행을, `doc/interface-spec.md`에 작업 폴더의 파일을 적고 커밋한다: `feat(runner): run jobs with a time limit and an output limit`
 
-### 작업 4: Runner가 다시 떴을 때
+### Task 4: Runner가 다시 떴을 때
 
 **Files:** Modify `apps/runner/src/{jobs,processes}.ts`. Test `apps/runner/test/recovery.test.ts`
 
@@ -194,7 +205,7 @@ export function killTree(pid: number): Promise<void> // taskkill /PID <pid> /T /
 - [ ] **4.** 시험과 타입 검사가 통과한다.
 - [ ] **5.** `doc/process-spec.md`에 Runner가 죽었을 때의 절차를 적고 커밋한다: `feat(runner): account for programs that outlive a runner crash`
 
-### 작업 5: 서버와 시작점
+### Task 5: 서버와 시작점
 
 **Files:** Create `apps/runner/src/{server,main}.ts`. Test `apps/runner/test/server.test.ts`
 
@@ -206,7 +217,7 @@ export function killTree(pid: number): Promise<void> // taskkill /PID <pid> /T /
 - [ ] **4.** 시험과 타입 검사가 통과한다.
 - [ ] **5.** pipe의 기본 접근 권한과 같은 계정의 프로그램은 막지 못한다는 한계를 `doc/interface-spec.md`에, 실행 방법을 `doc/user-manual.md`에 적고 커밋한다: `feat(runner): serve jobs over a named pipe`
 
-### 작업 6: 엔진이 넘겨준 결함
+### Task 6: 엔진이 넘겨준 결함
 
 **Files:** Modify `apps/hub/src/engine/{engine.ts,steps/job.ts}`, `apps/hub/src/works/works.ts`, `apps/hub/test/fakes.ts`. Test `apps/hub/test/{engine-jobs,engine-unknown,works}.test.ts`
 
@@ -222,7 +233,7 @@ export function killTree(pid: number): Promise<void> // taskkill /PID <pid> /T /
 - [ ] **4.** `pnpm test:all`이 통과한다. 강제 종료 시험의 쓰기 횟수가 바뀌었으면 이유를 보고서에 적는다.
 - [ ] **5.** `doc/process-spec.md`의 취소, 확정, 영구 삭제를 고치고 커밋한다: `fix(hub): never lose track of a script that may still run`
 
-### 작업 7: 끝까지 확인
+### Task 7: 끝까지 확인
 
 **Files:** Create `apps/hub/test/{hub-process.ts,e2e-runner.test.ts}`. Modify `CLAUDE.md`, `README.md`, `ARCHITECTURE.md`(7장의 `.cmd` 이스케이프 문장), `doc/interface-diagram.md`, `doc/plans/phase1-roadmap.md`
 
