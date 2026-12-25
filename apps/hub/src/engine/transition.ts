@@ -1,4 +1,4 @@
-import type { ApprovalState, MessageState, RunStatus, StepStatus, WorkStatus } from '@hub/protocol'
+import type { ApprovalState, EffectState, MessageState, RunStatus, StepStatus, WorkStatus } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, inWriteTx } from '../db/lease.ts'
 
@@ -15,6 +15,7 @@ interface Statuses {
   work: WorkStatus
   message: MessageState
   approval: ApprovalState
+  effect: EffectState
 }
 type Kind = keyof Statuses
 
@@ -68,6 +69,13 @@ const TABLE: { [K in Kind]: Record<Statuses[K], readonly Statuses[K][]> } = {
     rejected: [],
     invalidated: [],
   },
+  effect: {
+    planned: ['done', 'failed', 'needs_check'],
+    // 저장하지 못한 것이 확실하므로 다시 계획할 수 있다.
+    failed: ['planned'],
+    needs_check: ['done', 'failed'],
+    done: [],
+  },
 }
 
 const SELECT: Record<Kind, string> = {
@@ -76,6 +84,7 @@ const SELECT: Record<Kind, string> = {
   work: 'SELECT status, id AS work_id, NULL AS run_id, trashed_from FROM works WHERE id = ?',
   message: 'SELECT state AS status, work_id, run_id FROM messages WHERE id = ?',
   approval: 'SELECT state AS status, work_id, run_id FROM approvals WHERE id = ?',
+  effect: 'SELECT e.state AS status, r.work_id, e.run_id FROM effects e JOIN runs r ON r.id = e.run_id WHERE e.key = ?',
 }
 
 interface Row {
@@ -89,8 +98,8 @@ const TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
 
 function isAllowed(kind: Kind, row: Row, to: string): boolean {
   const table: Record<string, readonly string[]> = TABLE[kind]
-  // 새 버전이 쓴 모르는 상태(16.4). 실행과 단계만 사용자 확인으로 넘긴다.
-  if (!Object.hasOwn(table, row.status)) return (kind === 'run' || kind === 'step') && to === 'needs_check'
+  // 새 버전이 쓴 모르는 상태(16.4). 실행, 단계, 외부 반영만 사용자 확인으로 넘긴다.
+  if (!Object.hasOwn(table, row.status)) return (kind === 'run' || kind === 'step' || kind === 'effect') && to === 'needs_check'
   if (kind === 'work' && row.status === 'trashed' && to !== row.trashed_from) return false
   return table[row.status]!.includes(to)
 }
@@ -100,7 +109,7 @@ export function isKnownStatus(kind: Kind, status: string): boolean {
   return Object.hasOwn(TABLE[kind], status)
 }
 
-/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 실패나 취소로 끝나면 끝나지 않은 메시지를 취소한다. 기다리던 승인은 그때와 needs_check가 될 때 무효로 한다. */
+/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 실패나 취소로 끝나면 끝나지 않은 단계와 메시지를 취소한다. 기다리던 승인은 그때와 needs_check가 될 때 무효로 한다. */
 export function transition(
   ctx: Ctx,
   kind: Kind,
@@ -130,6 +139,8 @@ export function transition(
       if (from === 'trashed') db.prepare('UPDATE works SET trashed_at = NULL, trashed_from = NULL WHERE id = ?').run(id)
     } else if (kind === 'approval') {
       db.prepare('UPDATE approvals SET state = ? WHERE id = ?').run(to, id)
+    } else if (kind === 'effect') {
+      db.prepare('UPDATE effects SET state = ?, updated_at = ? WHERE key = ?').run(to, now, id)
     } else {
       db.prepare('UPDATE messages SET state = ? WHERE id = ?').run(to, id)
       if (to === 'sent') db.prepare('UPDATE messages SET sent_at = ? WHERE id = ?').run(now, id)
@@ -149,6 +160,15 @@ export function transition(
     if (kind !== 'run') return
     const ended = `실행이 끝났습니다 (${to})`
     if (to === 'failed' || to === 'cancelled') {
+      const steps = db
+        .prepare(`SELECT id, status FROM steps WHERE run_id = ? AND status NOT IN ('succeeded', 'failed', 'cancelled') ORDER BY rowid`)
+        .all(id) as { id: string; status: string }[]
+      for (const step of steps) {
+        const reason = why.reason ?? ended
+        // 모르는 상태에서는 needs_check로만 갈 수 있다.
+        if (!isKnownStatus('step', step.status)) transition(ctx, 'step', step.id, 'needs_check', { reason })
+        transition(ctx, 'step', step.id, 'cancelled', { reason })
+      }
       const open = db
         .prepare(`SELECT id FROM messages WHERE run_id = ? AND state IN ('queued', 'sent', 'unconfirmed', 'acked') ORDER BY rowid`)
         .pluck()

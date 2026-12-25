@@ -142,7 +142,7 @@ test('onFail이 없으면 바로 실패한다', async () => {
   const run = h.start(scriptOnly)
   await h.tick()
   await done(2)
-  expect([h.run(), h.step('a'), h.step('b'), h.attempts('a')]).toEqual(['failed', 'failed', 'pending', 1])
+  expect([h.run(), h.step('a'), h.step('b'), h.attempts('a')]).toEqual(['failed', 'failed', 'cancelled', 1])
   expect(runReason(run)).toMatch(/a.*종료 코드 2/)
   expect(artifacts()).toEqual([])
 })
@@ -396,6 +396,21 @@ test('취소하면 작업을 죽이고, 늦게 온 결과로 되살아나지 않
   expect(artifacts()).toEqual([])
   expect(h.runner.started).toHaveLength(1)
   expect(runReason(run)).toBe('그만')
+})
+
+test('실행이 실패로 끝나면 진행 중이던 단계는 취소하고, 남은 작업은 정리하며 결과를 그대로 적는다', async () => {
+  h.start(work(['id: a, kind: script, run: a.py', 'id: b, kind: script, run: b.py']))
+  await h.tick()
+  const job = last().jobId
+  // 새 버전이 두 단계를 함께 진행하다가 하나의 상태를 모르게 된 상황
+  h.db.prepare("UPDATE steps SET status = 'new_state' WHERE step_key = 'b'").run()
+  await h.tick()
+  h.engine.resolveStep(h.stepRow('b').id, 'failed')
+  expect([h.run(), h.step('a'), h.step('b'), jobRow(job).state]).toEqual(['failed', 'cancelled', 'failed', 'running'])
+  await h.tick()
+  expect(h.runner.killed).toEqual([job])
+  await h.tick()
+  expect([jobRow(job).state, h.step('a')]).toEqual(['exited', 'cancelled'])
 })
 
 test('취소는 먼저 저장하고 작업을 죽인다. 죽이지 못했으면 다시 시작한 뒤에 죽인다', async () => {

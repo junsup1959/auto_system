@@ -9,4 +9,6 @@ export type WorkStatus = 'draft' | 'active' | 'paused' | 'archived' | 'trashed'
 
 export type MessageState = 'queued' | 'sent' | 'unconfirmed' | 'acked' | 'done' | 'cancelled'
 
+export type EffectState = 'planned' | 'done' | 'failed' | 'needs_check'
+
 export type ApprovalState = 'pending' | 'approved' | 'changes_requested' | 'rejected' | 'invalidated'

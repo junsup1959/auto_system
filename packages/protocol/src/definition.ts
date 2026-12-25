@@ -98,6 +98,23 @@ export function showSource(steps: Step[], approval: Step, item: string): Step | 
   return before.find((s) => produces(s, item)) ?? before.find((s) => s.id === item)
 }
 
+/** file.publish가 저장할 산출물을 만드는 단계와, 그 산출물을 보여 주는 선행 승인 단계. items는 산출물을 가리키는 show 항목이다. */
+export function publishSource(
+  steps: Step[],
+  action: Step,
+): { source: Step; approvals: { step: Step; items: string[] }[] } | undefined {
+  const file = action.kind === 'action' ? action.artifact : undefined
+  if (file === undefined) return undefined
+  const before = ancestorsOf(steps, action)
+  const source = before.find((s) => produces(s, file))
+  if (!source) return undefined
+  const approvals = before.flatMap((step) => {
+    const items = step.kind === 'approval' ? step.show.filter((item) => showSource(steps, step, item) === source) : []
+    return items.length > 0 ? [{ step, items }] : []
+  })
+  return { source, approvals }
+}
+
 export const workDefinitionSchema = z
   .strictObject({
     id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '영문 소문자, 숫자, -만 쓸 수 있습니다'),
@@ -195,10 +212,13 @@ export const workDefinitionSchema = z
         const file = step.artifact
         if (file === undefined) {
           if (publish) report(at('artifact'), 'artifact가 필요합니다')
-        } else if (!before.some((s) => produces(s, file))) {
-          report(at('artifact'), `앞 단계가 만드는 산출물이 아닙니다: ${file}`)
-        } else if (!before.some((s) => s.kind === 'approval' && s.show.includes(file))) {
-          report(at('artifact'), `앞의 승인 단계에서 보여 주지 않은 산출물입니다: ${file}`)
+        } else {
+          const maker = before.find((s) => produces(s, file))
+          if (!maker) {
+            report(at('artifact'), `앞 단계가 만드는 산출물이 아닙니다: ${file}`)
+          } else if (!before.some((s) => s.kind === 'approval' && s.show.some((item) => item === file || item === maker.id))) {
+            report(at('artifact'), `앞의 승인 단계에서 보여 주지 않은 산출물입니다: ${file}`)
+          }
         }
       }
     })
@@ -270,7 +290,11 @@ export function activationProblems(def: WorkDefinition): Problem[] {
         if (!showSource(def.steps, step, item)) report(`steps.${i}.show.${j}`, `show의 ${item}`)
       })
     }
-    if (step.kind === 'action' && step.action !== 'file.publish') report(`steps.${i}.action`, step.action)
+    if (step.kind === 'action') {
+      if (step.action !== 'file.publish') report(`steps.${i}.action`, step.action)
+      // 자동 승인 규칙이 아직 없어 반영하려면 같은 산출물을 보여 준 승인이 있어야 한다.
+      else if (!publishSource(def.steps, step)?.approvals.length) report(`steps.${i}.artifact`, '승인 없이 저장하기')
+    }
   })
   return problems
 }

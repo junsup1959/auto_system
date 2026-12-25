@@ -4,6 +4,7 @@ import { type DecideResult, type Decision, decideApproval } from '../approvals/a
 import type { ArtifactStore } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
+import { settleLeftover } from '../effects/publish.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
 import { readySteps, type StepRow } from './graph.ts'
 import { prepareRun, runDir } from './prepare.ts'
@@ -11,6 +12,7 @@ import {
   type Deps, insertStep, latestSteps, needsCheck, type RunRow, type Step, type StepHandler, storeOutput, type Task,
   UnsupportedStep,
 } from './steps/handler.ts'
+import { actionHandler } from './steps/action.ts'
 import { acceptReport, ackMessage, agentHandler, resendMessage, syncSession } from './steps/agent.ts'
 import { approvalHandler } from './steps/approval.ts'
 import { DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob } from './steps/job.ts'
@@ -41,6 +43,7 @@ const HANDLERS: Partial<Record<Step['kind'], StepHandler>> = {
   check: jobHandler,
   agent: agentHandler,
   approval: approvalHandler,
+  action: actionHandler,
 }
 
 const ENDED = `('succeeded', 'failed', 'cancelled')`
@@ -96,14 +99,9 @@ export class Engine {
     const ids = (sql: string) => db.prepare(sql).pluck().all(runId) as string[]
     const run = writeTx(ctx, () => {
       const row = this.run(runId)
-      const cancel = (kind: 'run' | 'step', id: string, status: string) => {
-        // 모르는 상태에서는 needs_check로만 갈 수 있다.
-        if (!isKnownStatus(kind, status)) transition(ctx, kind, id, 'needs_check', { reason: UNKNOWN_STATUS })
-        transition(ctx, kind, id, 'cancelled', { reason })
-      }
-      cancel('run', runId, row.status)
-      const steps = db.prepare(`SELECT id, status FROM steps WHERE run_id = ? AND status NOT IN ${ENDED}`).all(runId)
-      for (const step of steps as { id: string; status: string }[]) cancel('step', step.id, step.status)
+      // 모르는 상태에서는 needs_check로만 갈 수 있다. 남은 단계는 transition이 함께 취소한다.
+      if (!isKnownStatus('run', row.status)) transition(ctx, 'run', runId, 'needs_check', { reason: UNKNOWN_STATUS })
+      transition(ctx, 'run', runId, 'cancelled', { reason })
       return row
     })
     const jobs = ids(`SELECT j.id FROM jobs j JOIN steps s ON s.id = j.step_id WHERE s.run_id = ? AND j.state = 'running'`)
@@ -114,21 +112,26 @@ export class Engine {
   resolveStep(stepId: string, outcome: 'succeeded' | 'failed'): void {
     const { ctx } = this.deps
     writeTx(ctx, () => {
-      const runId = ctx.db.prepare('SELECT run_id FROM steps WHERE id = ?').pluck().get(stepId) as string | undefined
-      if (runId === undefined) throw new Error(`단계가 없습니다: ${stepId}`)
+      const found = ctx.db.prepare('SELECT run_id, kind FROM steps WHERE id = ?').get(stepId) as
+        | { run_id: string; kind: Step['kind'] }
+        | undefined
+      if (!found) throw new Error(`단계가 없습니다: ${stepId}`)
+      const runId = found.run_id
       const run = this.run(runId)
       const row = latestSteps(ctx, runId).find((r) => r.id === stepId)
       if (row?.status !== 'needs_check' || run.status !== 'needs_check') {
         throw new Error(`확인을 기다리는 단계가 아닙니다: ${stepId}`)
       }
       const why = { reason: '사용자가 확정' }
-      if (outcome === 'succeeded') {
-        const def = this.definition(run.work_id, run.version)
-        const step = def.steps.find((s) => s.id === row.stepKey)!
-        // 승인은 decide로만 받는다. 확정으로 건너뛰면 보지 않은 것이 통과한다.
-        if (step.kind === 'approval') throw new Error(`승인 단계는 성공으로 확정할 수 없습니다: ${stepId}`)
-        const problem = storeOutput(this.deps, { run, def, step, row, dir: runDir(this.deps, run) })
-        if (problem !== undefined) throw new Error(`성공으로 확정할 수 없습니다. ${problem}`)
+      // 승인은 decide로만 받는다. 확정으로 건너뛰면 보지 않은 것이 통과한다.
+      if (outcome === 'succeeded' && found.kind === 'approval') {
+        throw new Error(`승인 단계는 성공으로 확정할 수 없습니다: ${stepId}`)
+      }
+      const handler = HANDLERS[found.kind]
+      if (outcome === 'succeeded' || handler?.resolve) {
+        const task = this.task(runId, row)
+        const problem = handler?.resolve?.(this.deps, task, outcome) ?? (outcome === 'succeeded' ? storeOutput(this.deps, task) : undefined)
+        if (problem !== undefined) throw new Error(`확정할 수 없습니다. ${problem}`)
       }
       const result = JSON.stringify({ confirmedBy: 'user', outcome })
       ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(result, stepId)
@@ -209,6 +212,12 @@ export class Engine {
       )
       .all() as { job_id: string; id: string; work_id: string }[]
     for (const job of orphans) await attempt(job.id, () => reapJob(this.deps, job, job.job_id))
+
+    // 저장하는 도중에 꺼진 뒤 취소된 것. 저장은 tick 안에서만 하므로 지금 진행 중인 것은 없다.
+    const leftovers = db
+      .prepare(`SELECT e.key, r.id FROM effects e JOIN runs r ON r.id = e.run_id WHERE e.state = 'planned' AND r.status IN ${ENDED}`)
+      .all() as { key: string; id: string }[]
+    for (const effect of leftovers) await attempt(effect.id, () => settleLeftover(ctx, effect.key))
 
     const openRuns = (order: string) =>
       db

@@ -117,6 +117,28 @@ test('show는 앞 단계에서만 찾는다', () => {
   expect(activationProblems(def).map((p) => p.path)).toEqual(['steps.1.show.1', 'steps.1.show.2'])
 })
 
+const publishing = (show: string, more: object[] = [], needs = ['c']) => YAML.stringify({
+  id: 'a', name: 'a', project: 'p', type: 'document', lifetime: 'once', dataPolicy: 'external_ok',
+  steps: [
+    { id: 'draft', kind: 'agent', goal: 'g', output: 'diff' },
+    ...more,
+    { id: 'c', kind: 'approval', needs: more.length > 0 ? ['other'] : ['draft'], show: [show] },
+    { id: 'p', kind: 'action', needs, action: 'file.publish', artifact: 'diff', target: 't' },
+  ],
+  targets: { t: { kind: 'folder', path: 'C:/x' } },
+})
+
+test('반영할 산출물은 승인에서 산출물 이름이나 그 단계의 id로 보여 줄 수 있다', () => {
+  for (const show of ['diff', 'draft']) expect(activationProblems(ok(publishing(show)))).toEqual([])
+})
+
+test('승인이 같은 산출물을 보여 주지 않는 file.publish는 활성화 문제다', () => {
+  // 승인이 draft 뒤에 있지 않아 diff는 산출물이 아니라 기본 이름을 뜻한다.
+  const other = { id: 'other', kind: 'check', run: 'o.py' }
+  const def = ok(publishing('diff', [other], ['c', 'draft']))
+  expect(activationProblems(def).map((p) => p.path)).toEqual(['steps.2.show.0', 'steps.3.artifact'])
+})
+
 test('collab 단계는 활성화 문제다', () => {
   const def = ok(YAML.stringify({
     id: 'a', name: 'a', project: 'p', type: 'document', lifetime: 'once', dataPolicy: 'external_ok',

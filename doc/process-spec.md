@@ -1,9 +1,9 @@
 # 프로세스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 실행 권한(lease)과 쓰기 트랜잭션, 실행·단계·업무·메시지의 상태 전이를 적었다. `writeTx`가 async 함수를 거부하는 것과 업무 저장·영구 삭제 순서를 더했다. 실행 엔진의 흐름(준비, `script`·`check` 단계, 재시도, 복구, 취소, 확정)을 더했다. `agent` 단계와 메시지의 흐름, 입력 목록을 먼저 만드는 순서를 더했다. 승인 상태와 `approval` 단계의 판정별 흐름을 더했다.
+변경 요약: 새 문서. 실행 권한(lease)과 쓰기 트랜잭션, 실행·단계·업무·메시지의 상태 전이를 적었다. `writeTx`가 async 함수를 거부하는 것과 업무 저장·영구 삭제 순서를 더했다. 실행 엔진의 흐름(준비, `script`·`check` 단계, 재시도, 복구, 취소, 확정)을 더했다. `agent` 단계와 메시지의 흐름, 입력 목록을 먼저 만드는 순서를 더했다. 승인 상태와 `approval` 단계의 판정별 흐름을 더했다. 외부 반영 상태와 `action` 단계(`file.publish`)의 흐름, 실행이 끝날 때 남은 단계를 취소하는 규칙을 더했다.
 
-지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval` 단계를 진행하는 실행 엔진이다. `action` 단계, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다.
+지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진이다. 다른 `action`, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다.
 
 ## 실행 권한 (lease)
 
@@ -75,9 +75,18 @@
 | `pending` | `approved`, `changes_requested`, `rejected`, `invalidated` |
 | `approved`, `changes_requested`, `rejected`, `invalidated` | 없음 |
 
+### 외부 반영 (`effect`)
+
+| 지금 상태 | 갈 수 있는 상태 |
+|---|---|
+| `planned` | `done`, `failed`, `needs_check` |
+| `failed` | `planned`(다시 시도) |
+| `needs_check` | `done`, `failed` |
+| `done` | 없음 |
+
 ### 모르는 상태
 
-새 버전이 쓴 상태를 이전 버전이 만나면, 실행과 단계는 `needs_check`로만 갈 수 있고 업무, 메시지, 승인은 어디로도 갈 수 없다. 모르는 상태로 바꾸는 전이는 항상 거부한다.
+새 버전이 쓴 상태를 이전 버전이 만나면, 실행, 단계, 외부 반영은 `needs_check`로만 갈 수 있고 업무, 메시지, 승인은 어디로도 갈 수 없다. 모르는 상태로 바꾸는 전이는 항상 거부한다.
 
 ### 함께 기록하는 값
 
@@ -88,8 +97,9 @@
 | 업무 | `trashed`가 될 때 | `trashed_at`, `trashed_from` |
 | 업무 | 복원할 때 | 위 두 값을 지운다 |
 | 메시지 | `sent`가 될 때마다 | `sent_at` |
+| 외부 반영 | 상태가 바뀔 때마다 | `updated_at` |
 
-실행이 `failed`나 `cancelled`가 되면 그 실행의 `queued`, `sent`, `unconfirmed`, `acked` 메시지를 같은 트랜잭션에서 `cancelled`로 바꾼다. `transition` 안에서 하므로 실행을 끝내는 모든 길에 적용된다. 그 실행의 `pending` 승인도 같은 곳에서 `invalidated`로 바꾼다. 실행이 `needs_check`가 될 때도 승인은 `invalidated`로 바꾼다. 상태를 알 수 없는 동안에는 승인할 수 없다.
+실행이 `failed`나 `cancelled`가 되면 그 실행의 `queued`, `sent`, `unconfirmed`, `acked` 메시지를 같은 트랜잭션에서 `cancelled`로 바꾼다. 끝나지 않은 단계(`pending`, `running`, `waiting`, `needs_check`)도 `cancelled`로 바꾸고, 이 버전이 모르는 상태의 단계는 `needs_check`를 거쳐 취소한다. 이유는 실행을 끝낸 이유와 같다. 작업(`jobs`)은 바꾸지 않으며, 아직 `running`인 작업은 다음 tick이 정리하고 실제 결과를 적는다. `transition` 안에서 하므로 실행을 끝내는 모든 길에 적용된다. 그 실행의 `pending` 승인도 같은 곳에서 `invalidated`로 바꾼다. 실행이 `needs_check`가 될 때도 승인은 `invalidated`로 바꾼다. 상태를 알 수 없는 동안에는 승인할 수 없다.
 
 이벤트는 `type`이 `<kind>.status`, `payload`가 `{ id, from, to, reason, data }`다(`reason`, `data`는 넘기지 않으면 없다). `work_id`, `run_id`는 대상에서 찾아 채운다. 업무 이벤트와 실행에 속하지 않은 메시지의 이벤트는 `run_id`가 비어 있다.
 
@@ -99,7 +109,7 @@
 
 ### tick
 
-1. 끝난 실행(`succeeded`, `failed`, `cancelled`)에 `running`으로 남은 작업을 정리한다(아래 "취소").
+1. 끝난 실행(`succeeded`, `failed`, `cancelled`)에 `running`으로 남은 작업을 정리한다(아래 "취소"). 끝난 실행에 `planned`로 남은 외부 반영도 실제 파일에 맞춘다(아래 "`action` 단계").
 2. 진행 중인 실행을 만든 순서대로 하나씩 진행한다.
 3. 진행 중인 실행이 없는 활성 업무마다 대기 중인 실행 1건을 준비하고 진행한다. 순서는 `created_at`, 같으면 넣은 순서다. 실행이 끝나면 같은 tick에서 다음 실행을 시작한다. `needs_check`와 `waiting_*`도 진행 중으로 본다.
 4. 2, 3에서 `agent` 단계를 시작할 차례가 된 실행을 업무의 `priority`가 큰 것부터, 같으면 실행을 만든 순서로 시작한다. 새 실행이 나오면 3부터 다시 한다.
@@ -198,9 +208,43 @@
 - 일시정지한 업무도 판정할 수 있다. 새 단계는 다시 켤 때까지 시작하지 않는다. `decide`는 `tick`을 부르지 않는다.
 - 승인은 단계의 시도 하나에 속한다. 뒤 단계의 실패로 승인한 단계를 지나 되돌아가면 새 시도가 새 승인을 만들며, 이전 승인은 `approved`로 남지만 새 시도에는 쓰이지 않는다.
 
+### `action` 단계
+
+`file.publish`만 처리한다. 다른 동작은 `UnsupportedStep` 오류이고 상태를 바꾸지 않는다.
+
+1. 단계를 `running`으로 바꾼다.
+2. 승인을 확인한다. 산출물을 만든 단계의 가장 최근 시도가 남긴 기록(`artifacts`)의 sha256이, 그 산출물을 보여 준 선행 승인 단계의 가장 최근 시도에 속한 `approved` 승인의 목록에 있어야 한다. 목록으로 다시 계산한 해시도 저장된 `artifact_hash`와 같아야 한다. 어긋나면 단계의 실패이고 `effects`에 아무것도 적지 않는다.
+3. 고유 키(실행 id, 단계 id, 대상 이름, sha256)로 `effects`를 찾는다. 있으면 아래 표를 따른다.
+4. 보관한 사본의 해시를 확인한다. 없거나 바뀌었으면 계획하지 않고 실패다.
+5. 한 트랜잭션에서 단계와 실행이 아직 `running`인지 확인하고, 비어 있는 이름을 골라 `planned_path`와 함께 `planned`를 저장하고 `effects.planned`를 남긴다. 폴더를 읽을 수 없으면 이 트랜잭션에서 `failed`까지 적는다.
+6. `COPYFILE_EXCL`로 복사하고 저장된 파일의 해시를 확인한다. 외부 반영을 `done`으로 저장한 뒤, 다른 트랜잭션에서 단계 결과 `{ path, sha256 }`과 `succeeded`를 저장한다.
+
+3에서 이미 있는 기록:
+
+| `effects`의 상태 | 처리 |
+|---|---|
+| `done` | 저장된 경로로 단계를 끝낸다. 파일을 다시 보지 않는다 |
+| `planned` (도중에 꺼짐) | `planned_path`를 본다. 파일이 없으면 4부터 같은 경로로 이어 가고, 해시가 같으면 `done`, 그 밖에는 `needs_check` |
+| `failed` | 4부터 새로 계획한다 |
+| `needs_check`, 모르는 상태 | `needs_check` |
+
+6의 결과:
+
+| 상황 | 처리 |
+|---|---|
+| 새로 계획한 이름을 그사이 다른 프로그램이 만듦(`EEXIST`) | 5부터 다음 이름으로 다시 계획한다. 상태는 `planned` 그대로다 |
+| 이어받은 경로에 파일이 생김(`EEXIST`) | 이전 Hub가 쓴 것일 수 있어 다음 이름으로 가지 않고 파일을 본다. 해시가 같으면 `done`, 아니면 `needs_check` |
+| 복사가 오류로 끝남 | 파일을 본다. 없으면 `failed`, 해시가 같으면 `done`, 그 밖에는 `needs_check` |
+| 복사는 끝났는데 파일이 없거나, 다르거나, 읽을 수 없음 | `needs_check` |
+
+- `failed`는 단계의 실패(`onFail`을 따름), `needs_check`는 단계와 실행의 `needs_check`다.
+- 복사하는 사이에 실행이 취소되면 외부 반영은 실제 결과대로 적고 단계와 실행은 바꾸지 않는다.
+- 복사하는 사이에 lease를 잃으면 `LeaseLostError`이고 `planned`로 남아 다음 Hub가 이어받는다.
+- 꺼진 뒤 다시 진행하기 전에 취소한 실행의 `planned`는 tick이 정리한다. 복사하지 않고 파일만 보아 없으면 `failed`, 해시가 같으면 `done`, 그 밖에는 `needs_check`로 둔다. 단계와 실행은 `cancelled` 그대로다.
+
 ### 실패와 재시도
 
-- `onFail`이 없거나, 이 실행에서 그 단계가 실패한 횟수가 `max`를 넘으면 단계와 실행을 `failed`로 끝낸다. `max: 2`면 세 번째 실패에서 끝난다. 시작하지 않은 뒤 단계는 `pending`으로 남는다.
+- `onFail`이 없거나, 이 실행에서 그 단계가 실패한 횟수가 `max`를 넘으면 단계와 실행을 `failed`로 끝낸다. `max: 2`면 세 번째 실패에서 끝난다. 시작하지 않은 뒤 단계는 `cancelled`가 된다.
 - 그 밖에는 `retryStep`과 그 뒤에 이어진 단계마다 `attempt`를 올린 새 `pending` 행을 넣고 `runs.rewound`를 남긴다. 아직 `pending`인 단계는 그대로 쓴다. 단계의 현재 상태는 `attempt`가 가장 큰 행이다.
 - `retryStep`의 새 행 `feedback`에 실패한 단계, 이유, 출력의 끝부분을 넣는다.
 - 지시에 넣는 의견이 10,000자를 넘으면 앞과 끝을 남기고 가운데를 빼며 `[N자 생략]`을 그 자리에 적는다.
@@ -217,6 +261,7 @@
 
 - `succeeded`: `output`이 있으면 `out/`에 비어 있지 않은 파일이 있어야 한다. 없으면 오류이고 상태는 그대로다. 실행은 `running`이 되어 다음 단계로 간다.
 - `approval` 단계는 `succeeded`로 확정할 수 없다. 승인은 `decide`로만 받는다.
+- `action` 단계는 외부 반영도 같은 트랜잭션에서 따라간다. `succeeded`면 `done`, `failed`면 `failed`다. 이미 `done`이면 그대로 둔다. 저장을 시도한 기록이 없거나 `failed`면 `succeeded`로 확정할 수 없다. 대상 폴더의 파일은 건드리지 않는다.
 - `failed`: `onFail`을 따르지 않고 실행을 `failed`로 끝낸다.
 
 ## 업무 저장과 영구 삭제

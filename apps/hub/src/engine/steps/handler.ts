@@ -40,6 +40,8 @@ export interface StepHandler {
   start(deps: Deps, task: Task): Promise<boolean>
   /** running이나 waiting인 단계를 이어 간다. 다시 시작한 뒤에도 여기로 온다. */
   resume(deps: Deps, task: Task): Promise<boolean>
+  /** 사용자가 needs_check를 확정할 때 단계에 딸린 기록도 맞춘다. 확정할 수 없으면 이유를 돌려준다. writeTx 안에서 부른다. */
+  resolve?(deps: Deps, task: Task, outcome: 'succeeded' | 'failed'): string | undefined
 }
 
 export class UnsupportedStep extends Error {

@@ -27,6 +27,7 @@ beforeEach(() => {
     INSERT INTO steps (id, run_id, step_key, kind, status) VALUES ('s', 'r', 'draft', 'agent', 'pending');
     INSERT INTO messages (id, work_id, run_id, step_id, direction, body, state) VALUES ('m', 'w', 'r', 's', 'out', '본문', 'queued');
     INSERT INTO approvals (id, work_id, run_id, step_id, kind, state, created_at) VALUES ('a', 'w', 'r', 's', 'step', 'pending', 1);
+    INSERT INTO effects (key, run_id, action, target, state) VALUES ('e', 'r', 'file.publish', 't', 'planned');
   `)
   clock = new FakeClock(1000)
   ctx = { db, lease: acquireLease(db, 'a', 10_000, clock.now())!, clock }
@@ -38,20 +39,21 @@ afterEach(() => {
 })
 
 const target = {
-  run: { table: 'runs', column: 'status', id: 'r' },
-  step: { table: 'steps', column: 'status', id: 's' },
-  work: { table: 'works', column: 'status', id: 'w' },
-  message: { table: 'messages', column: 'state', id: 'm' },
-  approval: { table: 'approvals', column: 'state', id: 'a' },
+  run: { table: 'runs', column: 'status', id: 'r', key: 'id' },
+  step: { table: 'steps', column: 'status', id: 's', key: 'id' },
+  work: { table: 'works', column: 'status', id: 'w', key: 'id' },
+  message: { table: 'messages', column: 'state', id: 'm', key: 'id' },
+  approval: { table: 'approvals', column: 'state', id: 'a', key: 'id' },
+  effect: { table: 'effects', column: 'state', id: 'e', key: 'key' },
 } as const
 
 const setRaw = (kind: Kind, status: string) => {
   const t = target[kind]
-  db.prepare(`UPDATE ${t.table} SET ${t.column} = ? WHERE id = ?`).run(status, t.id)
+  db.prepare(`UPDATE ${t.table} SET ${t.column} = ? WHERE ${t.key} = ?`).run(status, t.id)
 }
 const statusOf = (kind: Kind) => {
   const t = target[kind]
-  return db.prepare(`SELECT ${t.column} FROM ${t.table} WHERE id = ?`).pluck().get(t.id)
+  return db.prepare(`SELECT ${t.column} FROM ${t.table} WHERE ${t.key} = ?`).pluck().get(t.id)
 }
 const columns = (kind: Kind, names: string) => {
   const t = target[kind]
@@ -109,13 +111,20 @@ const expected: Record<Kind, Record<string, string>> = {
     rejected: '',
     invalidated: '',
   },
+  effect: {
+    planned: 'done failed needs_check',
+    failed: 'planned',
+    needs_check: 'done failed',
+    done: '',
+  },
 }
 
 const kinds = Object.keys(expected) as Kind[]
 
 test.each(kinds)('%s: 전이 표에 있는 것만 허용한다', (kind) => {
   const states = [...Object.keys(expected[kind]), 'future_state']
-  // 실행이 끝날 때 함께 취소되는 메시지는 아래에서 따로 본다.
+  // 실행이 끝날 때 함께 닫히는 것은 아래에서 따로 본다.
+  setRaw('step', 'succeeded')
   setRaw('message', 'done')
   setRaw('approval', 'approved')
   for (const from of states) {
@@ -126,7 +135,7 @@ test.each(kinds)('%s: 전이 표에 있는 것만 허용한다', (kind) => {
         setRaw(kind, from)
         if (origin) db.prepare('UPDATE works SET trashed_from = ?').run(origin)
         let allowed = (expected[kind][from]?.split(' ') ?? []).includes(to)
-        if (from === 'future_state') allowed = (kind === 'run' || kind === 'step') && to === 'needs_check'
+        if (from === 'future_state') allowed = (kind === 'run' || kind === 'step' || kind === 'effect') && to === 'needs_check'
         if (origin) allowed = to === origin
         const label = `${kind}: ${from}(${origin}) -> ${to}`
         const before = events().length
@@ -161,6 +170,32 @@ test.each([['failed', 'invalidated'], ['cancelled', 'invalidated'], ['needs_chec
     expect(statusOf('approval')).toBe(state)
   },
 )
+
+test.each(['pending', 'running', 'waiting', 'needs_check', 'future_state'])(
+  '실행이 실패나 취소로 끝나면 %s 단계도 취소한다',
+  (from) => {
+    for (const to of ['failed', 'cancelled']) {
+      setRaw('step', from)
+      setRaw('run', 'running')
+      move('run', to, { reason: '이유' })
+      expect(statusOf('step')).toBe('cancelled')
+      expect(events().filter((e) => e.type === 'step.status').at(-1)!.payload).toMatchObject({ to: 'cancelled', reason: '이유' })
+    }
+  },
+)
+
+test.each([['succeeded', 'pending'], ['needs_check', 'pending']])('실행이 %s가 되면 단계는 그대로다', (to, state) => {
+  setRaw('run', 'running')
+  move('run', to)
+  expect(statusOf('step')).toBe(state)
+})
+
+test('이미 끝난 단계는 실행이 끝나도 그대로다', () => {
+  setRaw('run', 'running')
+  setRaw('step', 'failed')
+  move('run', 'failed')
+  expect(statusOf('step')).toBe('failed')
+})
 
 test('승인을 기다리던 실행이 needs_check가 되면 승인은 invalidated가 된다', () => {
   setRaw('run', 'waiting_approval')
