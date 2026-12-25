@@ -26,7 +26,7 @@ const TABLE: { [K in Kind]: Record<Statuses[K], readonly Statuses[K][]> } = {
       'waiting_approval', 'waiting_input', 'waiting_session', 'waiting_work', 'waiting_limit',
       'needs_check', 'succeeded', 'failed', 'cancelled',
     ],
-    waiting_approval: ['running', 'cancelled'],
+    waiting_approval: ['running', 'needs_check', 'cancelled'],
     waiting_input: ['running', 'cancelled'],
     waiting_session: ['running', 'cancelled'],
     waiting_work: ['running', 'cancelled'],
@@ -100,7 +100,7 @@ export function isKnownStatus(kind: Kind, status: string): boolean {
   return Object.hasOwn(TABLE[kind], status)
 }
 
-/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 실패나 취소로 끝나면 끝나지 않은 메시지를 취소하고 기다리던 승인을 무효로 한다. */
+/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 실패나 취소로 끝나면 끝나지 않은 메시지를 취소한다. 기다리던 승인은 그때와 needs_check가 될 때 무효로 한다. */
 export function transition(
   ctx: Ctx,
   kind: Kind,
@@ -146,16 +146,20 @@ export function transition(
       now,
     )
 
-    if (kind === 'run' && (to === 'failed' || to === 'cancelled')) {
+    if (kind !== 'run') return
+    const ended = `실행이 끝났습니다 (${to})`
+    if (to === 'failed' || to === 'cancelled') {
       const open = db
         .prepare(`SELECT id FROM messages WHERE run_id = ? AND state IN ('queued', 'sent', 'unconfirmed', 'acked') ORDER BY rowid`)
         .pluck()
         .all(id) as string[]
-      for (const message of open) transition(ctx, 'message', message, 'cancelled', { reason: `실행이 끝났습니다 (${to})` })
+      for (const message of open) transition(ctx, 'message', message, 'cancelled', { reason: ended })
+    }
+    // 상태를 알 수 없는 동안에는 승인할 수 없다.
+    if (to === 'failed' || to === 'cancelled' || to === 'needs_check') {
+      const reason = to === 'needs_check' ? '실행을 확인해야 합니다' : ended
       const pending = db.prepare(`SELECT id FROM approvals WHERE run_id = ? AND state = 'pending' ORDER BY rowid`).pluck().all(id)
-      for (const approval of pending as string[]) {
-        transition(ctx, 'approval', approval, 'invalidated', { reason: `실행이 끝났습니다 (${to})` })
-      }
+      for (const approval of pending as string[]) transition(ctx, 'approval', approval, 'invalidated', { reason })
     }
   })()
 }

@@ -68,7 +68,7 @@ const expected: Record<Kind, Record<string, string>> = {
   run: {
     queued: 'running cancelled',
     running: 'waiting_approval waiting_input waiting_session waiting_work waiting_limit needs_check succeeded failed cancelled',
-    waiting_approval: 'running cancelled',
+    waiting_approval: 'running needs_check cancelled',
     waiting_input: 'running cancelled',
     waiting_session: 'running cancelled',
     waiting_work: 'running cancelled',
@@ -153,14 +153,20 @@ test.each([['failed', 'cancelled'], ['cancelled', 'cancelled'], ['succeeded', 'q
   },
 )
 
-test.each([['failed', 'invalidated'], ['cancelled', 'invalidated'], ['succeeded', 'pending']])(
-  '실행이 %s로 끝나면 기다리던 승인은 %s가 된다',
+test.each([['failed', 'invalidated'], ['cancelled', 'invalidated'], ['needs_check', 'invalidated'], ['succeeded', 'pending']])(
+  '실행이 %s가 되면 기다리던 승인은 %s가 된다',
   (to, state) => {
     setRaw('run', 'running')
     move('run', to)
     expect(statusOf('approval')).toBe(state)
   },
 )
+
+test('승인을 기다리던 실행이 needs_check가 되면 승인은 invalidated가 된다', () => {
+  setRaw('run', 'waiting_approval')
+  move('run', 'needs_check')
+  expect(statusOf('approval')).toBe('invalidated')
+})
 
 test('상태와 이벤트가 함께 저장되거나 함께 취소된다', () => {
   expect(() =>

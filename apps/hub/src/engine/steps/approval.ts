@@ -17,7 +17,17 @@ export const approvalHandler: StepHandler = {
     return false
   },
 
-  async resume() {
+  // waiting_approval인 실행에는 pending 승인이 있어야 한다. 확인(needs_check)을 거쳤으면 새로 만든다.
+  async resume(deps, task) {
+    const { ctx } = deps
+    const { run, row } = task
+    if (run.status !== 'running' && run.status !== 'waiting_approval') return false
+    const pending = ctx.db.prepare(`SELECT 1 FROM approvals WHERE step_id = ? AND state = 'pending'`).get(row.id)
+    if (pending) return false
+    writeTx(ctx, () => {
+      if (run.status === 'running') transition(ctx, 'run', run.id, 'waiting_approval')
+      createApproval(deps, task)
+    })
     return false
   },
 }

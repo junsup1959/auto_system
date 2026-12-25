@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { ApprovalState } from '@hub/protocol'
+import { existsSync } from 'node:fs'
+import { type ApprovalState, showSource } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, writeTx } from '../db/lease.ts'
 import type { StepRow } from '../engine/graph.ts'
@@ -29,7 +30,8 @@ export interface Shown {
   name: string
   sha256: string
   path?: string
-  damaged?: true
+  /** 사본을 보여 줄 수 없는 이유 */
+  damaged?: string
 }
 
 const MAX_REASON = 10_000
@@ -50,12 +52,14 @@ function sortedJson(value: unknown): string {
   )
 }
 
-/** 없거나 바뀌었거나 읽을 수 없으면 false */
-function intact({ artifacts }: Deps, sha: string): boolean {
+/** 사본이 그대로면 undefined, 아니면 이유 */
+function damage({ artifacts }: Deps, sha: string, path: string): string | undefined {
+  const unreadable = '사본을 읽을 수 없습니다'
   try {
-    return artifacts.verify(sha)
+    if (artifacts.verify(sha)) return undefined
+    return existsSync(path) ? '사본의 내용이 바뀌었습니다' : unreadable
   } catch {
-    return false
+    return unreadable
   }
 }
 
@@ -65,9 +69,10 @@ function shownItems(deps: Deps, { run, def, step }: Task): Shown[] {
   if (step.kind !== 'approval') throw new UnsupportedStep(step.kind, step.id)
   const latest = latestSteps(deps.ctx, run.id)
   return step.show.map((name): Shown => {
-    const made = def.steps.find((s) => outputOf(s) === name) ?? def.steps.find((s) => s.id === name)
+    const made = showSource(def.steps, step, name)
     const row = made && latest.find((r) => r.stepKey === made.id)
     if (!made || !row) throw new UnsupportedStep(`show: ${name}`, step.id)
+    if (row.status !== 'succeeded') throw new Error(`성공하지 않은 단계는 보여 줄 수 없습니다: ${made.id} (${row.status})`)
     if (outputOf(made) === undefined) {
       const result = db.prepare('SELECT result FROM steps WHERE id = ?').pluck().get(row.id) as string | null
       return { name, sha256: sha256(sortedJson(result === null ? null : JSON.parse(result))) }
@@ -76,7 +81,7 @@ function shownItems(deps: Deps, { run, def, step }: Task): Shown[] {
       | { path: string; sha256: string }
       | undefined
     if (!file) throw new Error(`보여 줄 산출물의 기록이 없습니다: ${name}`)
-    return { name, sha256: file.sha256, path: file.path, damaged: intact(deps, file.sha256) ? undefined : true }
+    return { name, sha256: file.sha256, path: file.path, damaged: damage(deps, file.sha256, file.path) }
   })
 }
 
@@ -106,8 +111,15 @@ interface ApprovalRow {
   payload: string
 }
 
-/** 받을 수 없는 판정이면 던지고, 저장할 사유를 돌려준다. */
-function checkedReason(step: Step, { verdict, reason }: Decision): string | null {
+const filled = (value: unknown): boolean => typeof value === 'string' && value.trim() !== ''
+
+/** 받을 수 없는 판정이면 던지고, 저장할 사유를 돌려준다. 타입을 믿지 않는다. */
+function checkedReason(step: Step, d: Decision): string | null {
+  if (typeof d !== 'object' || d === null) throw new Error('판정 요청의 형식이 맞지 않습니다')
+  if (!filled(d.artifactHash)) throw new Error('보여 준 내용의 해시(artifactHash)가 필요합니다')
+  if (!filled(d.by)) throw new Error('판정한 사람(by)이 필요합니다')
+  if (d.via !== 'web') throw new Error(`승인을 받지 않는 경로(via)입니다: ${d.via}`)
+  const { verdict, reason } = d
   if (verdict !== 'approve' && verdict !== 'changes' && verdict !== 'reject') throw new Error(`모르는 판정입니다: ${verdict}`)
   if (reason !== undefined && typeof reason !== 'string') throw new Error('사유는 글자여야 합니다')
   const given = reason?.trim() ? reason : null
@@ -128,6 +140,7 @@ export function decideApproval(
 ): DecideResult {
   const { ctx } = deps
   return writeTx(ctx, (): DecideResult => {
+    if (typeof approvalId !== 'string') throw new Error(`승인이 없습니다: ${String(approvalId)}`)
     const approval = ctx.db
       .prepare('SELECT run_id, step_id, state, artifact_hash, payload FROM approvals WHERE id = ?')
       .get(approvalId) as ApprovalRow | undefined
@@ -144,9 +157,17 @@ export function decideApproval(
 
     const { shown } = JSON.parse(approval.payload) as { shown: Shown[] }
     // 손상됨으로 보여 준 것은 내용을 보지 못했으므로, 사본이 돌아왔어도 새로 보여 준 뒤에 승인받는다.
-    const unseen = () => shown.some((s) => s.damaged || (s.path !== undefined && !intact(deps, s.sha256)))
-    if (d.artifactHash !== approval.artifact_hash || (d.verdict === 'approve' && unseen())) {
-      transition(ctx, 'approval', approvalId, 'invalidated', { reason: '보여 준 내용과 다르거나 사본이 손상되었습니다' })
+    const unseen = () => {
+      for (const s of shown) {
+        const why = s.damaged ?? (s.path === undefined ? undefined : damage(deps, s.sha256, s.path))
+        if (why) return why
+      }
+      return undefined
+    }
+    const stale =
+      d.artifactHash !== approval.artifact_hash ? '보여 준 해시와 다릅니다' : d.verdict === 'approve' ? unseen() : undefined
+    if (stale) {
+      transition(ctx, 'approval', approvalId, 'invalidated', { reason: stale })
       createApproval(deps, task)
       return { applied: false, state: 'invalidated' }
     }

@@ -10,8 +10,9 @@
 - `parseDefinition(yamlText)`: 성공하면 `{ ok: true, value }`, 실패하면 `{ ok: false, problems: [{ path, message }] }`. 예외를 던지지 않는다. `path`는 `steps.2.onFail.retryStep` 형식이고 YAML 문법 오류는 `path`가 빈 문자열이다.
 - 모르는 키는 오류다. `__proto__` 키도 버리지 않고 오류로 돌려준다.
 - YAML 경고(알 수 없는 태그 등)도 오류로 돌려주며 화면이나 stderr에 출력하지 않는다.
+- `showSource(steps, approvalStep, item)`: 승인의 `show` 항목이 가리키는 선행 단계(산출물 이름이 단계 id보다 먼저). 없으면 `undefined`.
 - `activationProblems(def)`: 정의는 맞지만 아직 실행할 수 없는 기능의 목록. 비어 있어야 활성화할 수 있다.
-- 승인의 `show`에 적은 `diff`, `review`는 같은 이름의 단계나 산출물이 없으면 아직 실행할 수 없는 기능(`steps.N.show.M`)이다.
+- 승인의 `show`에 적은 `diff`, `review`는 같은 이름의 선행 단계나 선행 산출물이 없으면 아직 실행할 수 없는 기능(`steps.N.show.M`)이다.
 - 예시: `packages/protocol/test/fixtures/weekly-report.yaml`, `login-improvement.yaml`
 
 ### 최상위 항목
@@ -144,7 +145,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `startRun(workId, { request? })` | 실행 id. 활성 업무가 아니면 `Error`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
 | `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`), lease를 잃었으면 `LeaseLostError` |
 | `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
-| `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나 산출물이 없으면 `Error` |
+| `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나, 산출물이 없거나, 승인 단계를 `succeeded`로 확정하면 `Error` |
 | `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Error`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
 | `artifactHash([{ name, sha256 }])` | 이름순으로 정렬한 JSON의 sha256(`approvals/approvals.ts`) |
 | `ack(workId, messageId)` | `ToolResult`. 아래 "지시와 보고" |
@@ -237,7 +238,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(수정 요청 의견), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | → steps |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | → runs, steps |
-| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }` | → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }`(`damaged`는 이유 글) | → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `effects` | key, run_id, action, target, state, result, planned_path, updated_at | key 고유. 감사 기록이라 외래 키 없음 |
 | `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `leases` | name, holder, epoch, expires_at | 기본키 name(이름당 1행) |

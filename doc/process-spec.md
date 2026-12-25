@@ -33,7 +33,8 @@
 |---|---|
 | `queued` | `running`, `cancelled` |
 | `running` | `waiting_approval`, `waiting_input`, `waiting_session`, `waiting_work`, `waiting_limit`, `needs_check`, `succeeded`, `failed`, `cancelled` |
-| `waiting_approval`, `waiting_input`, `waiting_session`, `waiting_work`, `waiting_limit` | `running`, `cancelled` |
+| `waiting_approval` | `running`, `needs_check`, `cancelled` |
+| `waiting_input`, `waiting_session`, `waiting_work`, `waiting_limit` | `running`, `cancelled` |
 | `needs_check` | `running`, `failed`, `cancelled` |
 | `succeeded`, `failed`, `cancelled` | 없음 |
 
@@ -88,7 +89,7 @@
 | 업무 | 복원할 때 | 위 두 값을 지운다 |
 | 메시지 | `sent`가 될 때마다 | `sent_at` |
 
-실행이 `failed`나 `cancelled`가 되면 그 실행의 `queued`, `sent`, `unconfirmed`, `acked` 메시지를 같은 트랜잭션에서 `cancelled`로 바꾼다. `transition` 안에서 하므로 실행을 끝내는 모든 길에 적용된다. 그 실행의 `pending` 승인도 같은 곳에서 `invalidated`로 바꾼다.
+실행이 `failed`나 `cancelled`가 되면 그 실행의 `queued`, `sent`, `unconfirmed`, `acked` 메시지를 같은 트랜잭션에서 `cancelled`로 바꾼다. `transition` 안에서 하므로 실행을 끝내는 모든 길에 적용된다. 그 실행의 `pending` 승인도 같은 곳에서 `invalidated`로 바꾼다. 실행이 `needs_check`가 될 때도 승인은 `invalidated`로 바꾼다. 상태를 알 수 없는 동안에는 승인할 수 없다.
 
 이벤트는 `type`이 `<kind>.status`, `payload`가 `{ id, from, to, reason, data }`다(`reason`, `data`는 넘기지 않으면 없다). `work_id`, `run_id`는 대상에서 찾아 채운다. 업무 이벤트와 실행에 속하지 않은 메시지의 이벤트는 `run_id`가 비어 있다.
 
@@ -168,13 +169,13 @@
 
 ### `approval` 단계
 
-시작: 한 트랜잭션에서 단계를 `pending → running → waiting`으로, 실행을 `waiting_approval`로 바꾸고 `pending` 승인을 만든 뒤 `approvals.created`를 남긴다. 그 뒤 tick은 아무것도 하지 않는다.
+시작: 한 트랜잭션에서 단계를 `pending → running → waiting`으로, 실행을 `waiting_approval`로 바꾸고 `pending` 승인을 만든 뒤 `approvals.created`를 남긴다. `waiting_approval`인 실행에는 `pending` 승인이 있어야 하므로, 그 뒤 tick은 `waiting` 승인 단계에 `pending` 승인이 없을 때(`needs_check`를 거친 뒤)만 새 승인을 만들고 실행을 `waiting_approval`로 바꾼다.
 
-보여 줄 목록(`approvals.payload`의 `shown`)은 `show`의 항목마다 `name`, `sha256`, 파일이면 사본 경로 `path`다. 그 항목을 만든 단계의 가장 최근 시도에서 가져온다.
+보여 줄 목록(`approvals.payload`의 `shown`)은 `show`의 항목마다 `name`, `sha256`, 파일이면 사본 경로 `path`다. 그 항목을 만든 단계의 가장 최근 시도에서 가져온다. 항목은 `needs`를 따라 거슬러 올라간 선행 단계에서만 찾고(산출물 이름이 단계 id보다 먼저), 활성화 검사도 같은 함수(`showSource`)를 쓴다. 그 단계가 `succeeded`가 아니면 오류이고 아무것도 바뀌지 않는다.
 
-- 산출물 이름, 또는 `output`이 있는 단계의 id: 그 산출물 사본의 sha256. 사본이 없거나 바뀌었으면 `damaged: true`를 적는다.
+- 산출물 이름, 또는 `output`이 있는 단계의 id: 그 산출물 사본의 sha256. 사본이 바뀌었으면 `damaged`에 `사본의 내용이 바뀌었습니다`를, 없거나 읽을 수 없으면 `사본을 읽을 수 없습니다`를 적는다.
 - `output`이 없는 단계의 id: 저장된 단계 결과를 모든 깊이에서 키 순으로 정렬한 JSON의 sha256. 결과가 없으면 `null`의 해시다.
-- 그 밖(`diff`, `review`): `UnsupportedStep` 오류다. 상태는 바꾸지 않는다.
+- 선행 단계에 없는 것(`diff`, `review`): `UnsupportedStep` 오류다. 상태는 바꾸지 않는다.
 
 `artifact_hash`는 이름순으로 정렬한 `[{name, sha256}]` JSON의 sha256이다.
 
@@ -183,8 +184,9 @@
 1. 없는 id는 오류다.
 2. `pending`이 아니면 `applied: false`와 그 상태를 돌려준다.
 3. 단계가 `waiting`이 아니거나 실행이 `waiting_approval`이 아니면 오류다.
-4. 모르는 판정, 반려와 수정 요청의 빈 사유, 10,000자를 넘는 사유, `onReject`가 없는 단계의 수정 요청은 오류다.
-5. 넘긴 해시가 `artifact_hash`와 다르면(어느 판정이든) 승인을 `invalidated`로 바꾸고 새 승인을 만든다.
+4. 판정이 객체가 아니거나, `artifactHash`나 `by`가 비어 있거나 글자가 아니거나, `via`가 `web`이 아니면 오류다.
+   모르는 판정, 반려와 수정 요청의 빈 사유, 10,000자를 넘는 사유, `onReject`가 없는 단계의 수정 요청은 오류다.
+5. 넘긴 해시가 `artifact_hash`와 다르면(어느 판정이든) 승인을 `invalidated`로 바꾸고 새 승인을 만든다. 이벤트의 이유는 `보여 준 해시와 다릅니다`이며, 사본 때문이면 위의 사본 이유다.
 6. 승인(`approve`)은 사본을 모두 다시 해시한다. 없거나 바뀌었거나, 손상됨으로 보여 줬던 승인이면 5와 같이 무효로 한다. 수정 요청과 반려는 사본이 손상돼도 할 수 있다.
 
 | 판정 | 승인 | 단계 | 실행 | 그 뒤 |
@@ -210,6 +212,8 @@
 ### `needs_check` 확정
 
 `resolveStep`은 단계와 실행이 모두 `needs_check`일 때만 받는다. 단계의 `result`에 `{ confirmedBy: 'user', outcome }`을 저장한다.
+
+승인을 기다리던 실행이 모르는 단계 상태 때문에 `needs_check`가 됐다면, `succeeded`로 확정한 뒤 실행은 `running`이 되고 승인 단계가 아직 `waiting`이면 다음 tick이 새 승인을 만든다. 승인 단계 자체의 상태를 몰랐다면 `failed` 확정이나 취소만 할 수 있다.
 
 - `succeeded`: `output`이 있으면 `out/`에 비어 있지 않은 파일이 있어야 한다. 없으면 오류이고 상태는 그대로다. 실행은 `running`이 되어 다음 단계로 간다.
 - `approval` 단계는 `succeeded`로 확정할 수 없다. 승인은 `decide`로만 받는다.

@@ -378,6 +378,7 @@ stateDiagram-v2
   queued --> running
   running --> waiting_approval
   waiting_approval --> running
+  waiting_approval --> needs_check: 결과 불명
   running --> waiting_input
   waiting_input --> running
   running --> waiting_session: 세션이 닫힘
@@ -837,7 +838,7 @@ sequenceDiagram
 | `steps` | id, run_id, step_key, kind, status, attempt, result, started_at, ended_at |
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at (Runner가 실행한 프로세스) |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version |
-| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via(`web`/`discord`/`bridge`), decided_at |
+| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via(`web`/`discord`/`bridge`), decided_at, created_at |
 | `effects` | key(고유), run_id, action, target, state, result |
 | `auto_rules` | work_id, action, target, enabled, approved_streak |
 | `subagent_runs` | id, run_id, agent_id, agent_type, status, started_at, ended_at |

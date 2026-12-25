@@ -104,6 +104,19 @@ test('근거가 없는 show의 diff와 review는 활성화 문제다', () => {
   expect(paths).not.toContain('steps.4.show.1')
 })
 
+test('show는 앞 단계에서만 찾는다', () => {
+  const def = ok(YAML.stringify({
+    id: 'a', name: 'a', project: 'p', type: 'document', lifetime: 'once', dataPolicy: 'external_ok',
+    steps: [
+      { id: 'draft', kind: 'agent', goal: 'g', output: 'report.md' },
+      { id: 'c', kind: 'approval', needs: ['draft'], show: ['report.md', 'review', 'diff'] },
+      { id: 'review', kind: 'check', needs: ['c'], run: 'r.py' },
+      { id: 'late', kind: 'script', needs: ['c'], run: 'l.py', output: 'diff' },
+    ],
+  }))
+  expect(activationProblems(def).map((p) => p.path)).toEqual(['steps.1.show.1', 'steps.1.show.2'])
+})
+
 test('collab 단계는 활성화 문제다', () => {
   const def = ok(YAML.stringify({
     id: 'a', name: 'a', project: 'p', type: 'document', lifetime: 'once', dataPolicy: 'external_ok',

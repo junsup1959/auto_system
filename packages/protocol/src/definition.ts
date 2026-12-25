@@ -77,6 +77,27 @@ const triggerSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('work_done'), work: name }),
 ])
 
+/** needs를 따라 거슬러 올라간 모든 선행 단계. 정의에 적힌 순서다. */
+function ancestorsOf(steps: Step[], step: Step): Step[] {
+  const seen = new Set<string>()
+  const queue = [...step.needs]
+  for (const id of queue) {
+    const found = steps.find((s) => s.id === id)
+    if (!found || seen.has(id)) continue
+    seen.add(id)
+    queue.push(...found.needs)
+  }
+  return steps.filter((s) => seen.has(s.id))
+}
+
+const produces = (step: Step, file: string): boolean => 'output' in step && step.output === file && file !== COMMIT_OUTPUT
+
+/** 승인의 show 항목이 가리키는 단계. 선행 단계에서만 찾고, 산출물 이름이 단계 id보다 먼저다. */
+export function showSource(steps: Step[], approval: Step, item: string): Step | undefined {
+  const before = ancestorsOf(steps, approval)
+  return before.find((s) => produces(s, item)) ?? before.find((s) => s.id === item)
+}
+
 export const workDefinitionSchema = z
   .strictObject({
     id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, '영문 소문자, 숫자, -만 쓸 수 있습니다'),
@@ -129,26 +150,12 @@ export const workDefinitionSchema = z
       }
     })
 
-    /** needs를 따라 거슬러 올라간 모든 선행 단계 */
-    const ancestorsOf = (step: Step) => {
-      const seen = new Set<string>()
-      const queue = [...step.needs]
-      for (const id of queue) {
-        const found = byId.get(id)
-        if (!found || seen.has(id)) continue
-        seen.add(id)
-        queue.push(...found.needs)
-      }
-      return seen
-    }
-
-    if (def.steps.some((step) => ancestorsOf(step).has(step.id))) report(['steps'], 'needs가 순환합니다')
+    if (def.steps.some((step) => ancestorsOf(def.steps, step).includes(step))) report(['steps'], 'needs가 순환합니다')
 
     def.steps.forEach((step, i) => {
       const at = (...rest: (string | number)[]) => ['steps', i, ...rest]
-      const ancestors = ancestorsOf(step)
-      const before = [...ancestors].map((id) => byId.get(id)!)
-      const produces = (s: Step, file: string) => 'output' in s && s.output === file && file !== COMMIT_OUTPUT
+      const before = ancestorsOf(def.steps, step)
+      const ancestors = new Set(before.map((s) => s.id))
 
       for (const id of step.needs) if (!byId.has(id)) report(at('needs'), `없는 단계입니다: ${id}`)
 
@@ -172,7 +179,7 @@ export const workDefinitionSchema = z
 
       if (step.kind === 'approval') {
         step.show.forEach((item, j) => {
-          if (BUILTIN_SHOW.includes(item) || ancestors.has(item) || before.some((s) => produces(s, item))) return
+          if (BUILTIN_SHOW.includes(item) || showSource(def.steps, step, item)) return
           report(at('show', j), `앞 단계의 산출물이나 id가 아닙니다: ${item}`)
         })
       }
@@ -258,10 +265,9 @@ export function activationProblems(def: WorkDefinition): Problem[] {
     if (step.kind === 'check' && step.command !== undefined) report(`steps.${i}.command`, '프로젝트 명령')
     if (step.kind === 'approval') {
       if (step.by) report(`steps.${i}.by`, `${step.by} 승인`)
-      // 같은 이름의 단계나 산출물이 없으면 아직 보여 줄 내용이 없다.
+      // 선행 단계에 없는 것(diff, review)은 아직 보여 줄 내용이 없다.
       step.show.forEach((item, j) => {
-        const made = def.steps.some((s) => s.id === item || ('output' in s && s.output === item))
-        if (BUILTIN_SHOW.includes(item) && !made) report(`steps.${i}.show.${j}`, `show의 ${item}`)
+        if (!showSource(def.steps, step, item)) report(`steps.${i}.show.${j}`, `show의 ${item}`)
       })
     }
     if (step.kind === 'action' && step.action !== 'file.publish') report(`steps.${i}.action`, step.action)

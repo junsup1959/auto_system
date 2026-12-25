@@ -143,21 +143,36 @@ test('수정 요청은 onReject 단계로 되돌리고 의견을 지시에 넣�
   expect(shown()[0]!.sha256).toBe(sha('표를 넣은 보고서'))
 })
 
-test.each<[string, Verdict, string | undefined, string]>([
-  ['onReject가 없으면 수정 요청을 거부한다', 'changes', '고쳐', '수정 요청을 받지 않는'],
-  ['수정 요청에는 사유가 있어야 한다', 'changes', undefined, '사유'],
-  ['반려에는 사유가 있어야 한다', 'reject', '  \n ', '사유'],
-  ['사유는 10,000자까지다', 'reject', 'x'.repeat(10_001), '10000자'],
-  ['승인의 사유도 10,000자까지다', 'approve', 'x'.repeat(10_001), '10000자'],
-  ['모르는 판정은 받지 않는다', 'ok' as Verdict, '사유', '판정'],
-])('%s', async (_n, verdict, reason, message) => {
-  await waiting(work([DRAFT, confirm('show: [report.md]')]))
-  expect(() => decide(verdict, reason)).toThrow(message)
-  expect([states(), statuses()]).toEqual([['pending'], ['waiting_approval', 'waiting']])
-})
+type Bad = (ok: Decision) => unknown
+const set = (more: object): Bad => (ok) => ({ ...ok, ...more })
 
-test('없는 승인은 오류다', () => {
-  expect(() => h.engine.decide('없음', { verdict: 'approve', artifactHash: 'x', by: 'me', via: 'web' })).toThrow('승인이 없습니다')
+test.each<[string, Bad, string, unknown?]>([
+  ['onReject가 없으면 수정 요청을 거부한다', set({ verdict: 'changes', reason: '고쳐' }), '수정 요청을 받지 않는'],
+  ['수정 요청에는 사유가 있어야 한다', set({ verdict: 'changes' }), '사유'],
+  ['반려에는 사유가 있어야 한다', set({ verdict: 'reject', reason: '  \n ' }), '사유'],
+  ['사유는 10,000자까지다', set({ verdict: 'reject', reason: 'x'.repeat(10_001) }), '10000자'],
+  ['승인의 사유도 10,000자까지다', set({ reason: 'x'.repeat(10_001) }), '10000자'],
+  ['모르는 판정은 받지 않는다', set({ verdict: 'ok', reason: '사유' }), '판정'],
+  ['판정이 null이면 받지 않는다', () => null, '형식'],
+  ['판정이 없으면 받지 않는다', () => undefined, '형식'],
+  ['판정이 객체가 아니면 받지 않는다', () => 'approve', '형식'],
+  ['artifactHash가 없으면 받지 않는다', set({ artifactHash: undefined }), 'artifactHash'],
+  ['artifactHash가 빈 글자면 받지 않는다', set({ artifactHash: '  ' }), 'artifactHash'],
+  ['artifactHash가 글자가 아니면 받지 않는다', set({ artifactHash: 5 }), 'artifactHash'],
+  ['by가 없으면 받지 않는다', set({ by: undefined }), 'by'],
+  ['by가 빈 글자면 받지 않는다', set({ by: ' ' }), 'by'],
+  ['by가 글자가 아니면 받지 않는다', set({ by: 5 }), 'by'],
+  ['via가 없으면 받지 않는다', set({ via: undefined }), 'via'],
+  ['채팅으로는 승인하지 않는다', set({ via: 'chat' }), 'via'],
+  ['승인 id가 글자가 아니면 받지 않는다', (ok) => ok, '승인이 없습니다', 5],
+  ['승인 id가 없으면 받지 않는다', (ok) => ok, '승인이 없습니다', null],
+  ['승인 id가 객체면 받지 않는다', (ok) => ok, '승인이 없습니다', {}],
+])('%s', async (_n, bad, message, id) => {
+  await waiting(work([DRAFT, confirm('show: [report.md]')]))
+  const target = id === undefined ? last().id : id
+  expect(() => h.engine.decide(target as string, bad(decision('approve')) as Decision)).toThrow(message)
+  expect([states(), statuses()]).toEqual([['pending'], ['waiting_approval', 'waiting']])
+  expect(last().decided_by).toBeNull()
 })
 
 test.each<Verdict>(['approve', 'changes', 'reject'])('화면에 보인 것과 다른 해시의 %s는 적용하지 않고 새 승인을 만든다', async (verdict) => {
@@ -176,7 +191,7 @@ test.each([['바뀐', (p: string) => writeFileSync(p, '다른 글')], ['없어�
     await waiting()
     damage(shown()[0]!.path!)
     expect(decide('approve')).toEqual({ applied: false, state: 'invalidated' })
-    expect([states(), statuses(), shown()[0]!.damaged]).toEqual([['invalidated', 'pending'], ['waiting_approval', 'waiting'], true])
+    expect([states(), statuses(), shown()[0]!.damaged]).toEqual([['invalidated', 'pending'], ['waiting_approval', 'waiting'], expect.any(String)])
     // 손상된 채로는 몇 번을 눌러도 승인되지 않는다.
     expect(decide('approve').state).toBe('invalidated')
     expect(statuses()).toEqual(['waiting_approval', 'waiting'])
@@ -256,6 +271,93 @@ test.each(['diff', 'review'])('show의 %s는 켤 수 없고, 만나면 오류다
   h.startRun(workId)
   await expect(draft()).rejects.toThrow(UnsupportedStep)
   expect([approvals(), h.step('confirm'), h.run()]).toEqual([[], 'pending', 'running'])
+})
+
+test('뒤 단계의 id와 같은 diff, review는 보여 줄 내용이 아니다', async () => {
+  const yaml = work([
+    DRAFT, confirm('show: [report.md, review]'), 'id: review, kind: check, needs: [confirm], run: r.py',
+  ])
+  const { workId } = h.works.create(yaml, { 'scripts/r.py': '1' })
+  expect(h.works.activate(workId).map((p) => p.path)).toEqual(['steps.1.show.1'])
+
+  h.db.prepare('UPDATE works SET status = ?').run('active')
+  h.startRun(workId)
+  await expect(draft()).rejects.toThrow(UnsupportedStep)
+  expect([approvals(), h.step('confirm')]).toEqual([[], 'pending'])
+})
+
+test('show의 이름이 뒤 단계의 산출물과 같아도 앞 단계를 보여 준다', async () => {
+  h.start(work([
+    'id: v, kind: check, run: v.py', confirm('show: [v]', 'v'), 'id: late, kind: script, needs: [confirm], run: l.py, output: v',
+  ]))
+  await h.tick()
+  h.runner.finish(0, {}, { tail: '통과' })
+  await h.tick()
+  expect(shown()).toEqual([{ name: 'v', sha256: sha('{"exitCode":0,"outputTail":"통과","timedOut":false}') }])
+})
+
+test('성공하지 않은 단계는 보여 주지 않는다', async () => {
+  await waiting()
+  h.db.prepare("UPDATE steps SET status = 'failed' WHERE step_key = 'draft'").run()
+  expect(() => h.engine.decide(last().id, { ...decision('approve'), artifactHash: 'x' })).toThrow('성공하지 않은')
+  expect(states()).toEqual(['pending'])
+})
+
+test.each<[string, (p: string) => void, string]>([
+  ['바뀐', (p) => writeFileSync(p, '다른 글'), '사본의 내용이 바뀌었습니다'],
+  ['없어진', (p) => rmSync(p), '사본을 읽을 수 없습니다'],
+  ['읽을 수 없는', (p) => { rmSync(p); mkdirSync(p) }, '사본을 읽을 수 없습니다'],
+])('%s 사본은 그 이유를 이벤트와 표시에 남긴다', async (_n, damage, reason) => {
+  await waiting()
+  damage(shown()[0]!.path!)
+  expect(decide('approve').state).toBe('invalidated')
+  expect(h.events('approval.status').at(-1)).toMatchObject({ to: 'invalidated', reason })
+  expect(shown()[0]!.damaged).toBe(reason)
+})
+
+test('해시가 다른 것은 사본 손상과 다른 이유를 남긴다', async () => {
+  await waiting()
+  h.engine.decide(last().id, { ...decision('approve'), artifactHash: 'x' })
+  expect(h.events('approval.status').at(-1).reason).toBe('보여 준 해시와 다릅니다')
+})
+
+/** 앞 단계의 상태를 새 버전이 쓴 모르는 값으로 바꾸고 tick으로 만난다. */
+async function unknownStatus(key: string) {
+  await waiting()
+  h.db.prepare("UPDATE steps SET status = 'future' WHERE step_key = ?").run(key)
+  await h.tick()
+}
+
+test('승인을 기다리다 모르는 단계 상태를 만나면 확인으로 넘기고, 확정하면 새 승인을 만든다', async () => {
+  await unknownStatus('draft')
+  expect([h.run(), h.step('draft'), ...states()]).toEqual(['needs_check', 'needs_check', 'invalidated'])
+  expect(decide('approve')).toEqual({ applied: false, state: 'invalidated' })
+  await h.tick()
+  expect(states()).toEqual(['invalidated'])
+
+  h.engine.resolveStep(h.stepRow('draft').id, 'succeeded')
+  expect(h.run()).toBe('running')
+  await h.restart().tick()
+  await h.tick()
+  expect([...states(), ...statuses()]).toEqual(['invalidated', 'pending', 'waiting_approval', 'waiting'])
+  expect(decide('approve').applied).toBe(true)
+  await h.tick()
+  expect(h.runner.started).toHaveLength(1)
+})
+
+test('승인 단계의 상태를 모르면 실패로 확정할 수 있다', async () => {
+  await unknownStatus('confirm')
+  expect([...statuses(), ...states()]).toEqual(['needs_check', 'needs_check', 'invalidated'])
+  h.engine.resolveStep(h.stepRow('confirm').id, 'failed')
+  expect(h.run()).toBe('failed')
+})
+
+test('pending 승인 없이 waiting_approval이면 새 승인을 만든다', async () => {
+  await waiting()
+  h.db.prepare("UPDATE approvals SET state = 'future'").run()
+  await h.tick()
+  await h.tick()
+  expect([...states(), ...statuses()]).toEqual(['future', 'pending', 'waiting_approval', 'waiting'])
 })
 
 test('승인을 만든 뒤 다시 읽은 사본은 처음 보여 준 내용이다', async () => {
