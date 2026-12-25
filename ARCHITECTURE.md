@@ -240,6 +240,7 @@ name: 로그인 개선
 project: project-b
 type: development
 lifetime: once
+dataPolicy: external_ok
 workspace: { kind: git }         # 저장소 정보는 프로젝트 설정에서 가져옴
 steps:
   - { id: plan, kind: agent, goal: "변경 계획 작성", output: plan.md }
