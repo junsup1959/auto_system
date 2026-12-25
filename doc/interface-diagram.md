@@ -7,7 +7,7 @@
 
 ## 모듈 연결
 
-화살표는 부르거나 읽고 쓰는 방향이다.
+화살표는 부르거나 읽고 쓰는 방향이다. 모듈 사이의 화살표는 실제로 실행되는 import와 같다. 다만 `prepare`, `job`, `agent`에서 `works`로(버전 폴더 경로), `approval`에서 `artifacts/store.ts`로(사본 확인) 가는 화살표는 import가 아니라 엔진이 넘겨준 객체를 부르는 것이다. 타입만 가져오는 import는 그리지 않았다. `states.ts`와 `ports.ts`는 타입뿐이라 `transition.ts`와 두 인터페이스로 가는 선만 그렸다.
 
 ```mermaid
 flowchart TB
@@ -28,6 +28,7 @@ flowchart TB
     agent["steps/agent.ts<br/>agent 지시와 보고"]
     approval["steps/approval.ts, approvals/approvals.ts<br/>승인 만들기, 판정"]
     action["steps/action.ts, effects/publish.ts<br/>file.publish"]
+    handler["steps/handler.ts<br/>산출물 보관, 실패와 되돌리기, needs_check"]
     transition["engine/transition.ts<br/>상태를 바꾸는 유일한 통로"]
     db["db/<br/>lease.ts(writeTx), events.ts, migrate.ts, open.ts"]
     store["artifacts/store.ts<br/>ArtifactStore, resolveInside"]
@@ -49,27 +50,28 @@ flowchart TB
 
   host -.-> works
   host -.-> engine
-  works --> definition
-  engine --> definition
-  engine --> works
-  engine --> graphs
-  engine --> prepare
-  engine --> job
-  engine --> agent
-  engine --> approval
-  engine --> action
-  works & prepare & job & agent & approval & action --> transition
+  engine --> prepare & job & agent & approval & action
+  engine --> works & graphs & handler & transition & db & definition
+  job & agent & approval & action --> handler
+  job & agent & approval & action --> transition & db
+  handler --> graphs & store & transition & db
+  prepare --> store & transition & db
+  works --> store & transition & db & definition
+  action --> approval & definition
+  approval --> definition
+  store --> definition
   transition --> db
+  agent --> store
+  job & agent & prepare --> works
+  approval --> store
   db --> sqlite
   works --> versions
   prepare --> inputs
   prepare --> space
   prepare --> versions
   job & agent --> space
-  job & agent & approval --> store
-  works --> store
   store --> copies
-  action --> copies
+  action & agent --> copies
   action --> target
   transition --> states
 

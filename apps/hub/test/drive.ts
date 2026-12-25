@@ -19,11 +19,15 @@ export interface Scenario {
   idempotent?: false
   /** Hub가 꺼질 때 Runner도 함께 꺼져 작업과 결과를 잊는다. */
   runnerForgets?: boolean
+  /** needs_check를 사용자가 확정하는 결과. 없으면 실제로 일어난 대로 정한다. */
+  confirmAs?: 'succeeded' | 'failed'
   /** 이어받은 Hub도 첫 쓰기 직후에 한 번 더 꺼진다. */
   crashesAgain?: boolean
 }
 
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex')
+/** 스크립트를 실행하는 단계의 id */
+export const scriptOf = ({ command }: JobSpec): string => basename(command.at(-1)!).split(/[_.]/)[0]!
 const DONE = ['succeeded', 'failed', 'cancelled']
 const WRONG = '틀린 숫자'
 const FIXED = '고친 숫자'
@@ -43,7 +47,7 @@ export function weeklyReport(scenario: Scenario = {}) {
   mkdirSync(daily)
   writeFileSync(join(daily, '월요일.txt'), '일했다')
 
-  let yaml = replaced(WEEKLY, /triggers:\n.*\n/, 'triggers: []\n')
+  let yaml = replaced(WEEKLY, /triggers:\r?\n.*\r?\n/, 'triggers: []\n')
   yaml = replaced(yaml, '"C:/work/a/daily"', JSON.stringify(daily))
   yaml = replaced(yaml, '"C:/work/a/reports"', JSON.stringify(reports))
   if (scenario.wrongDraft === 'check') yaml = replaced(yaml, 'run: verify_numbers.py', 'run: verify_numbers.py, onFail: { retryStep: draft, max: 1 }')
@@ -85,7 +89,8 @@ export function weeklyReport(scenario: Scenario = {}) {
     expect(h.lateFiles(), '꺼진 Hub가 파일을 바꿨다').toEqual([])
     if (scenario.runnerForgets) for (const { jobId } of h.runner.started) h.runner.forget(jobId)
     h.takeOver()
-    if (scenario.crashesAgain && crashes++ === 0) h.crashAfterWrite(1)
+    crashes++
+    if (scenario.crashesAgain && crashes === 1) h.crashAfterWrite(1)
     return undefined
   }
 
@@ -138,13 +143,23 @@ export function weeklyReport(scenario: Scenario = {}) {
     return jobs.length > 0
   }
 
+  /** Runner가 작업을 잃지 않았을 때 시작하는 스크립트 전부. 실패로 확정한 단계는 시작하지 못한 것이다. */
+  function expectedScripts(): string[] {
+    const all = {
+      none: ['collect', 'verify', 'render'],
+      check: ['collect', 'verify', 'verify', 'render'],
+      changes: ['collect', 'verify', 'render', 'verify', 'render'],
+    }[scenario.wrongDraft ?? 'none']
+    return confirmed === 'failed' ? all.slice(0, all.indexOf(needsCheckAt!)) : all
+  }
+
   function execute(spec: JobSpec): { exitCode: number; outputs?: Record<string, string>; tail?: string } {
-    const script = basename(spec.command.at(-1)!)
-    if (script === 'collect.py') {
+    const script = scriptOf(spec)
+    if (script === 'collect') {
       return { exitCode: readdirSync(join(spec.env.HUB_IN!, 'logs')).length === 1 ? 0 : 1 }
     }
     const draft = readFileSync(join(spec.env.HUB_OUT!, 'report.md'), 'utf8')
-    if (script === 'verify_numbers.py') {
+    if (script === 'verify') {
       return scenario.wrongDraft === 'check' && draft === WRONG ? { exitCode: 1, tail: '숫자가 맞지 않습니다' } : { exitCode: 0 }
     }
     return { exitCode: 0, outputs: { 'report.docx': `문서: ${draft}` } }
@@ -179,18 +194,21 @@ export function weeklyReport(scenario: Scenario = {}) {
     return worked
   }
 
-  /** 사용자가 실제로 일어난 일을 보고 정한다. 끝난 작업이면 성공, 시작하지 않은 작업이면 실패다. */
+  /** 사용자가 확정한다. 따로 정하지 않았으면 끝난 작업은 성공, 끝나지 않은 작업은 실패다. */
   async function confirm(): Promise<void> {
     const step = rows<{ id: string; step_key: string }>(`SELECT id, step_key FROM steps WHERE status = 'needs_check'`)[0]!
     needsCheckAt = step.step_key
-    confirmed = finished.has(step.id) ? 'succeeded' : 'failed'
+    confirmed = scenario.confirmAs ?? (finished.has(step.id) ? 'succeeded' : 'failed')
     // 만들지 않은 산출물은 성공으로 확정할 수 없다.
-    if (confirmed === 'failed' && step.step_key === 'render') expect(() => h.engine.resolveStep(step.id, 'succeeded')).toThrow('산출물이 없습니다')
+    if (!finished.has(step.id) && step.step_key === 'render') expect(() => h.engine.resolveStep(step.id, 'succeeded')).toThrow('산출물이 없습니다')
     await call(() => h.engine.resolveStep(step.id, confirmed!))
   }
 
   const w = {
     h, reports, received,
+    /** 실행 중인 스크립트를 끝까지 돌린다. */
+    runScripts,
+    get crashes() { return crashes },
     get confirmed() { return confirmed },
     get needsCheckAt() { return needsCheckAt },
     get resends() { return [...resends.values()].reduce((sum, n) => sum + n, 0) },
@@ -221,8 +239,10 @@ export function weeklyReport(scenario: Scenario = {}) {
       throw new Error(`실행이 멈췄습니다: ${h.run()} ${JSON.stringify(open)} ${JSON.stringify(rows('SELECT id, state FROM messages'))}`)
     },
 
-    /** 끝난 실행이 남긴 것을 모두 확인한다. 성공이든 실패든 지켜야 하는 것이다. */
-    async expectSettled(): Promise<void> {
+    /** 끝난 실행이 남긴 것을 모두 확인한다. 성공이든 실패든 지켜야 하는 것이다. started는 Runner가 실제로 시작해야 하는 스크립트다. */
+    async expectSettled(started = expectedScripts()): Promise<void> {
+      expect(h.runner.started.map(scriptOf), '실제로 시작한 스크립트').toEqual(started)
+
       // 끝난 뒤에는 할 일이 남지 않는다.
       const events = () => h.db.prepare('SELECT COUNT(*) FROM events').pluck().get()
       const before = events()
@@ -295,6 +315,8 @@ export interface CrashPoint {
   write: string
   savedFiles: number
   delivered: number
+  /** Hub가 꺼진 횟수 */
+  crashes: number
   /** 실행이 끝날 때까지 사용자가 다시 보낸 횟수 */
   resends: number
   needsCheckAt: string | undefined
@@ -327,7 +349,7 @@ export async function crashEverywhere(scenario: Scenario): Promise<CrashPoint[]>
     } catch (error) {
       failures.push(`n=${n} (${seen.write}): ${(error as Error).stack}`)
     }
-    return { ...seen, resends: w.resends, needsCheckAt: w.needsCheckAt, confirmed: w.confirmed }
+    return { ...seen, crashes: w.crashes, resends: w.resends, needsCheckAt: w.needsCheckAt, confirmed: w.confirmed }
   }
   const points = await Promise.all(Array.from({ length: writes }, (_, i) => using(scenario, (w) => crashAt(i + 1, w))))
   expect(failures).toEqual([])

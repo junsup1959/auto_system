@@ -286,8 +286,12 @@ export function setupHub(options: HubOptions = {}) {
     get died() { return signal.promise },
     /** 꺼지기 직전 쓰기가 남긴 마지막 이벤트 */
     get lastWrite() { return lastWrite },
-    /** 꺼진 뒤에 생기거나 바뀐 파일 */
-    lateFiles: () => files().filter((f) => !filesAtCrash.includes(f)),
+    /** 꺼진 뒤에 달라진 파일. +는 생기거나 바뀐 뒤, -는 지워지거나 바뀌기 전의 모습이다. */
+    lateFiles(): string[] {
+      const now = files()
+      const added = now.filter((f) => !filesAtCrash.includes(f)).map((f) => `+ ${f}`)
+      return [...added, ...filesAtCrash.filter((f) => !now.includes(f)).map((f) => `- ${f}`)]
+    },
     /** 다른 holder의 새 Hub가 이어받는다. 꺼진 Hub의 lease가 만료돼야 하므로 그만큼 시각을 옮긴다. */
     takeOver() {
       if (hub.process.alive) throw new Error('Hub가 아직 떠 있습니다')

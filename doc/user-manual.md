@@ -1,7 +1,7 @@
 # 사용 매뉴얼
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 개발 환경 설치와 테스트 실행을 적었다. 필요한 것에 Git을 더했다. 강제 종료 시험과 `apps/hub`의 패키지 설정을 더했다.
+변경 요약: 새 문서. 개발 환경 설치와 테스트 실행을 적었다. 필요한 것에 Git을 더했다. 강제 종료 시험, `apps/hub`의 패키지 설정, `.gitattributes`를 더했다.
 
 아직 실행할 수 있는 프로그램은 없다. 여기에는 개발 환경만 적는다.
 
@@ -61,4 +61,5 @@ pnpm install     # 저장소 루트에서
 | `skipLibCheck: true` | `false`로 바꾼다 | 의존성의 `.d.ts`까지 검사하지 않아 검사 시간을 줄이고 외부 타입 충돌에 막히지 않음. 끄면 느려지고 의존성 타입 오류로 실패할 수 있다. 부작용: 선언 파일의 오류를 놓칠 수 있다 | https://www.typescriptlang.org/tsconfig/skipLibCheck.html | 선언 파일의 타입 검사를 건너뛴다. 시간을 아끼는 대신 타입 정확도가 낮아진다 |
 | `types: ["node"]` | 줄을 지우면 기본값(`[]`) | Node.js 전역 타입(`process` 등)을 씀. 지우면 7.x 기본값이 빈 목록이라 `node` 전역이 타입 오류가 된다. 부작용: 다른 `@types` 전역은 목록에 더해야 한다 | https://www.typescriptlang.org/tsconfig/types.html | 6.0부터 `types`의 기본값은 `[]`이고, 적으면 그 패키지만 전역에 포함한다 |
 | `packages/protocol`과 `apps/hub`의 tsconfig.json `extends`, `include: ["src", "test"]` | 파일을 지운다 | 공통 설정을 이어받고 원본과 테스트를 검사함. 지우면 `typecheck`가 설정을 찾지 못한다. 부작용: 두 폴더 밖의 파일은 검사하지 않는다(다른 파일이 가져오는 것은 제외) | https://www.typescriptlang.org/tsconfig/extends.html , https://www.typescriptlang.org/tsconfig/#include | `extends`는 다른 설정 파일을 먼저 읽고 덮어쓴다. `include`는 `tsconfig.json` 위치를 기준으로 검사할 파일 패턴을 정한다 |
+| `.gitattributes`의 `* text=auto eol=lf` | 파일을 지운다. 그 뒤 새로 꺼내는 파일은 PC의 `core.autocrlf`를 따른다 | 저장소의 글자 파일을 어느 PC에서나 LF로 꺼냄. 없으면 `core.autocrlf=true`인 PC에서 CRLF로 꺼내져 예시 파일을 글자로 비교하는 테스트가 실패한다. 부작용: CRLF가 필요한 파일이 생기면 따로 적어야 한다. 이미 꺼낸 파일의 줄 끝은 다시 꺼낼 때까지 그대로다 | https://git-scm.com/docs/gitattributes#_text , https://git-scm.com/docs/gitattributes#_eol | `text=auto`면 Git이 글자 파일인지 판단해 저장소에는 LF로 넣는다. `eol=lf`면 꺼낼 때 작업 폴더에도 LF를 쓰며, `core.autocrlf`보다 우선한다 |
 | `vitest.config.ts`의 `include: {apps,packages}/*/test/**/*.test.ts` | 파일을 지운다 | `phase0/`를 제외함. 지우면 Vitest 기본 패턴으로 저장소 전체에서 테스트를 찾는다. 부작용: `test/` 밖의 테스트 파일은 실행되지 않는다 | https://vitest.dev/config/include | 테스트 파일로 볼 경로 패턴을 정한다 |

@@ -1,5 +1,6 @@
-import { readdirSync } from 'node:fs'
+import { readdirSync, rmSync, writeFileSync } from 'node:fs'
 import type * as Fs from 'node:fs/promises'
+import { join } from 'node:path'
 import { afterEach, expect, test, vi } from 'vitest'
 import { crashEverywhere, MATRIX_LIMIT, using, type Weekly } from './drive.ts'
 
@@ -31,8 +32,23 @@ test('어느 쓰기 직후에 꺼져도 끝까지 가고 파일은 하나다', a
 }, MATRIX_LIMIT)
 
 test('이어받은 Hub가 첫 쓰기 직후에 또 꺼져도 끝까지 간다', async () => {
-  await crashEverywhere({ crashesAgain: true })
+  const crashes = (await crashEverywhere({ crashesAgain: true })).map((p) => p.crashes)
+  // 마지막 쓰기(실행 succeeded, n=19) 뒤에는 쓸 것이 없어 한 번만 꺼진다.
+  expect(crashes).toHaveLength(19)
+  expect(crashes).toEqual([...Array.from({ length: 18 }, () => 2), 1])
 }, MATRIX_LIMIT)
+
+test('꺼진 뒤에 지우거나 만들거나 바꾼 파일을 알아챈다', async () => {
+  await using({}, async ({ h }) => {
+    for (const name of ['지울 것', '바꿀 것']) writeFileSync(join(h.tmp, name), '1')
+    h.crash()
+    expect(h.lateFiles()).toEqual([])
+    rmSync(join(h.tmp, '지울 것'))
+    writeFileSync(join(h.tmp, '바꿀 것'), '22')
+    writeFileSync(join(h.tmp, '새것'), '1')
+    expect(h.lateFiles().map((f) => f.split(' ').slice(0, 3).join(' ')).sort()).toEqual(['+ 바꿀 것', '+ 새것 1', '- 바꿀 것', '- 지울 것'])
+  })
+})
 
 const never = () => new Promise<never>(() => {})
 
