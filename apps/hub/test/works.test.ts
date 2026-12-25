@@ -1,20 +1,17 @@
-import { execFileSync } from 'node:child_process'
 import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { ArtifactStore } from '../src/artifacts/store.ts'
+import type { ArtifactStore } from '../src/artifacts/store.ts'
 import { eventsAfter } from '../src/db/events.ts'
 import { acquireLease, type Ctx, writeTx } from '../src/db/lease.ts'
-import { migrate } from '../src/db/migrate.ts'
-import { type Db, openDb } from '../src/db/open.ts'
-import { InvalidDefinition, VersionConflict, type WorkFiles, Works } from '../src/works/works.ts'
-import { FakeClock } from './fakes.ts'
+import type { Db } from '../src/db/open.ts'
+import { InvalidDefinition, VersionConflict, type WorkFiles, type Works } from '../src/works/works.ts'
+import { type Def, files, forceStored, id, setup, yaml } from './works-fixtures.ts'
 
-// 삭제 실패를 흉내 낸다. 이 경로를 지울 때만 오류를 낸다.
-const broken = vi.hoisted(() => ({ path: '' }))
+// 삭제와 쓰기 실패를 흉내 낸다. 지정한 경로에서만 오류를 낸다.
+const broken = vi.hoisted(() => ({ path: '', write: '' }))
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>()
   return {
@@ -23,70 +20,38 @@ vi.mock('node:fs', async (original) => {
       if (path === broken.path) throw new Error('EBUSY')
       fs.rmSync(path, options)
     },
+    writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
+      if (args[0] === broken.write) throw new Error('ENOSPC')
+      fs.writeFileSync(...args)
+    },
   }
 })
 
-const id = 'report'
+let env: ReturnType<typeof setup>
 let tmp: string
 let db: Db
 let ctx: Ctx
 let store: ArtifactStore
-let dirs: { works: string; versions: string; workspaces: string }
+let dirs: ReturnType<typeof setup>['dirs']
 let works: Works
+/** git 대신 커밋 요청만 기록한다. 실제 git은 works-git.test.ts에서 확인한다. */
+let commits: { message: string; exclude: string[] }[]
 
 beforeEach(() => {
-  tmp = mkdtempSync(join(tmpdir(), 'hub 업무 '))
-  db = openDb(join(tmp, 'hub.db'))
-  migrate(db)
-  const clock = new FakeClock(1000)
-  ctx = { db, clock, lease: acquireLease(db, 'a', 60_000, 0)! }
-  dirs = { works: join(tmp, 'works'), versions: join(tmp, 'versions'), workspaces: join(tmp, 'workspaces') }
-  store = new ArtifactStore(join(tmp, 'artifacts'))
-  works = new Works(ctx, dirs, store)
+  commits = []
+  env = setup((_, message, exclude) => void commits.push({ message, exclude }))
+  ;({ tmp, db, ctx, store, dirs, works } = env)
 })
 afterEach(() => {
   broken.path = ''
-  db.close()
-  rmSync(tmp, { recursive: true, force: true })
+  broken.write = ''
+  env.close()
 })
-
-interface Def {
-  id?: string
-  name?: string
-  type?: string
-  dataPolicy?: string
-  triggers?: string
-  run?: string
-  target?: string
-  show?: string
-}
-
-const yaml = (d: Def = {}) => `# 주석도 그대로 남는다
-id: ${d.id ?? id}
-name: ${d.name ?? '주간 보고서'}
-project: p
-type: ${d.type ?? 'document'}
-lifetime: recurring
-dataPolicy: ${d.dataPolicy ?? 'external_ok'}
-triggers: ${d.triggers ?? '[]'}
-steps:
-  - { id: collect, kind: script, run: ${d.run ?? 'collect.py'}, output: report.md }
-  - { id: confirm, kind: approval, needs: [collect], show: [${d.show ?? 'report.md'}] }
-  - { id: publish, kind: action, needs: [confirm], action: file.publish, artifact: report.md, target: reports }
-targets:
-  reports: { kind: folder, path: "${d.target ?? 'C:/work/reports'}" }
-`
-const files: WorkFiles = {
-  'instructions.md': '지침',
-  'scripts/collect.py': 'print(1)\n',
-  'templates/양식 1.md': '# 양식',
-}
 
 const work = () => db.prepare('SELECT * FROM works WHERE id = ?').get(id) as Record<string, unknown>
 const status = () => work().status
 const count = (sql: string) => db.prepare(sql).pluck().get() as number
 const eventTypes = () => eventsAfter(db, 0).map((e) => e.type)
-const git = (...args: string[]) => execFileSync('git', args, { cwd: dirs.works, encoding: 'utf8' }).trim()
 const create = (d: Def = {}, f = files) => works.create(yaml(d), f)
 
 function addRun(workId: string, runId: string, state: string, sha256?: string) {
@@ -108,7 +73,7 @@ function artifact(content: string) {
   return store.put(join(tmp, 'out')).sha256
 }
 
-test('만들면 초안이 되고 버전 폴더와 업무 폴더에 그대로 저장해 커밋한다', () => {
+test('만들면 초안이 되고 버전 폴더와 업무 폴더에 그대로 저장해 커밋을 요청한다', () => {
   expect(create()).toEqual({ workId: id, version: 1 })
   expect(work()).toMatchObject({ status: 'draft', current_version: 1, data_policy: 'external_ok', automation_level: 'L2' })
   for (const dir of [works.versionDir(id, 1), join(dirs.works, id)]) {
@@ -116,8 +81,7 @@ test('만들면 초안이 되고 버전 폴더와 업무 폴더에 그대로 저
     expect(readFileSync(join(dir, 'templates', '양식 1.md'), 'utf8')).toBe('# 양식')
   }
   expect(works.versionDir(id, 1)).toBe(join(dirs.versions, id, '1'))
-  expect(git('status', '--porcelain')).toBe('')
-  expect(git('log', '--format=%an <%ae>')).toBe('hub <hub@localhost>')
+  expect(commits).toEqual([{ message: `work: ${id} v1`, exclude: [] }])
   expect(eventTypes()).toContain('works.created')
 })
 
@@ -130,6 +94,13 @@ test.each([
   ['.git 폴더', yaml(), { 'scripts/.git/config': 'x' }],
   ['대소문자만 다른 파일', yaml(), { 'scripts/a.py': '1', 'scripts/A.py': '2' }],
   ['장치 이름인 업무 ID', yaml({ id: 'nul' }), files],
+  ['파일이면서 폴더인 이름', yaml(), { 'scripts/a': '1', 'scripts/a/b': '2' }],
+  ['폴더와 파일 순서가 반대인 이름', yaml(), { 'scripts/a/b': '2', 'scripts/a': '1' }],
+  ['대소문자만 다른 파일과 폴더', yaml(), { 'scripts/A': '1', 'scripts/a/b': '2' }],
+  ['대소문자만 다른 폴더', yaml(), { 'scripts/A/x': '1', 'scripts/a/y': '2' }],
+  ['UTF-8로 남길 수 없는 내용', yaml(), { 'scripts/a': '\ud800' }],
+  ['UTF-8로 남길 수 없는 파일 이름', yaml(), { 'scripts/\udc00': '1' }],
+  ['UTF-8로 남길 수 없는 정의', yaml({ name: '\ud800' }), files],
 ])('%s은 저장하지 않는다', (_, text, f) => {
   let error: unknown
   try {
@@ -167,7 +138,6 @@ test('저장하면 새 버전이 되고 이전 버전은 그대로이며, 뺀 �
   expect(readFileSync(join(works.versionDir(id, 1), 'scripts', 'collect.py'), 'utf8')).toBe('print(1)\n')
   expect(existsSync(join(works.versionDir(id, 2), 'instructions.md'))).toBe(false)
   expect(existsSync(join(dirs.works, id, 'instructions.md'))).toBe(false)
-  expect(git('status', '--porcelain')).toBe('')
 })
 
 test('DB에 없는 다음 버전 폴더가 남아 있으면 바꾼다', () => {
@@ -262,14 +232,107 @@ test('검증을 통과하면 활성화하고, 일시정지와 재개, 보관과 
 test.each(['paused', 'archived'] as const)('%s 업무를 다시 켤 때도 검증한다', (from) => {
   create()
   works.activate(id)
-  works.setStatus(id, 'paused')
-  if (from === 'paused') works.update(id, 1, yaml({ run: 'missing.py' }), files)
-  else {
-    works.update(id, 1, yaml({ run: 'missing.py' }), files)
-    works.setStatus(id, 'archived')
-  }
+  works.setStatus(id, from)
+  forceStored(env, yaml({ triggers: '[{ kind: webhook }]' }))
   expect(() => works.setStatus(id, 'active')).toThrow(InvalidDefinition)
+  expect(works.activate(id)).toMatchObject([{ path: 'triggers.0' }])
   expect(status()).toBe(from)
+})
+
+test.each(['active', 'paused'] as const)('%s 업무는 실행할 수 없는 정의로 고치거나 되돌릴 수 없다', (state) => {
+  create({ run: 'missing.py' }) // 초안은 검사 없이 저장한다
+  works.update(id, 1, yaml(), files)
+  works.activate(id)
+  if (state === 'paused') works.setStatus(id, 'paused')
+  const bad = [
+    () => works.update(id, 2, yaml({ run: 'missing.py' }), files),
+    () => works.update(id, 2, yaml({ triggers: '[{ kind: webhook }]' }), files),
+    () => works.revert(id, 1, 2),
+  ]
+  for (const call of bad) expect(call).toThrow(InvalidDefinition)
+  expect(work()).toMatchObject({ status: state, current_version: 2 })
+  expect(existsSync(join(dirs.versions, id, '3'))).toBe(false)
+  expect(count('SELECT COUNT(*) FROM work_versions')).toBe(2)
+  expect(works.update(id, 2, yaml({ run: 'COLLECT.py' }), files)).toBe(3)
+})
+
+test.each<[string, Def, Def]>([
+  ['이전', { workspace: true }, { project: 'q' }],
+  ['새', {}, { project: 'q', workspace: true }],
+])('%s 정의가 git 작업 공간을 쓰면 프로젝트를 바꿀 수 없다', (_, before, after) => {
+  create(before)
+  let error: unknown
+  try {
+    works.update(id, 1, yaml(after), files)
+  } catch (e) {
+    error = e
+  }
+  expect((error as InvalidDefinition).problems).toMatchObject([{ path: 'project' }])
+  expect(work()).toMatchObject({ project_id: 'p', current_version: 1 })
+})
+
+test('git 작업 공간이 아니면 프로젝트를 바꾸고, 버전 폴더가 없어도 git 업무는 막는다', () => {
+  create()
+  works.update(id, 1, yaml({ project: 'q' }), files)
+  expect(work().project_id).toBe('q')
+  works.update(id, 2, yaml({ project: 'q', workspace: true }), files)
+  rmSync(works.versionDir(id, 3), { recursive: true })
+  expect(() => works.update(id, 3, yaml({ project: 'p' }), files)).toThrow(InvalidDefinition)
+})
+
+test.each<[string, () => void]>([
+  ['바뀌었으면', () => writeFileSync(join(works.versionDir(id, 1), 'scripts', 'collect.py'), 'evil')],
+  ['없으면', () => rmSync(works.versionDir(id, 1), { recursive: true })],
+  ['검증을 통과하지 않으면', () => forceStored(env, 'id: x')],
+])('이전 버전 폴더가 %s 바뀐 것으로 보고 L2로 되돌려 저장한다', (_, damage) => {
+  create()
+  db.exec("UPDATE works SET automation_level = 'L3'")
+  damage()
+  expect(works.update(id, 1, yaml(), files)).toBe(2)
+  expect(work().automation_level).toBe('L2')
+  expect(readFileSync(join(works.versionDir(id, 2), 'scripts', 'collect.py'), 'utf8')).toBe('print(1)\n')
+})
+
+test('versions/<id>가 junction이면 저장하지 않고 대상 폴더를 건드리지 않는다', () => {
+  create()
+  const outside = join(tmp, 'outside')
+  mkdirSync(join(outside, '2'), { recursive: true })
+  writeFileSync(join(outside, '2', 'keep'), 'x')
+  rmSync(join(dirs.versions, id), { recursive: true })
+  symlinkSync(outside, join(dirs.versions, id), 'junction')
+  expect(() => works.update(id, 1, yaml(), files)).toThrow(/링크/)
+  expect(readdirSync(outside)).toEqual(['2'])
+  expect(readFileSync(join(outside, '2', 'keep'), 'utf8')).toBe('x')
+  expect(work().current_version).toBe(1)
+})
+
+test('업무 폴더를 쓰다 실패하면 원인을 남기고 커밋에서 빼며, 다음 저장 때 다시 쓴다', () => {
+  create()
+  const script = join(dirs.works, id, 'scripts', 'collect.py')
+  broken.write = script
+  expect(works.update(id, 1, yaml({ name: '둘' }), files)).toBe(2)
+
+  const failed = eventsAfter(db, 0).filter((e) => e.type === 'works.copy_failed')
+  expect(failed).toMatchObject([{ work_id: id }])
+  expect(failed[0]!.payload).toContain('ENOSPC')
+  expect(eventTypes()).not.toContain('works.git_failed')
+  expect(existsSync(script)).toBe(false)
+  expect(commits.at(-1)!.exclude).toEqual([id])
+
+  broken.write = ''
+  create({ id: 'other' })
+  expect(readFileSync(script, 'utf8')).toBe('print(1)\n')
+  expect(readFileSync(join(dirs.works, id, 'work.yaml'), 'utf8')).toBe(yaml({ name: '둘' }))
+  expect(commits.at(-1)).toEqual({ message: 'work: other v1', exclude: [] })
+})
+
+test('저장하다 꺼져서 옛 내용이 남은 업무 폴더는 다음 저장 때 다시 쓴다', () => {
+  create()
+  writeFileSync(join(dirs.works, id, 'work.yaml'), '일부만')
+  writeFileSync(join(dirs.works, id, 'extra'), 'x')
+  create({ id: 'other' })
+  expect(readFileSync(join(dirs.works, id, 'work.yaml'), 'utf8')).toBe(yaml())
+  expect(existsSync(join(dirs.works, id, 'extra'))).toBe(false)
 })
 
 test('휴지통에서 복원한 초안은 검증 없이 활성화되지 않는다', () => {
@@ -317,11 +380,14 @@ test('삭제하면 업무 토큰을 바로 폐기한다', () => {
   expect(count('SELECT COUNT(*) FROM work_tokens WHERE revoked_at IS NULL')).toBe(0)
 })
 
-test('영구 삭제해도 외부 반영과 이벤트 기록은 남고 내용과 파일은 지운다', () => {
+test('영구 삭제해도 외부 반영, 승인, 이벤트 기록은 남고 내용과 파일은 지운다', () => {
   create()
   const sha = artifact('산출물')
   addRun(id, 'r', 'succeeded', sha)
   db.exec(`
+    UPDATE runs SET request = '요청 내용';
+    UPDATE steps SET result = '결과 내용', feedback = '의견 내용';
+    INSERT INTO approvals (id, work_id, kind, payload, state, reason) VALUES ('p', '${id}', 'step', '승인 내용', 'approved', '사유');
     INSERT INTO effects (key, run_id, action, target, state) VALUES ('k', 'r', 'file.publish', 'reports', 'done');
     INSERT INTO messages (id, work_id, direction, body, state) VALUES ('m', '${id}', 'out', '대화', 'done');
   `)
@@ -338,11 +404,13 @@ test('영구 삭제해도 외부 반영과 이벤트 기록은 남고 내용과 
   expect(work().purged_at).toBe(1000)
   expect(db.prepare('SELECT definition FROM work_versions').pluck().all()).toEqual([''])
   expect(db.prepare('SELECT body FROM messages').pluck().all()).toEqual([''])
+  expect(db.prepare('SELECT request FROM runs').pluck().all()).toEqual([null])
+  expect(db.prepare('SELECT result, feedback FROM steps').all()).toEqual([{ result: null, feedback: null }])
+  expect(db.prepare('SELECT payload, reason FROM approvals').all()).toEqual([{ payload: '승인 내용', reason: '사유' }])
   expect(db.prepare('SELECT path, sha256 FROM artifacts').all()).toEqual([{ path: '', sha256: sha }])
   for (const dir of [dirs.versions, dirs.works, dirs.workspaces]) expect(existsSync(join(dir, id))).toBe(false)
   expect(store.verify(sha)).toBe(false)
-  expect(git('status', '--porcelain')).toBe('')
-  expect(git('ls-files')).toBe('')
+  expect(commits.at(-1)).toEqual({ message: `work: ${id} 삭제`, exclude: [] })
 })
 
 test('다른 업무가 같은 산출물을 쓰면 남기고, 그 업무도 영구 삭제하면 지운다', () => {
@@ -414,24 +482,17 @@ test('영구 삭제는 junction을 따라 폴더 밖을 지우지 않는다', ()
   for (const dir of [dirs.versions, dirs.works, dirs.workspaces]) expect(existsSync(join(dir, id))).toBe(false)
 })
 
-test('git 커밋에 실패해도 저장하고, 다음 저장 때 함께 커밋한다', () => {
+test.each(['versions', 'works', 'workspaces'] as const)('%s/<id>가 junction이어도 링크만 지운다', (root) => {
   create()
-  writeFileSync(join(dirs.works, '.git', 'index.lock'), '')
-  expect(works.update(id, 1, yaml({ name: '둘' }), files)).toBe(2)
-  expect(work().current_version).toBe(2)
-  expect(eventTypes()).toContain('works.git_failed')
-  rmSync(join(dirs.works, '.git', 'index.lock'))
-  create({ id: 'other' })
-  expect(git('status', '--porcelain')).toBe('')
-  expect(git('show', `HEAD:${id}/work.yaml`)).toContain('name: 둘')
-})
-
-test('works 저장소의 hook은 실행하지 않는다', () => {
-  create()
-  writeFileSync(join(dirs.works, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
-  works.update(id, 1, yaml({ name: '둘' }), files)
-  expect(eventTypes()).not.toContain('works.git_failed')
-  expect(git('show', `HEAD:${id}/work.yaml`)).toContain('name: 둘')
+  const outside = mkdtempSync(join(tmp, 'outside-'))
+  writeFileSync(join(outside, 'keep'), 'x')
+  rmSync(join(dirs[root], id), { recursive: true, force: true })
+  mkdirSync(dirs[root], { recursive: true })
+  symlinkSync(outside, join(dirs[root], id), 'junction')
+  trash()
+  works.purge(id)
+  expect(existsSync(join(dirs[root], id))).toBe(false)
+  expect(readFileSync(join(outside, 'keep'), 'utf8')).toBe('x')
 })
 
 test('lease를 잃으면 아무것도 저장하지 않는다', () => {

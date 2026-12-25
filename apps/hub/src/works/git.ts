@@ -13,8 +13,8 @@ const CONFIG = [
   'commit.gpgsign=false',
 ].flatMap((value) => ['-c', value])
 
-/** dir의 모든 변경을 커밋한다. 저장소가 아니면 만든다. */
-export function commitAll(dir: string, message: string): void {
+/** dir의 변경을 exclude의 폴더만 빼고 커밋한다. 저장소가 아니면 만든다. */
+export function commitAll(dir: string, message: string, exclude: string[]): void {
   mkdirSync(dir, { recursive: true })
   // GIT_DIR 같은 환경 변수가 있으면 다른 저장소에 커밋할 수 있다.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')))
@@ -30,6 +30,6 @@ export function commitAll(dir: string, message: string): void {
   if (!existsSync(join(dir, '.git'))) git('init', '--quiet')
   // 위치를 지정해야 .git이 망가졌을 때 상위 저장소를 건드리지 않는다.
   const inRepo = (...args: string[]) => git('--git-dir=.git', '--work-tree=.', ...args)
-  inRepo('add', '--all')
-  if (inRepo('status', '--porcelain') !== '') inRepo('commit', '--quiet', '-m', message)
+  inRepo('add', '--all', '--', '.', ...exclude.map((path) => `:(exclude)${path}`))
+  if (inRepo('diff', '--cached', '--name-only') !== '') inRepo('commit', '--quiet', '-m', message)
 }

@@ -67,6 +67,10 @@
 - `action`의 `target`은 `targets`에 있어야 한다. `artifact`는 선행 단계가 만들고, 선행 승인 단계의 `show`에 있어야 한다.
 - `local_only` 업무에는 `agent`, `collab` 단계를 쓸 수 없다.
 
+### 저장한 정의 읽기 (`usesGitWorkspace`)
+
+`usesGitWorkspace(yaml)`은 저장해 둔 정의가 `workspace.kind: git`인지 돌려준다. 지금 버전의 검증을 통과하지 않아도 읽으며, 해석할 수 없으면 `true`다.
+
 ### 아직 실행할 수 없는 기능 (`activationProblems`)
 
 `manual` 이외의 트리거, `workspace`, `collab` 단계, `command`를 쓰는 `check` 단계, `by: mergePolicy` 승인, `file.publish` 이외의 `action`
@@ -113,7 +117,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 | 함수 | 결과와 오류 |
 |---|---|
-| `new Works(ctx, { works, versions, workspaces }, artifacts)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더 |
+| `new Works(ctx, { works, versions, workspaces }, artifacts, commit?)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더. `commit(dir, message, exclude)`은 커밋 단계이며 기본값은 git, 테스트가 바꿔 넣는다 |
 | `create(yaml, files)` | `{ workId, version: 1 }`. `InvalidDefinition`(`problems`), 쓴 적 있는 ID면 `Error` |
 | `update(workId, baseVersion, yaml, files)` | 새 버전 번호. `VersionConflict`, `InvalidDefinition` |
 | `revert(workId, version, baseVersion)` | 새 버전 번호. 없는 버전이거나 버전 폴더가 바뀌었으면 `Error` |
@@ -124,7 +128,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`, `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)` |
 | `resolveInside(base, rel)` | `base` 안의 절대 경로. 밖, 특수 이름, 밖을 가리키는 링크면 `Error` |
 
-`purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`)다.
+`purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`)다.
 
 ### 마이그레이션
 

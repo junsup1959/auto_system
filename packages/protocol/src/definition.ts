@@ -222,6 +222,18 @@ export function parseDefinition(
   return result.success && problems.length === 0 ? { ok: true, value: result.data } : { ok: false, problems }
 }
 
+/**
+ * 저장해 둔 정의가 git 작업 공간을 쓰는가. 지금 버전의 검증을 통과하지 않아도 읽는다.
+ * 해석할 수 없으면 쓴다고 본다.
+ */
+export function usesGitWorkspace(yamlText: string): boolean {
+  try {
+    return (YAML.parse(yamlText, { logLevel: 'error' }) as { workspace?: { kind?: unknown } } | null)?.workspace?.kind === 'git'
+  } catch {
+    return true
+  }
+}
+
 export function activationProblems(def: WorkDefinition): Problem[] {
   const problems: Problem[] = []
   const report = (path: string, feature: string) =>

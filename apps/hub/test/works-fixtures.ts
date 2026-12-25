@@ -1,0 +1,74 @@
+import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ArtifactStore } from '../src/artifacts/store.ts'
+import { acquireLease, type Ctx } from '../src/db/lease.ts'
+import { migrate } from '../src/db/migrate.ts'
+import { openDb } from '../src/db/open.ts'
+import { type WorkFiles, Works } from '../src/works/works.ts'
+import { FakeClock } from './fakes.ts'
+
+export const id = 'report'
+
+export interface Def {
+  id?: string
+  name?: string
+  project?: string
+  type?: string
+  dataPolicy?: string
+  triggers?: string
+  workspace?: boolean
+  run?: string
+  target?: string
+  show?: string
+}
+
+export const yaml = (d: Def = {}) => `# 주석도 그대로 남는다
+id: ${d.id ?? id}
+name: ${d.name ?? '주간 보고서'}
+project: ${d.project ?? 'p'}
+type: ${d.type ?? 'document'}
+lifetime: recurring
+dataPolicy: ${d.dataPolicy ?? 'external_ok'}
+triggers: ${d.triggers ?? '[]'}
+${d.workspace ? 'workspace: { kind: git }\n' : ''}steps:
+  - { id: collect, kind: script, run: ${d.run ?? 'collect.py'}, output: report.md }
+  - { id: confirm, kind: approval, needs: [collect], show: [${d.show ?? 'report.md'}] }
+  - { id: publish, kind: action, needs: [confirm], action: file.publish, artifact: report.md, target: reports }
+targets:
+  reports: { kind: folder, path: "${d.target ?? 'C:/work/reports'}" }
+`
+
+export const files: WorkFiles = {
+  'instructions.md': '지침',
+  'scripts/collect.py': 'print(1)\n',
+  'templates/양식 1.md': '# 양식',
+}
+
+export function setup(commit?: ConstructorParameters<typeof Works>[3]) {
+  const tmp = mkdtempSync(join(tmpdir(), 'hub 업무 '))
+  const db = openDb(join(tmp, 'hub.db'))
+  migrate(db)
+  const ctx: Ctx = { db, clock: new FakeClock(1000), lease: acquireLease(db, 'a', 60_000, 0)! }
+  const dirs = { works: join(tmp, 'works'), versions: join(tmp, 'versions'), workspaces: join(tmp, 'workspaces') }
+  const store = new ArtifactStore(join(tmp, 'artifacts'))
+  const works = new Works(ctx, dirs, store, commit)
+  const close = () => {
+    db.close()
+    rmSync(tmp, { recursive: true, force: true })
+  }
+  return { tmp, db, ctx, dirs, store, works, close }
+}
+
+/**
+ * update를 거치지 않고 현재 버전의 정의를 바꾼다.
+ * 새 버전의 Hub가 저장한 뒤 되돌린 상황처럼, 저장 때의 검사를 통과하지 않은 내용을 만든다.
+ */
+export function forceStored(env: ReturnType<typeof setup>, text: string, stored: WorkFiles = files): void {
+  const version = env.db.prepare('SELECT current_version FROM works WHERE id = ?').pluck().get(id) as number
+  writeFileSync(join(env.works.versionDir(id, version), 'work.yaml'), text)
+  const entries = Object.entries(stored).sort(([a], [b]) => (a < b ? -1 : 1))
+  const hash = createHash('sha256').update(JSON.stringify([text, entries])).digest('hex')
+  env.db.prepare('UPDATE work_versions SET files_hash = ? WHERE work_id = ? AND version = ?').run(hash, id, version)
+}

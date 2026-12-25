@@ -1,7 +1,7 @@
 # 기능 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 관리와 산출물 사본을 적었다.
+변경 요약: 새 문서. 업무 관리와 산출물 사본을 적었다. 활성 업무 수정 검사, git 업무의 프로젝트 고정, 영구 삭제 범위, 업무 폴더 다시 쓰기를 더했다.
 
 지금은 `apps/hub`의 라이브러리 함수만 있고 이를 부르는 화면과 API는 없다. 호출하는 쪽이 사용자인지 확인하는 권한 검사도 아직 없다.
 
@@ -25,12 +25,18 @@
 - 고칠 때 업무 ID를 바꾼 경우, 보관하거나 휴지통에 있는 업무
 - 바탕 버전이 현재 버전이 아닌 경우: `VersionConflict`
 - 되돌릴 버전 폴더의 내용이 저장한 뒤 바뀐 경우
+- `active`, `paused` 업무를 고치거나 되돌린 결과가 아래 "활성화"의 검사를 통과하지 못하는 경우: `InvalidDefinition`. 초안은 검사 없이 저장한다
+- 이전 정의나 새 정의가 `workspace.kind: git`인데 `project`를 바꾼 경우: `InvalidDefinition`(`project`)
+- 파일 이름이 다른 파일의 폴더 이름이거나 대소문자만 다른 폴더 이름이 있는 경우, UTF-8로 저장할 수 없는 글자(짝 없는 서로게이트)가 있는 경우: `InvalidDefinition`
+- `data/versions/<workId>`가 링크나 junction인 경우
 
 저장할 때 함께 바뀌는 값:
 
 - 단계(승인 규칙 포함), 대상, `scripts/`의 내용이 바뀌면 `automation_level`을 `L2`로 되돌린다. 이름, 트리거, 지침, 양식만 바꾸면 그대로다.
 - `type`이나 `dataPolicy`가 바뀌면 `restart_required`를 켠다. 이 값을 끄는 기능은 아직 없다.
-- 이미 `active`, `paused`인 업무를 고칠 때는 활성화 검사를 하지 않는다. 다시 `active`로 바꿀 때 검사한다.
+- 이전 버전 폴더가 없거나 바뀌었거나 검증을 통과하지 않으면 바뀐 것으로 보고 `L2`로 되돌린 뒤 저장한다.
+
+`works/<workId>/`는 버전 폴더의 사본이다. 저장이나 영구 삭제 때마다 영구 삭제하지 않은 모든 업무의 폴더를 현재 버전과 비교해 다르면 다시 쓴 뒤 커밋한다. 쓰지 못한 업무는 `works.copy_failed`를 남기고 그 업무 폴더만 커밋에서 뺀다. git 커밋 실패는 `works.git_failed`다.
 
 ### 상태 변경
 
@@ -41,7 +47,7 @@
 | 보관 | `succeeded`, `failed`, `cancelled`가 아닌 실행이 있으면 거부한다 |
 | 휴지통 | 초안이나 보관에서만. 같은 트랜잭션에서 업무 토큰을 모두 폐기한다 |
 | 복원 | 지우기 전 상태(`draft` 또는 `archived`)로 돌아간다. 검증 없이 활성화되지 않는다 |
-| 영구 삭제 | 휴지통에서만. 순서는 [process-spec.md](process-spec.md) 참고 |
+| 영구 삭제 | 휴지통에서만. 저장한 정의, 메시지 본문, 산출물 경로와 파일, 실행 요청, 단계 결과와 의견을 지운다. 승인 기록(`approvals`), 이벤트, 외부 반영 기록은 감사 기록으로 남기므로 그 안의 내용은 남는다. `works/`의 git 이력에도 남는다. 순서는 [process-spec.md](process-spec.md) 참고 |
 
 영구 삭제한 업무는 다시 영구 삭제(남은 파일 정리) 말고는 모든 기능이 거부한다.
 
@@ -64,6 +70,7 @@
 | `core.hooksPath=/dev/null` | PC에 설정한 hook이 Hub의 커밋에서 실행되지 않게 한다. 직접 시험: Git for Windows 2.54.0에서 저장소의 `pre-commit`이 실행되지 않았다(`apps/hub/test/works.test.ts`) | https://git-scm.com/docs/git-config#Documentation/git-config.txt-corehooksPath | hook을 `$GIT_DIR/hooks` 대신 지정한 경로에서 찾는다 |
 | `core.excludesFile=/dev/null` | 전역 무시 목록(`*.log` 등) 때문에 업무 파일이 커밋에서 빠지지 않게 한다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreexcludesFile | 추적하지 않을 경로 패턴 파일을 정하며, 기본값은 사용자 폴더의 `git/ignore`다 |
 | `core.autocrlf=false` | 저장한 줄 끝을 바꾸지 않는다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreautocrlf | `true`면 작업 폴더는 CRLF, 저장소는 LF가 된다 |
+| `git add --all -- . :(exclude)<workId>`, `git diff --cached --name-only` | 다 쓰지 못한 업무 폴더를 커밋에서 빼고, 올린 것이 있을 때만 커밋한다. 없으면 일부만 쓴 파일이 커밋된다 | https://git-scm.com/docs/gitglossary#Documentation/gitglossary.txt-pathspec | `exclude`(`!`, `^`) 지정자에 걸리는 경로는 대상에서 빠진다 |
 | `core.longpaths=true` | 260자를 넘는 경로의 파일도 커밋한다. Git for Windows에만 있는 설정이다 | https://github.com/git-for-windows/git/blob/main/Documentation/config/core.adoc | Git for Windows의 내장 명령에서 긴 경로를 켠다. 기본값은 꺼짐이며 다른 도구는 긴 경로를 못 다룰 수 있다 |
 | `commit.gpgsign=false` | 전역에서 서명을 켠 PC에서 암호 입력을 기다리거나 실패하지 않게 한다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-commitgpgSign | 모든 커밋에 GPG 서명을 할지 정한다 |
 | `--git-dir=.git --work-tree=.`, `GIT_`로 시작하는 환경 변수 제거 (자체 결정) | `.git`이 망가졌거나 `GIT_DIR`이 있을 때 다른 저장소에 커밋하지 않는다 | https://git-scm.com/docs/git#Documentation/git.txt---git-dirltpathgt | `--git-dir`(또는 `GIT_DIR`)을 주면 상위 폴더에서 저장소를 찾는 동작이 꺼진다 |

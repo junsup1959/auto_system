@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import {
-  activationProblems, isInsidePath, parseDefinition, type Problem, type WorkDefinition, type WorkStatus,
+  activationProblems, isInsidePath, parseDefinition, type Problem, usesGitWorkspace, type WorkDefinition,
+  type WorkStatus,
 } from '@hub/protocol'
 import { type ArtifactStore, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
@@ -34,6 +35,7 @@ export class VersionConflict extends Error {
 
 interface WorkRow {
   status: WorkStatus
+  project_id: string
   type: string
   data_policy: string
   current_version: number
@@ -52,22 +54,32 @@ interface Content {
 const DEFINITION = 'work.yaml'
 
 function check(yaml: string, files: WorkFiles): Content {
+  // 짝 없는 서로게이트는 UTF-8로 쓰면 바뀌어, 저장한 내용을 다시 읽을 수 없다.
+  if (!yaml.isWellFormed()) throw new InvalidDefinition([{ path: DEFINITION, message: 'UTF-8로 저장할 수 없는 글자가 있습니다' }])
   const parsed = parseDefinition(yaml)
   if (!parsed.ok) throw new InvalidDefinition(parsed.problems)
 
   const problems: Problem[] = []
   const normalized: WorkFiles = {}
-  const seen = new Set<string>()
+  // 소문자 경로 -> 처음 나온 이름과 종류. Windows에서는 대소문자만 다른 이름이 같은 것이다.
+  const seen = new Map<string, { name: string; folder: boolean }>()
+  const collides = (parts: string[]) =>
+    parts.some((_, i) => {
+      const name = parts.slice(0, i + 1).join('/')
+      const folder = i < parts.length - 1
+      const found = seen.get(name.toLowerCase())
+      if (!found) seen.set(name.toLowerCase(), { name, folder })
+      // 같은 폴더를 다시 지나는 것만 괜찮다.
+      return found !== undefined && !(folder && found.folder && found.name === name)
+    })
   for (const [key, content] of Object.entries(files)) {
     const path = key.replaceAll('\\', '/')
     const parts = path.split('/')
     const allowed = path === 'instructions.md' || (parts.length > 1 && (parts[0] === 'scripts' || parts[0] === 'templates'))
-    // Windows에서는 대소문자만 다른 이름이 같은 파일이다.
-    const lower = path.toLowerCase()
-    if (!allowed || !isInsidePath(path) || lower.split('/').includes('.git') || seen.has(lower)) {
+    if (!allowed || !isInsidePath(path) || !path.isWellFormed() || parts.some((p) => p.toLowerCase() === '.git') || collides(parts)) {
       problems.push({ path: `files.${key}`, message: '저장할 수 없는 파일 이름입니다' })
     }
-    seen.add(lower)
+    if (!content.isWellFormed()) problems.push({ path: `files.${key}`, message: 'UTF-8로 저장할 수 없는 글자가 있습니다' })
     normalized[path] = content
   }
   if (!isInsidePath(parsed.value.id)) problems.push({ path: 'id', message: '폴더 이름으로 쓸 수 없는 ID입니다' })
@@ -80,7 +92,7 @@ function hashContent({ yaml, files }: Pick<Content, 'yaml' | 'files'>): string {
   return createHash('sha256').update(JSON.stringify([yaml, entries])).digest('hex')
 }
 
-function writeFolder(dir: string, { yaml, files }: Content): void {
+function writeFolder(dir: string, { yaml, files }: Pick<Content, 'yaml' | 'files'>): void {
   mkdirSync(dir, { recursive: true })
   for (const [path, content] of [[DEFINITION, yaml] as const, ...Object.entries(files)]) {
     const file = resolveInside(dir, path)
@@ -102,29 +114,58 @@ function readFolder(dir: string): Pick<Content, 'yaml' | 'files'> {
   return { yaml, files }
 }
 
+/** 폴더가 없거나 읽을 수 없으면 undefined */
+function folderHash(dir: string): string | undefined {
+  try {
+    return hashContent(readFolder(dir))
+  } catch {
+    return undefined
+  }
+}
+
 /** 단계, 대상, 스크립트. 승인 규칙은 단계에 들어 있다. */
 function behaviour({ def, files }: Pick<Content, 'def' | 'files'>) {
   const scripts = Object.entries(files).filter(([path]) => path.startsWith('scripts/'))
   return { steps: def.steps, targets: def.targets, scripts: Object.fromEntries(scripts) }
 }
 
-function isFile(dir: string, rel: string): boolean {
-  try {
-    return statSync(resolveInside(dir, rel)).isFile()
-  } catch {
-    return false
+/** 지금 실행할 수 없는 이유. 활성 상태가 되거나 활성 업무를 고칠 때 확인한다. */
+function runProblems({ def, files }: Pick<Content, 'def' | 'files'>): Problem[] {
+  const names = new Set(Object.keys(files).map((path) => path.toLowerCase()))
+  const problems = activationProblems(def)
+  def.steps.forEach((step, i) => {
+    if ((step.kind !== 'script' && step.kind !== 'check') || step.run === undefined) return
+    if (!names.has(`scripts/${step.run.replaceAll('\\', '/').toLowerCase()}`)) {
+      problems.push({ path: `steps.${i}.run`, message: `scripts 폴더에 없는 파일입니다: ${step.run}` })
+    }
+  })
+  return problems
+}
+
+function assertNotLink(path: string): void {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Error(`링크인 폴더에는 저장할 수 없습니다: ${path}`)
   }
 }
+
+type Commit = typeof commitAll
 
 export class Works {
   private readonly ctx: Ctx
   private readonly dirs: { works: string; versions: string; workspaces: string }
   private readonly artifacts: ArtifactStore
+  private readonly commitStep: Commit
 
-  constructor(ctx: Ctx, dirs: { works: string; versions: string; workspaces: string }, artifacts: ArtifactStore) {
+  constructor(
+    ctx: Ctx,
+    dirs: { works: string; versions: string; workspaces: string },
+    artifacts: ArtifactStore,
+    commit: Commit = commitAll,
+  ) {
     this.ctx = ctx
     this.dirs = { works: resolve(dirs.works), versions: resolve(dirs.versions), workspaces: resolve(dirs.workspaces) }
     this.artifacts = artifacts
+    this.commitStep = commit
   }
 
   create(yaml: string, files: WorkFiles): { workId: string; version: number } {
@@ -144,7 +185,7 @@ export class Works {
         .run(def.id, def.project, def.type, def.lifetime, def.name, def.dataPolicy)
       this.event('works.created', def.id, { version: 1 })
     })
-    this.publish(content, 1)
+    this.publish(def.id, `work: ${def.id} v1`)
     return { workId: def.id, version: 1 }
   }
 
@@ -162,8 +203,20 @@ export class Works {
     const { def } = content
     if (def.id !== workId) throw new InvalidDefinition([{ path: 'id', message: '업무 ID는 바꿀 수 없습니다' }])
 
-    const old = this.readVersion(workId, baseVersion)
-    const changed = !isDeepStrictEqual(behaviour(old), behaviour(content))
+    if (def.project !== work.project_id && (def.workspace?.kind === 'git' || this.usedGit(workId, baseVersion))) {
+      throw new InvalidDefinition([{ path: 'project', message: 'git 작업 공간을 쓰는 업무는 프로젝트를 바꿀 수 없습니다' }])
+    }
+    if (work.status === 'active' || work.status === 'paused') {
+      const problems = runProblems(content)
+      if (problems.length > 0) throw new InvalidDefinition(problems)
+    }
+    let changed: boolean
+    try {
+      changed = !isDeepStrictEqual(behaviour(this.readVersion(workId, baseVersion)), behaviour(content))
+    } catch {
+      // 이전 버전을 믿을 수 없으면 바뀐 것으로 본다. 저장까지 막으면 고칠 방법이 없다.
+      changed = true
+    }
     const restart = def.type !== work.type || def.dataPolicy !== work.data_policy
     const version = baseVersion + 1
 
@@ -178,7 +231,7 @@ export class Works {
         .run(def.project, def.type, def.lifetime, def.name, def.dataPolicy, version, Number(restart), Number(changed), workId)
       this.event('works.updated', workId, { version })
     })
-    this.publish(content, version)
+    this.publish(workId, `work: ${workId} v${version}`)
     return version
   }
 
@@ -236,6 +289,8 @@ export class Works {
         db.prepare('UPDATE works SET purged_at = ? WHERE id = ?').run(clock.now(), workId)
         db.prepare(`UPDATE work_versions SET definition = '' WHERE work_id = ?`).run(workId)
         db.prepare(`UPDATE messages SET body = '' WHERE work_id = ?`).run(workId)
+        db.prepare('UPDATE runs SET request = NULL WHERE work_id = ?').run(workId)
+        db.prepare('UPDATE steps SET result = NULL, feedback = NULL WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)').run(workId)
         db.prepare(`UPDATE artifacts SET path = '' WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)`).run(workId)
         this.event('works.purged', workId)
       })
@@ -258,7 +313,7 @@ export class Works {
     removeDir(this.dirs.versions)
     removeDir(this.dirs.works)
     removeDir(this.dirs.workspaces)
-    this.commit(workId, `work: ${workId} 삭제`)
+    this.publish(workId, `work: ${workId} 삭제`)
 
     // 영구 삭제하지 않은 다른 업무가 같은 내용을 쓰면 남긴다.
     const unused = db
@@ -308,6 +363,14 @@ export class Works {
     return check(stored.yaml, stored.files)
   }
 
+  private usedGit(workId: string, version: number): boolean {
+    const text = this.ctx.db
+      .prepare('SELECT definition FROM work_versions WHERE work_id = ? AND version = ?')
+      .pluck()
+      .get(workId, version) as string
+    return usesGitWorkspace(text)
+  }
+
   /**
    * 버전 폴더를 임시 이름으로 쓴 뒤 DB 트랜잭션 안에서 이름을 바꾼다.
    * lease와 버전을 확인한 뒤라서, 같은 이름의 폴더는 DB에 없는 남은 것이므로 바꿔도 된다.
@@ -316,10 +379,13 @@ export class Works {
     const workId = content.def.id
     const parent = join(this.dirs.versions, workId)
     const temp = join(parent, `.tmp-${randomUUID()}`)
+    // 상위 폴더가 링크면 아래의 삭제와 쓰기가 다른 폴더에서 일어난다.
+    assertNotLink(parent)
     try {
       writeFolder(temp, content)
       writeTx(this.ctx, () => {
         verify()
+        assertNotLink(parent)
         const final = join(parent, String(version))
         rmSync(final, { recursive: true, force: true })
         renameSync(temp, final)
@@ -333,20 +399,37 @@ export class Works {
     }
   }
 
-  /** works/<id>를 새로 쓰고 커밋한다. 실패해도 저장은 유효하다. */
-  private publish(content: Content, version: number): void {
-    const workId = content.def.id
-    this.commit(workId, `work: ${workId} v${version}`, () => {
-      const dir = join(this.dirs.works, workId)
-      rmSync(dir, { recursive: true, force: true })
-      writeFolder(dir, content)
-    })
-  }
+  /**
+   * works/<id>를 현재 버전과 맞추고 커밋한다. 실패해도 저장은 유효하다.
+   * 방금 저장한 업무뿐 아니라, 앞에서 쓰지 못했거나 도중에 꺼져 어긋난 업무도 다시 쓴다.
+   */
+  private publish(workId: string, message: string): void {
+    const current = this.ctx.db
+      .prepare(
+        `SELECT w.id, v.version, v.files_hash AS hash FROM works w
+         JOIN work_versions v ON v.work_id = w.id AND v.version = w.current_version
+         WHERE w.purged_at IS NULL`,
+      )
+      .all() as { id: string; version: number; hash: string }[]
 
-  private commit(workId: string, message: string, prepare?: () => void): void {
+    // 다 쓰지 못한 업무 폴더는 커밋하지 않는다.
+    const failed: string[] = []
+    for (const { id, version, hash } of current) {
+      const dir = join(this.dirs.works, id)
+      try {
+        if (folderHash(dir) === hash) continue
+        const stored = readFolder(this.versionDir(id, version))
+        if (hashContent(stored) !== hash) throw new Error(`버전 폴더의 내용이 바뀌었습니다: ${id} ${version}`)
+        rmSync(dir, { recursive: true, force: true })
+        writeFolder(dir, stored)
+      } catch (error) {
+        failed.push(id)
+        writeTx(this.ctx, () => this.event('works.copy_failed', id, { message: String(error) }))
+      }
+    }
+
     try {
-      prepare?.()
-      commitAll(this.dirs.works, message)
+      this.commitStep(this.dirs.works, message, failed)
     } catch (error) {
       writeTx(this.ctx, () => this.event('works.git_failed', workId, { message: String(error) }))
     }
@@ -354,15 +437,6 @@ export class Works {
 
   private problems(workId: string): Problem[] {
     const { current_version } = this.work(workId)
-    const dir = this.versionDir(workId, current_version)
-    const { def } = this.readVersion(workId, current_version)
-    const problems = activationProblems(def)
-    def.steps.forEach((step, i) => {
-      if ((step.kind !== 'script' && step.kind !== 'check') || step.run === undefined) return
-      if (!isFile(join(dir, 'scripts'), step.run)) {
-        problems.push({ path: `steps.${i}.run`, message: `scripts 폴더에 없는 파일입니다: ${step.run}` })
-      }
-    })
-    return problems
+    return runProblems(this.readVersion(workId, current_version))
   }
 }
