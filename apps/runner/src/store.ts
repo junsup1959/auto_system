@@ -45,10 +45,20 @@ export function writeResult(dir: string, report: ExitedReport): void {
   writeJson(resultPath(dir), report)
 }
 
-/** 없거나 믿을 수 없는 결과면 undefined */
+/**
+ * 없거나 내용이 규격에 맞지 않으면 undefined.
+ * 읽지 못한 것은 예외다. 없는 것으로 답하면 끝난 작업이 다시 실행된다.
+ */
 export function readResult(dir: string): ExitedReport | undefined {
+  let text: string
   try {
-    const report = jobReportSchema.parse(JSON.parse(readFileSync(resultPath(dir), 'utf8')))
+    text = retryLocked(() => readFileSync(resultPath(dir), 'utf8'))
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return undefined
+    throw new Error(`작업 결과를 읽을 수 없습니다 [${errorCode(error)}]: ${resultPath(dir)}`)
+  }
+  try {
+    const report = jobReportSchema.parse(JSON.parse(text))
     return report.state === 'exited' ? report : undefined
   } catch {
     return undefined
@@ -66,7 +76,7 @@ function writeJson(path: string, value: unknown): void {
     } finally {
       closeSync(fd)
     }
-    renameWithRetry(temp, path)
+    retryLocked(() => renameSync(temp, path))
   } catch (error) {
     try {
       rmSync(temp, { force: true })
@@ -75,11 +85,11 @@ function writeJson(path: string, value: unknown): void {
   }
 }
 
-/** Windows에서는 백신이나 색인 프로그램이 파일을 잠깐 열고 있으면 이름을 바꿀 수 없다. */
-function renameWithRetry(from: string, to: string): void {
+/** Windows에서는 백신이나 색인 프로그램이 파일을 잠깐 열고 있으면 읽거나 이름을 바꿀 수 없다. */
+function retryLocked<T>(action: () => T): T {
   for (let left = 5; ; left--) {
     try {
-      return renameSync(from, to)
+      return action()
     } catch (error) {
       if (left === 0 || !['EPERM', 'EACCES', 'EBUSY'].includes(errorCode(error))) throw error
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
@@ -116,22 +126,31 @@ export function lastChars(text: string, count: number): string {
 const decode = (encoding: string, bytes: Uint8Array, fatal = false) =>
   new TextDecoder(encoding, { fatal }).decode(bytes, { stream: true })
 
-/** UTF-8이 아니면 PowerShell 5.1 등이 쓰는 CP949로 읽는다. */
+/** UTF-8이 아니면 PowerShell 5.1 등이 쓰는 CP949로도 읽어 보고, 덜 깨지는 쪽을 쓴다. */
 function decodeTail(bytes: Uint8Array, cutStart: boolean): string {
   let skip = 0
   if (cutStart) while (skip < 3 && (bytes[skip]! & 0xc0) === 0x80) skip++
   try {
     return decode('utf-8', bytes.subarray(skip), true)
   } catch {
-    const text = decode('euc-kr', bytes)
-    if (!cutStart) return text
-    // CP949는 앞뒤 바이트의 범위가 겹쳐 글자의 시작을 알 수 없다. 한글이 많이 나오는 쪽을 고른다.
-    const shifted = decode('euc-kr', bytes.subarray(1))
-    return hangul(shifted) > hangul(text) ? shifted : text
+    const utf8 = decode('utf-8', bytes.subarray(skip))
+    const korean = decodeKorean(bytes, cutStart)
+    return count(korean, UNREADABLE) < count(utf8, UNREADABLE) ? korean : utf8
   }
 }
 
-const hangul = (text: string) => text.match(/[가-힣]/g)?.length ?? 0
+function decodeKorean(bytes: Uint8Array, cutStart: boolean): string {
+  const text = decode('euc-kr', bytes)
+  if (!cutStart) return text
+  // CP949는 앞뒤 바이트의 범위가 겹쳐 글자의 시작을 알 수 없다. 한글이 많이 나오는 쪽을 고른다.
+  const shifted = decode('euc-kr', bytes.subarray(1))
+  return count(shifted, HANGUL) > count(text, HANGUL) ? shifted : text
+}
+
+const HANGUL = /[가-힣]/g
+// Node의 euc-kr는 읽지 못한 바이트 일부를 U+FFFD가 아니라 제어 문자(U+0080~U+009F)로 바꾼다.
+const UNREADABLE = /[\uFFFD\u0080-\u009F]/g
+const count = (text: string, pattern: RegExp) => text.match(pattern)?.length ?? 0
 
 /** 사람이 볼 기록. 쓰지 못해도 작업에는 영향을 주지 않는다. */
 export function appendRunnerLog(dataDir: string, message: string): void {

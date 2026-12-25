@@ -153,11 +153,12 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 | 함수 | 약속 |
 |---|---|
 | `new Jobs({ dataDir, baseEnv? })` | `baseEnv`(기본값 `process.env`)는 `childEnv`로 걸러 프로그램에 넘긴다 |
-| `start(spec): void` | 도는 중이거나 끝난 작업이면 아무 일도 하지 않는다. `작업 폴더에 기록할 수 없습니다 [코드]: <폴더>`나 규격에 맞지 않는 `jobId`로 예외가 나면 아무것도 실행하지 않은 것이며 다시 부를 수 있다. 이전 `result.json`, `output.log`를 지우지 못한 때도 같다 |
-| `query(jobId): JobReport` | 도는 중이면 `running`. 끝났으면 `result.json`으로 답한다. 폴더나 `result.json`이 없거나, 읽을 수 없거나, 규격에 맞는 `exited`가 아니면 `unknown` |
+| `start(spec): void` | 도는 중이거나 끝난 작업이면 아무 일도 하지 않는다. `작업 폴더에 기록할 수 없습니다 [코드]: <폴더>`나 규격에 맞지 않는 `jobId`, `query`와 같은 읽기 오류로 예외가 나면 아무것도 실행하지 않은 것이며 다시 부를 수 있다. 이전 `result.json`, `output.log`를 지우지 못한 때도 같다 |
+| `query(jobId): JobReport` | 도는 중이면 `running`. 끝났으면 `result.json`으로 답한다. `result.json`이 없거나 내용이 규격에 맞는 `exited`가 아니면 `unknown`. 있는데 읽을 수 없으면(다른 프로그램이 잠금 등) `작업 결과를 읽을 수 없습니다 [코드]: <경로>`로 예외 |
 | `kill(jobId): void` | 종료를 요청하고 바로 돌아온다. 끝났는지는 `query`로 본다 |
 | `running(): number` | 끝나지 않은 작업의 수 |
-| `killTree(pid): Promise<void>` | `taskkill /PID <pid> /T /F`. 실패하면 거부하며 오류의 `code`가 taskkill의 종료 코드다. 128은 그런 프로세스가 없다는 뜻이다 |
+| `killTree(pid): Promise<void>` | `taskkill /PID <pid> /T /F`. 실패하면 거부하며 오류의 `code`가 taskkill의 종료 코드다. 128로 거부해도 본체는 끝났을 수 있다 |
+| `isAlive(pid): boolean` | 그 pid의 프로세스가 지금 있는지. 확인할 권한이 없으면 `true` |
 
 작업 폴더 `<데이터 폴더>/runner/jobs/<jobId>/`의 파일:
 
@@ -168,9 +169,9 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 | `result.json` | `exited`인 `JobReport`. 끝난 작업에만 있다 |
 
 - `job.json`과 `result.json`은 같은 폴더의 `<이름>.tmp`에 쓰고 디스크에 내린 뒤 이름을 바꾼다.
-- `outputTail`은 `output.log`의 끝 24,003바이트만 읽어 만든다. UTF-8로 읽고, 맞지 않으면 `euc-kr`로 읽는다. 앞뒤에서 잘린 글자는 빼고 서로게이트 쌍을 나누지 않는다. 이유가 있으면(실패, 종료 코드 9009) 마지막 줄에 붙이며 그것까지 8000자 이하다.
+- `outputTail`은 `output.log`의 끝 24,003바이트만 읽어 만든다. UTF-8로 읽고, 맞지 않으면 UTF-8과 `euc-kr` 중 읽지 못한 글자가 적은 쪽을 쓴다(같으면 UTF-8). 앞뒤에서 잘린 글자는 빼고 서로게이트 쌍을 나누지 않는다. 이유가 있으면(실패, 종료 코드 9009) 마지막 줄에 붙이며 그것까지 8000자 이하다.
 - 종료 코드가 `null`이고 두 표시가 모두 `false`면 `kill`했거나 `outputTail`의 이유로 실패한 것이다.
-- `<데이터 폴더>/runner/runner.log`에는 결과를 저장하지 못한 일과, 작업마다 처음 끝내지 못한 일을 `<시각> <내용>` 한 줄로 더한다. 환경 변수의 값은 적지 않는다.
+- `<데이터 폴더>/runner/runner.log`에는 결과를 저장하지 못한 일과, `taskkill`이 실패한 일(작업마다 첫 번째와 12번째마다)을 `<시각> <내용>` 한 줄로 더한다. 환경 변수의 값은 적지 않는다.
 - `euc-kr`로 읽을 때의 한계: 완성형 2,350자에 없는 한글(`똠`, `펲` 등)은 깨진다. `output.log`에는 원래 바이트가 있다.
 
 ## DB (`@hub/hub`)
@@ -415,9 +416,9 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | 출력을 받는 대로 동기로 `output.log`에 씀 (자체 결정) | 메모리에 쌓지 않고, 쓰지 못한 것을 바로 안다. 부작용은 디스크가 느리면 그동안 Runner의 다른 일도 기다리는 것이다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child-process | pipe의 용량은 제한돼 있어, 출력을 읽지 않으면 자식 프로세스는 pipe가 빌 때까지 기다린다. |
 | `exit` 뒤 2초 안에 `close`가 없으면 끝냄 (`CLOSE_WAIT_MS`, 값은 자체 결정) | 본체가 띄운 프로그램이 출력을 물려받아 붙잡고 있으면 `close`가 오지 않아 작업이 영원히 `running`이 된다. 부작용은 그 프로그램의 이후 출력을 잃는 것이다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#event-exit , https://nodejs.org/docs/latest-v24.x/api/child_process.html#event-close | `exit` 때는 stdio가 아직 열려 있을 수 있다. 여러 프로세스가 같은 stdio를 나눠 쓸 수 있어, `close`는 프로세스가 끝나고 stdio도 닫힌 뒤에 온다. |
 | `<SystemRoot>\System32\taskkill.exe /PID <pid> /T /F` | 스크립트가 띄운 프로그램까지 끝낸다. 절대 경로로 불러 `PATH`의 다른 프로그램이 실행되지 않게 한다. 부작용은 저장할 틈 없이 끝나는 것이다. 되돌릴 수 없다 | https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill | `/pid`는 끝낼 프로세스를 정하고, `/f`는 강제로 끝내며, `/t`는 그 프로세스와 그것이 띄운 자식까지 끝낸다. |
-| `taskkill`의 종료 코드가 모두 128일 때만 프로그램의 종료 코드를 믿음 | 강제로 끝난 프로세스의 종료 코드도 1이라, 스스로 1로 끝난 것과 구별해야 한다. 끝내는 중에 스스로 끝나면 255가 나온다 | 공식 문서에 없음 (위 taskkill 문서에는 종료 코드 설명이 없다) | 직접 시험(Windows 11, 2026-12-26): 끝내면 0, 없는 pid면 128, 자식을 끝내는 사이 본체가 스스로 끝나면 255였다. 자식부터 끝내고 본체를 마지막에 끝낸다. `apps/runner/test/jobs.test.ts`가 128을 검사한다 |
+| `taskkill`을 부르기 직전에 `process.kill(pid, 0)`으로 확인. 이미 없으면 부르지 않고 종료 코드를 남기고, 불렀으면 `null` | 강제로 끝난 프로세스의 종료 코드도 1이고 `taskkill`의 답으로는 스스로 끝났는지 알 수 없다. 부작용은 확인한 뒤 `taskkill`이 끝내기 전에 스스로 끝난 프로그램도 `null`이 되는 것이다 | https://nodejs.org/docs/latest-v24.x/api/process.html#processkillpid-signal (taskkill의 종료 코드는 공식 문서에 없음) | 신호 0은 프로세스가 있는지 시험하는 데 쓸 수 있고, pid가 없으면 오류를 던진다. 직접 시험(Windows 11, 2026-12-26): `taskkill /T`는 없는 pid면 128이지만, 본체를 끝냈어도 짧게 사는 자식이 그 사이 사라지면 128이다. `apps/runner/test/jobs.test.ts`가 두 경우를 검사한다 |
 | 종료 재시도 5초(`KILL_RETRY_MS`), `taskkill` 한 번의 제한 10초 (자체 결정) | 한 번 실패했다고 프로그램을 남겨 두지 않고, 멈춘 `taskkill`이 결과를 붙잡지 않게 한다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processexeccommand-options-callback | `timeout`이 0보다 크면, 자식이 그 시간(ms)보다 오래 돌 때 부모가 `killSignal`을 보낸다. `execFile`도 같은 옵션을 받는다. |
 | 타이머는 한 번에 2,147,483,647 ms까지, 더 길면 나눠 기다림 (`MAX_TIMER_MS`) | 넘겨서 부르면 1 ms 뒤에 울려 작업이 곧바로 시간 초과가 된다 | https://nodejs.org/docs/latest-v24.x/api/timers.html#settimeoutcallback-delay-args | `delay`가 2147483647보다 크거나 1보다 작으면 1로 바꾼다. |
-| `job.json`, `result.json`은 임시 파일, `fsync`, 이름 바꾸기 순서로 저장. `EPERM`, `EACCES`, `EBUSY`면 20 ms 간격으로 5번 다시 함(자체 결정) | 도중에 꺼져도 일부만 써진 파일이 보이지 않는다. 다른 프로그램이 파일을 잠깐 열고 있어도 멀쩡한 작업을 실패로 만들지 않는다. 만드는 파일은 작업 폴더 안에만 있으며 폴더를 지우면 되돌아간다. 부작용은 다시 하는 동안 최대 약 0.1초 멈추는 것이다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fsfsyncfd-callback , https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrenameoldpath-newpath-callback | `fsync`는 연 파일의 데이터를 저장 장치에 내리도록 요청한다. `rename`은 이미 있는 파일을 덮어쓰고, 그 자리에 폴더가 있으면 오류다. |
-| 출력은 UTF-8로, 아니면 `euc-kr`로 읽음 | PowerShell 5.1은 한글을 CP949로 출력한다(직접 시험). CP949는 글자의 시작을 바이트만으로 알 수 없어, 중간부터 읽을 때는 두 자리로 읽어 한글이 많은 쪽을 쓴다(자체 결정). 부작용은 다른 인코딩의 출력이 깨져 보이는 것이다 | https://nodejs.org/docs/latest-v24.x/api/util.html#new-textdecoderencoding-options , https://nodejs.org/docs/latest-v24.x/api/util.html#textdecoderdecodeinput-options , https://encoding.spec.whatwg.org/ | `fatal`이면 잘못된 바이트에서 `TypeError`를 던지고, `stream: true`면 끝에서 잘린 글자를 내보내지 않고 보관한다. 표준의 `euc-kr`는 CP949 전체다. 직접 시험(Node 24.15.0): 완성형에 없는 `똠`(8C 63)은 읽지 못했다 |
+| `job.json`, `result.json`은 임시 파일, `fsync`, 이름 바꾸기 순서로 저장. 이름 바꾸기와 `result.json` 읽기는 `EPERM`, `EACCES`, `EBUSY`면 20 ms 간격으로 5번 다시 함(자체 결정) | 도중에 꺼져도 일부만 써진 파일이 보이지 않는다. 다른 프로그램이 파일을 잠깐 열고 있어도 멀쩡한 작업을 실패로 만들지 않는다. 만드는 파일은 작업 폴더 안에만 있으며 폴더를 지우면 되돌아간다. 부작용은 다시 하는 동안 최대 약 0.1초 멈추는 것이다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fsfsyncfd-callback , https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrenameoldpath-newpath-callback | `fsync`는 연 파일의 데이터를 저장 장치에 내리도록 요청한다. `rename`은 이미 있는 파일을 덮어쓰고, 그 자리에 폴더가 있으면 오류다. |
+| 출력은 UTF-8로 읽고, 맞지 않으면 UTF-8과 `euc-kr` 중 덜 깨지는 쪽을 씀 | PowerShell 5.1은 한글을 CP949로 출력한다(직접 시험). CP949는 글자의 시작을 바이트만으로 알 수 없어, 중간부터 읽을 때는 두 자리로 읽어 한글이 많은 쪽을 쓴다(자체 결정). 잘못된 바이트 하나 때문에 UTF-8 출력 전체가 깨지지 않게 둘을 비교한다. 부작용은 다른 인코딩의 출력이 깨져 보이는 것이다 | https://nodejs.org/docs/latest-v24.x/api/util.html#new-textdecoderencoding-options , https://nodejs.org/docs/latest-v24.x/api/util.html#textdecoderdecodeinput-options , https://encoding.spec.whatwg.org/ | `fatal`이면 잘못된 바이트에서 `TypeError`를 던지고, `stream: true`면 끝에서 잘린 글자를 내보내지 않고 보관한다. 표준의 `euc-kr`는 CP949 전체다. 직접 시험(Node 24.15.0): 완성형에 없는 `똠`(8C 63)은 읽지 못했고, 읽지 못한 바이트 일부는 U+FFFD가 아니라 제어 문자(U+0080~U+009F)가 되어 함께 센다 |
 | 종료 코드 9009에 설명을 덧붙임 | Microsoft Store 연결용 `python.exe`는 설치 안내를 `Python `까지만 출력해 이유를 알 수 없다. 부작용은 스스로 9009로 끝나는 프로그램에도 설명이 붙는 것이다 | 공식 문서에 없음 | 직접 시험(Windows 11, 2026-12-26): Python이 없는 연결용 `python.exe`는 stderr에 `Python `만 쓰고 9009로 끝난다 |

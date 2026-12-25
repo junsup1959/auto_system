@@ -3,7 +3,7 @@ import { type ChildProcess, spawn } from 'node:child_process'
 import { closeSync, openSync, statSync } from 'node:fs'
 import { jobDir, type JobReport, type JobSpec, OUTPUT_TAIL_CHARS } from '@hub/protocol'
 import { buildLaunch, childEnv } from './command.ts'
-import { killTree, NOT_FOUND } from './processes.ts'
+import { isAlive, killTree } from './processes.ts'
 import {
   appendRunnerLog, errorCode, type ExitedReport, type JobRecord, lastChars, logPath, prepareJob, readResult, readTail,
   writeLog, writeRecord, writeResult,
@@ -14,6 +14,8 @@ const MAX_TIMER_MS = 2_147_483_647
 /** 본체가 끝난 뒤, 출력을 붙잡고 있는 후손을 기다리는 시간 */
 const CLOSE_WAIT_MS = 2000
 const KILL_RETRY_MS = 5000
+/** 끝내지 못하는 동안 이 횟수마다 runner.log에 남긴다. */
+const KILL_LOG_EVERY = 12
 const MAX_REASON_CHARS = 1000
 
 /** cmd.exe와 Microsoft Store 연결용 python.exe가 프로그램이 없을 때 내는 종료 코드. 뒤의 것은 이유를 "Python "까지만 출력한다. */
@@ -32,8 +34,8 @@ interface Active {
   problem?: string
   exited: boolean
   exitCode: number | null
-  /** taskkill마다, 끝낼 프로세스가 이미 없었는지 */
-  kills: Promise<boolean>[]
+  /** 부른 taskkill. 비어 있으면 스스로 끝난 것이다. */
+  kills: Promise<void>[]
   /** 끝나기 전에는 제한 시간이나 종료 재시도, 끝난 뒤에는 close를 기다리는 타이머 */
   timer?: NodeJS.Timeout
   ending: boolean
@@ -160,17 +162,17 @@ export class Jobs {
     const { pid } = job.child
     if (job.exited || job.kills.length > 0 || pid === undefined) return
     clearTimeout(job.timer)
+    // 강제로 끝낸 종료 코드도 1이고 taskkill의 답으로도 구별할 수 없어, 끝내기 전에 확인한다.
+    // 이미 끝났으면 곧 exit가 온다.
+    if (!isAlive(pid)) return
     const attempt = () => {
-      const first = job.kills.length === 0
+      const count = job.kills.length + 1
       job.kills.push(
-        killTree(pid).then(
-          () => false,
-          (error) => {
-            if (errorCode(error) === String(NOT_FOUND)) return true
-            if (first) appendRunnerLog(this.#dataDir, `작업 ${job.jobId}을(를) 끝내지 못했습니다 [${errorCode(error)}]`)
-            return false
-          },
-        ),
+        killTree(pid).catch((error) => {
+          // 본체를 끝냈어도 실패로 답할 때가 있다.
+          if (job.exited || !isAlive(pid) || (count !== 1 && count % KILL_LOG_EVERY !== 0)) return
+          appendRunnerLog(this.#dataDir, `작업 ${job.jobId}을(를) ${count}번째 시도에도 끝내지 못했습니다 [${errorCode(error)}]`)
+        }),
       )
       job.timer = setTimeout(attempt, KILL_RETRY_MS)
     }
@@ -183,8 +185,8 @@ export class Jobs {
     clearTimeout(job.timer)
     job.child.stdout?.destroy()
     job.child.stderr?.destroy()
-    // 종료 코드 1이 taskkill의 것인지 스스로 끝난 것인지는 taskkill의 답으로만 안다.
-    const own = (await Promise.all(job.kills)).every(Boolean)
+    const own = job.kills.length === 0
+    await Promise.all(job.kills)
     try {
       closeSync(job.log)
     } catch (error) {

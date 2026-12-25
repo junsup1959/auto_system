@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -274,18 +274,39 @@ setInterval(() => { if (existsSync(${JSON.stringify(go)})) process.exit(0) }, 20
     expect(jobs.query('killed')).toEqual(report)
   })
 
-  test('종료가 듣지 않으면 끝날 때까지 running이고, 다시 시도해 끝낸다', async () => {
+  test('종료가 듣지 않으면 5초마다 다시 하고, 처음과 12번마다 기록하며, 끝날 때까지 running이다', async () => {
     const file = pidFile('main')
     jobs.start(spec('stubborn', forever(file)))
     await until(() => existsSync(file))
-    taskkill.failures = 1
-    jobs.kill('stubborn')
-    await until(() => existsSync(join(dataDir, 'runner', 'runner.log')))
-    expect(jobs.query('stubborn')).toEqual({ state: 'running' })
-    expect(alive(pidIn(file))).toBe(true)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      taskkill.failures = 12
+      jobs.kill('stubborn')
+      await vi.advanceTimersByTimeAsync(11 * 5000)
+      expect(taskkill.failures).toBe(0)
+      expect(jobs.query('stubborn')).toEqual({ state: 'running' })
+      expect(alive(pidIn(file))).toBe(true)
+      await vi.advanceTimersByTimeAsync(5000)
+    } finally {
+      vi.useRealTimers()
+    }
     expect((await finished('stubborn')).exitCode).toBeNull()
     expect(alive(pidIn(file))).toBe(false)
-    expect(readFileSync(join(dataDir, 'runner', 'runner.log'), 'utf8')).toMatch(/stubborn.*끝내지 못했습니다 \[1\]\n$/)
+    const lines = readFileSync(join(dataDir, 'runner', 'runner.log'), 'utf8').trimEnd().split('\n')
+    expect(lines).toHaveLength(2)
+    for (const line of lines) expect(line).toMatch(/stubborn.*끝내지 못했습니다.*\[1\]/)
+  })
+
+  test('짧게 사는 자식이 끄는 사이 사라져도 종료 코드는 null이다', async () => {
+    const file = pidFile('main')
+    jobs.start(
+      spec('churn', `const again = () => spawn('cmd.exe', ['/c', 'exit 0'], { stdio: 'ignore', windowsHide: true }).on('exit', again)
+for (let i = 0; i < 6; i++) again()
+${forever(file)}`),
+    )
+    await until(() => existsSync(file))
+    jobs.kill('churn')
+    expect((await finished('churn')).exitCode).toBeNull()
   })
 
   test('끄기 전에 스스로 끝났으면 taskkill의 1이 아니라 진짜 종료 코드를 남긴다', async () => {
@@ -358,6 +379,14 @@ describe('출력', () => {
     expect(await printed('cut', Buffer.from('한글'.repeat(10)), 10)).toBe('한글한')
   })
 
+  test('잘못된 바이트가 하나 섞여도 나머지를 읽는다', async () => {
+    const wrong = Buffer.from([0xff])
+    const utf8 = Buffer.from('한글 출력입니다')
+    expect(await printed('utf-bad', Buffer.concat([utf8, wrong, utf8]))).toBe('한글 출력입니다\uFFFD한글 출력입니다')
+    const cp949 = Buffer.from([0xc7, 0xd1, 0xb1, 0xdb, 0x20])
+    expect(await printed('cp949-bad', Buffer.concat([cp949, wrong, Buffer.from(' '), cp949]))).toMatch(/^한글 .* 한글 $/)
+  })
+
   test('CP949로 쓴 한글을 읽는다', async () => {
     const korean = Buffer.from([0xc7, 0xd1, 0xb1, 0xdb]) // 한글
     expect(await printed('cp949', korean)).toBe('한글')
@@ -406,6 +435,32 @@ describe('작업 폴더', () => {
     expect(readFileSync(logOf('broken'), 'utf8')).toBe('')
   })
 
+  test('다른 프로그램이 result.json을 잠그고 있으면 unknown이라 하지 않고 예외이며, 다시 실행하지 않는다', async () => {
+    const count = join(work, 'count')
+    const job = spec('locked', `appendFileSync(${JSON.stringify(count)}, 'x')`)
+    const report = await run(job)
+    const lock = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-Command', "$f = [IO.File]::Open($env:LOCK_FILE, 'Open', 'Read', 'None'); [Console]::Out.Write('ready'); [void][Console]::In.ReadLine()"],
+      { env: { ...process.env, LOCK_FILE: join(jobDir(dataDir, 'locked'), 'result.json') }, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true },
+    )
+    const closed = new Promise((resolve) => lock.on('close', resolve))
+    try {
+      let out = ''
+      lock.stdout.on('data', (chunk) => (out += chunk))
+      await until(() => out === 'ready')
+      expect(() => jobs.query('locked')).toThrow('작업 결과를 읽을 수 없습니다 [EBUSY]')
+      expect(() => jobs.start(job)).toThrow('작업 결과를 읽을 수 없습니다 [EBUSY]')
+    } finally {
+      lock.stdin.end()
+      await closed
+    }
+    expect(jobs.query('locked')).toEqual(report)
+    jobs.start(job)
+    expect(jobs.running()).toBe(0)
+    expect(readFileSync(count, 'utf8')).toBe('x')
+  })
+
   test('다른 프로세스가 남긴, 결과가 없는 작업은 unknown이다', () => {
     mkdirSync(jobDir(dataDir, 'left'), { recursive: true })
     writeFileSync(join(jobDir(dataDir, 'left'), 'job.json'), '{}')
@@ -428,8 +483,15 @@ describe('작업 폴더', () => {
 
   test('pid를 기록할 수 없으면 끝내고 이유를 남긴다', async () => {
     const file = pidFile('main')
-    disk.full = (data) => typeof data === 'string' && data.includes('"pid"')
+    let pid = 0
+    disk.full = (data) => {
+      if (typeof data !== 'string' || !data.includes('"pid"')) return false
+      pid = JSON.parse(data).pid
+      return true
+    }
     const report = await run(spec('nopid', forever(file)))
+    expect(pid).toBeGreaterThan(0)
+    expect(alive(pid)).toBe(false)
     expect(report.exitCode).toBeNull()
     expect(report.outputTail).toContain('작업 기록을 저장할 수 없습니다 [ENOSPC]')
   })
