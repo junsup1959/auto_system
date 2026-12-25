@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@hub/protocol": "workspace:*",
     "better-sqlite3": "^13.2.0"
   },
   "devDependencies": {

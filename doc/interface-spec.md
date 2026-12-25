@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거를 적었다.
+변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층이다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -93,6 +93,19 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `migrate(db, dir?, now?)` | `dir`(기본값 `db/migrations`)의 `.sql`을 이름순으로 적용하고 새로 적용한 파일 이름을 돌려준다. `now`(기본값 현재 시각)가 `applied_at`이 된다 |
 | `appendEvent(db, { type, workId?, runId?, payload? }, now)` | 이벤트 1건을 넣고 `seq`를 돌려준다. `payload`는 JSON 문자열로 저장한다 |
 | `eventsAfter(db, seq, limit = 1000)` | `seq`보다 큰 이벤트를 순서대로 돌려준다. 행의 키는 컬럼 이름 그대로다(`work_id`, `run_id`, `created_at`, `payload`는 문자열) |
+
+### lease와 상태 전이
+
+동작과 전이 표는 [process-spec.md](process-spec.md)에 있다. `Ctx`는 `{ db, lease, clock }`, `Lease`는 `{ holder, epoch }`다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `acquireLease(db, holder, ttlMs, now)` | `Lease`, 다른 holder의 lease가 유효하면 `null` |
+| `renewLease(db, lease, ttlMs, now)` | 잃었으면 `LeaseLostError` |
+| `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`, `fn`이 promise를 돌려주면 `TypeError` |
+| `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`. 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
+
+`transition`은 `<kind>.status` 이벤트(`payload`: `{ id, from, to, reason, data }`)를 남긴다.
 
 ### 마이그레이션
 
