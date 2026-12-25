@@ -153,13 +153,13 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 | 함수 | 약속 |
 |---|---|
 | `new Jobs({ dataDir, baseEnv? })` | `baseEnv`(기본값 `process.env`)는 `childEnv`로 걸러 프로그램에 넘긴다 |
-| `recover(): Promise<void>` | 이전 Runner가 결과 없이 남긴 작업을 찾는다. 다른 함수보다 먼저 한 번 부른다. 거부하면 요청에 답하면 안 된다: `프로세스 목록을 조회할 수 없습니다: <이유>`, `작업 폴더를`, `작업 결과를`, `작업 기록을` `읽을 수 없습니다 [코드]: <경로>` |
+| `recover(): Promise<void>` | 이전 Runner가 결과 없이 남긴 작업을 찾는다. 다른 함수보다 먼저 한 번 부른다. 부르기 전에 Runner가 pipe를 차지하고 있어야 한다. 그러지 않으면 아직 도는 다른 Runner의 작업을 남은 것으로 보고 끝낼 수 있다(pipe를 여는 프로세스는 아직 없다). 거부하면 요청에 답하면 안 된다: `프로세스 목록을 조회할 수 없습니다: <이유>`, `작업 폴더를`, `작업 결과를`, `작업 기록을` `읽을 수 없습니다 [코드]: <경로>` |
 | `start(spec): void` | 도는 중이거나 끝난 작업이면 아무 일도 하지 않는다. `작업 폴더에 기록할 수 없습니다 [코드]: <폴더>`나 규격에 맞지 않는 `jobId`, `query`와 같은 읽기 오류로 예외가 나면 아무것도 실행하지 않은 것이며 다시 부를 수 있다. 이전 `result.json`, `output.log`를 지우지 못한 때도 같다 |
 | `query(jobId): JobReport` | 도는 중이거나, 되찾은 작업의 프로그램이 남아 있으면 `running`. 끝났으면 `result.json`으로 답한다. `result.json`이 없거나 내용이 규격에 맞는 `exited`가 아니면 `unknown`. 있는데 읽을 수 없으면(다른 프로그램이 잠금 등) `작업 결과를 읽을 수 없습니다 [코드]: <경로>`로 예외 |
 | `kill(jobId): void` | 종료를 요청하고 바로 돌아온다. 끝났는지는 `query`로 본다 |
 | `running(): number` | 끝나지 않은 작업의 수. 되찾은 작업도 센다 |
 | `killTree(pid): Promise<void>` | `taskkill /PID <pid> /T /F`. 실패하면 거부하며 오류의 `code`가 taskkill의 종료 코드다. 128로 거부해도 본체는 끝났을 수 있다 |
-| `findDescendants(roots): Promise<Map<Root, RunningProcess[]>>` | `Root`는 `{ pid, from, to }`(그 프로세스가 시작했을 시각의 범위, ms)이며 끝난 프로세스여도 된다. root마다 남은 자신과 후손을 `{ pid, startedAt }`으로 위에서부터 돌려준다. 조회하지 못하면 거부한다 |
+| `findDescendants(roots): Promise<Map<Root, RunningProcess[]>>` | `Root`는 `{ pid, from, to, childrenUntil? }`이며 끝난 프로세스여도 된다. `from`~`to`는 그 프로세스가 시작했을 시각의 범위(ms)이고, 끝난 프로세스면 `childrenUntil`부터 생긴 직접 자식은 뺀다. 부르는 프로세스 자신은 넣지 않는다. root마다 남은 자신과 후손을 `{ pid, startedAt }`으로 위에서부터 돌려준다. 조회하지 못하면 거부한다 |
 | `isAlive(pid): boolean` | 그 pid의 프로세스가 지금 있는지. 확인할 권한이 없으면 `true` |
 
 작업 폴더 `<데이터 폴더>/runner/jobs/<jobId>/`의 파일:

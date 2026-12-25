@@ -73,6 +73,13 @@ function pidFile(name: string): string {
   return file
 }
 
+/** 끝난 것을 확인한 pid는 다른 프로그램이 쓸 수 있으므로 정리할 때 건드리지 않는다. */
+async function gone(file: string): Promise<void> {
+  const pid = pidIn(file)
+  await until(() => !isAlive(pid))
+  pidFiles = pidFiles.filter((each) => each !== file)
+}
+
 function script(name: string, code: string): string {
   const file = join(work, name)
   writeFileSync(
@@ -136,6 +143,7 @@ describe('다시 뜬 Runner', () => {
     const main = pidFile('main')
     const job = spec('dead', [process.execPath, script('dead.mjs', `put(${JSON.stringify(main)}, String(process.pid)); ${FOREVER}`)])
     await crash(job, () => existsSync(main))
+    await gone(main)
     const jobs = await recovered()
     await until(() => jobs.query('dead').state !== 'running')
     expect(jobs.query('dead')).toEqual({ state: 'unknown' })
@@ -146,11 +154,13 @@ describe('다시 뜬 Runner', () => {
     expect(lookup.calls).toBe(0)
 
     rmSync(main)
+    pidFiles.push(main)
     jobs.start(job)
     await until(() => existsSync(main))
     expect(jobs.query('dead')).toEqual({ state: 'running' })
     expect(recordOf('dead')).not.toHaveProperty('lost')
     jobs.kill('dead')
+    await gone(main)
     await until(() => jobs.running() === 0)
     expect(jobs.query('dead')).toMatchObject({ state: 'exited', exitCode: null })
   })
@@ -180,6 +190,7 @@ Start-Sleep -Seconds 600`,
     lookup.broken = true
     lookup.calls = 0
     end(pidIn(file))
+    await gone(file)
     await until(() => lookup.calls > 0)
     expect(jobs.query('left')).toEqual({ state: 'running' })
     lookup.broken = false
@@ -207,18 +218,31 @@ Start-Sleep -Seconds 600`,
     for (const id of ['killed', 'late', 'slow']) expect(jobs.query(id)).toEqual({ state: 'running' })
     await until(() => jobs.running() === 0)
     for (const id of ['killed', 'late', 'slow']) expect(jobs.query(id)).toEqual({ state: 'unknown' })
-    for (const pid of [pidIn(killed), pidIn(late), slow.pid!]) expect(isAlive(pid)).toBe(false)
+    expect(isAlive(slow.pid!)).toBe(false)
+    await gone(killed)
+    await gone(late)
   })
 
-  test('pid를 관계없는 프로세스가 쓰고 있으면 unknown이고 그 프로세스를 죽이지 않는다', async () => {
+  test('pid를 관계없는 프로세스가 쓰고 있거나 쓰다 끝났으면 unknown이고, 그 프로세스와 자식을 죽이지 않는다', async () => {
     const other = spawn(process.execPath, ['-e', FOREVER], { stdio: 'ignore', windowsHide: true })
     spawned.push(other)
     writeJob('reused', { command: ['x'], cwd: work, env: [], timeoutSec: 1, pid: other.pid, startedAt: Date.now() - 60_000 })
+    // 제한 시간이 한참 지난 뒤 같은 pid로 떠서 프로그램을 띄우고 끝난 프로세스
+    const file = pidFile('launched')
+    const launcher = spawn(process.execPath, [script('launcher.mjs', `const child = spawn(process.execPath, ['-e', '${FOREVER}'], { stdio: 'ignore', detached: true, windowsHide: true })
+put(${JSON.stringify(file)}, String(child.pid))
+child.unref()`)], { stdio: 'ignore', windowsHide: true })
+    spawned.push(launcher)
+    await until(() => existsSync(file) && launcher.exitCode !== null)
+    writeJob('launcher', { command: ['x'], cwd: work, env: [], timeoutSec: 1, pid: launcher.pid, startedAt: Date.now() - 600_000 })
     const jobs = await recovered()
-    expect(jobs.query('reused')).toEqual({ state: 'unknown' })
-    jobs.kill('reused')
+    for (const id of ['reused', 'launcher']) {
+      expect(jobs.query(id)).toEqual({ state: 'unknown' })
+      jobs.kill(id)
+    }
     expect(jobs.running()).toBe(0)
     expect(isAlive(other.pid!)).toBe(true)
+    expect(isAlive(pidIn(file))).toBe(true)
   })
 
   test('찾을 작업이 없으면 프로세스를 조회하지 않는다', async () => {
@@ -284,6 +308,25 @@ describe('후손 찾기', () => {
 
   test('본체의 pid를 다른 프로세스가 쓰면 그보다 먼저 생긴 자식만 우리 것이다', () => {
     expect(find([[10, 1, START + 50_000], [11, 10, START + 40_000], [12, 10, START + 50_000], [13, 10, START + 60_000]])).toEqual([[11]])
+  })
+
+  test('본체가 살아 있을 수 없는 때에 생긴 자식은 우리 것이 아니다. 자식의 자식에는 적용하지 않는다', () => {
+    const limited: Root = { ...main, childrenUntil: START + 60_000 }
+    const rows: [number, number, number][] = [[11, 10, START + 50_000], [12, 11, START + 90_000], [13, 10, START + 5 * 3_600_000]]
+    expect(find(rows, [limited])).toEqual([[11, 12]])
+    // 본체가 살아 있으면 그 자식은 모두 우리 것이다.
+    expect(find([[10, 1, START + 1], ...rows], [limited])).toEqual([[10, 11, 13, 12]])
+  })
+
+  test('이 Runner 자신과 Runner가 띄운 것은 우리 것이 아니다', () => {
+    expect(find([[process.pid, 10, START + 50_000], [11, process.pid, START + 60_000]])).toEqual([[]])
+    expect(find([[process.pid, 1, START + 1], [11, process.pid, START + 2]], [{ ...main, pid: process.pid }])).toEqual([[]])
+  })
+
+  test('끝내기 직전에 pid를 나중에 시작한 프로세스가 쓰고 있으면 맞지 않는다', () => {
+    const exact: Root = { pid: 10, from: START, to: START }
+    expect(find([[10, 1, START]], [exact])).toEqual([[10]])
+    expect(find([[10, 1, START + 1], [11, 10, START + 2]], [exact])).toEqual([[]])
   })
 
   test('같은 pid를 쓴 두 작업의 자식을 나눈다', () => {

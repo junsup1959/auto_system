@@ -9,6 +9,8 @@ const POLL_MS = 1000
 const RECHECK_MS = 60_000
 /** 기록한 시작 시각과 Windows가 아는 시작 시각의 차이로 받아들이는 범위 */
 const START_SLACK_MS = 2000
+/** 본체는 제한 시간에 끝난다. 끝내기를 되풀이하는 시간까지 넉넉히 더한 뒤에 생긴 자식은 본체의 것일 수 없다. */
+const END_SLACK_MS = 60_000
 
 type StartedRecord = JobRecord & { pid: number; startedAt: number }
 
@@ -145,10 +147,11 @@ export class Recovery {
   }
 }
 
-const firstRoot = ({ pid, launchedAt, startedAt }: StartedRecord): Root => ({
+const firstRoot = ({ pid, launchedAt, startedAt, timeoutSec }: StartedRecord): Root => ({
   pid,
   from: (launchedAt ?? startedAt) - START_SLACK_MS,
   to: startedAt + START_SLACK_MS,
+  childrenUntil: startedAt + timeoutSec * 1000 + END_SLACK_MS,
 })
 
 const exactRoot = ({ pid, startedAt }: RunningProcess): Root => ({ pid, from: startedAt, to: startedAt })

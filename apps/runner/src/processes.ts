@@ -42,6 +42,8 @@ export interface Root {
   pid: number
   from: number
   to: number
+  /** 그 프로세스가 끝났을 때, 이 시각부터 생긴 직접 자식은 pid를 재사용한 다른 프로그램의 것이다. */
+  childrenUntil?: number
 }
 
 export interface ProcessTable {
@@ -60,11 +62,11 @@ export function matchDescendants({ sessionStart, processes }: ProcessTable, root
     // 로그아웃하거나 PC를 끄면 모두 끝난다. 그 전의 pid는 지금 아무 뜻이 없다.
     if (sessionStart !== undefined && root.to < sessionStart) return []
     const holder = processes.find(({ pid }) => pid === root.pid)
-    const alive = holder !== undefined && holder.startedAt >= root.from && holder.startedAt <= root.to
+    const alive = holder !== undefined && holder.pid !== process.pid && holder.startedAt >= root.from && holder.startedAt <= root.to
     // 부모가 죽어도 자식의 부모 pid는 남는다. 그 pid를 다른 프로세스가 쓴 뒤에 생긴 자식은 우리 것이 아니다.
     const reused = alive
       ? Infinity
-      : Math.min(holder?.startedAt ?? Infinity, ...roots.filter(({ pid, from }) => pid === root.pid && from > root.to).map(({ from }) => from))
+      : Math.min(root.childrenUntil ?? Infinity, holder?.startedAt ?? Infinity, ...roots.filter(({ pid, from }) => pid === root.pid && from > root.to).map(({ from }) => from))
     const found = alive ? [holder] : processes.filter((each) => isChild(each, root.pid, root.from) && each.startedAt < reused)
     // 도는 동안 늘어나는 배열이다. 부모보다 먼저 시작한 프로세스의 부모는 같은 pid를 쓰던 다른 프로세스다.
     for (const parent of found) {
@@ -75,8 +77,9 @@ export function matchDescendants({ sessionStart, processes }: ProcessTable, root
   return new Map(roots.map((root) => [root, find(root)]))
 }
 
+// 재사용된 pid가 이 Runner를 띄웠어도 자기 자신을 끝내면 안 된다.
 const isChild = (each: ProcessTable['processes'][number], parent: number, since: number) =>
-  each.parent === parent && each.startedAt >= since
+  each.pid !== process.pid && each.parent === parent && each.startedAt >= since
 
 // 시각은 지역 설정에 따라 달라지지 않게 숫자로 낸다. 0과 4는 Windows 자신이다.
 // winlogon.exe는 로그인 세션마다 하나씩 새로 뜬다. 빠른 시작으로 켜도 새로 뜨므로 켜진 시각보다 정확하다.
