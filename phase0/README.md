@@ -313,7 +313,7 @@ node ctl.mjs status
    powershell -ExecutionPolicy Bypass -File .\managed-settings.ps1
    ```
 
-   `OK`가 나와야 한다. 이미 파일이 있으면 바꾸지 않고 멈춘다.
+   `OK`가 나와야 한다. WSL 세션이 꺼지지 않도록 `disableWslSessions=false` 정책도 함께 넣는다. 내용이 다른 파일이나 값이 이미 있으면 바꾸지 않고 멈춘다.
 3. 개발용 옵션 없이 시작한다.
 
    ```powershell

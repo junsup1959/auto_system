@@ -1,7 +1,7 @@
 # 0단계 결과: 통신 검증
 
 - 최종 수정일: 2026-12-25
-- 변경 요약: 설정과 스크립트의 근거(내용, 이유, 공식 문서 주소와 요약) 추가. 16번(장시간 유휴)은 진행 중
+- 변경 요약: WSL 세션을 유지하기 위한 `disableWslSessions=false` 정책과 근거 추가. 16번(장시간 유휴)은 진행 중
 - 사용자 확인: **대기 중**. 확인을 받은 뒤 1단계로 넘어간다
 
 ## 결론
@@ -97,12 +97,19 @@
 
 - 내용: `channelsEnabled: true`, `allowedChannelPlugins: [{marketplace: "phase0-local", plugin: "phase0-bridge"}]`. 관리자 권한이 필요하다. 되돌리기는 같은 스크립트에 `-Remove`
 - 이유: 직접 만든 채널을 경고 없이 열려면 허용 목록에 있어야 하고, 이 키는 관리형 설정에서만 읽는다. 없으면 `--channels`로 열어도 채널이 등록되지 않는다(8번 항목).
-- 부작용: 기본 허용 목록을 대신하므로 다른 채널 플러그인은 함께 적어야 한다. 또 Claude 데스크톱 앱이 이 PC를 조직이 관리하는 기기로 보고 **WSL 세션을 기본으로 끈다.**
+- 부작용: 기본 허용 목록을 대신하므로 다른 채널 플러그인은 함께 적어야 한다. 또 Claude 데스크톱 앱이 이 PC를 조직이 관리하는 기기로 보고 WSL 세션을 기본으로 끈다. 사용자가 WSL 세션을 반드시 써야 하므로 아래 정책을 함께 넣는다.
 - 공식 문서와 요약
   - [Deploy managed settings](https://code.claude.com/docs/en/managed-settings.md): Windows의 파일 위치가 이 경로로 정해져 있다.
   - [allowedChannelPlugins](https://code.claude.com/docs/en/settings-reference.md#allowedchannelplugins): 적용 범위가 관리형 설정(`Managed`)뿐이고, 지정하면 기본 목록 대신 쓰인다.
   - [Channels](https://code.claude.com/docs/en/channels.md#restrict-which-channel-plugins-can-run): `channelsEnabled: true`가 함께 있어야 한다. 목록에 없는 플러그인을 넘기면 세션은 정상으로 시작하지만 채널은 등록되지 않는다.
-  - [Admin setup](https://code.claude.com/docs/en/admin-setup.md): 이 파일이 있으면 데스크톱 앱이 WSL 세션을 끈다. 다시 켜려면 레지스트리 정책이 필요하다.
+
+**`HKLM\SOFTWARE\Policies\Claude`의 `disableWslSessions` = `"false"` (`REG_SZ`)** (`phase0/managed-settings.ps1`이 함께 만듦)
+
+- 내용: 레지스트리 값 1개. 관리자 권한이 필요하다. `-Remove`로 파일과 함께 지운다.
+- 이유: 관리형 설정 파일이 있어도 데스크톱 앱에서 WSL 세션을 쓸 수 있게 한다. 값의 이름이 "끄기"이므로 `false`가 "끄지 않음"이다. `HKCU`에 넣으면 효과가 없어 `HKLM`에 넣는다.
+- 상태: 임시 위치에서 스크립트의 생성, 재실행, 삭제를 시험했다. **실제 PC에 적용한 뒤 WSL 세션이 열리는지는 아직 확인하지 않았다.**
+- 공식 문서와 요약: [WSL sessions in Claude Code Desktop](https://code.claude.com/docs/en/admin-setup.md#wsl-sessions-in-claude-code-desktop). 관리형 설정 파일이 있는 PC에서 WSL 세션을 켜려면 이 값을 `HKLM`에 `false`나 `0`으로 둔다. 파일은 그대로 두어도 되고, 앱을 다시 시작할 필요가 없다. 데스크톱 앱 v1.19367.0 이상이 필요하다(이 PC는 19.56994.1.0).
+- 참고: WSL 안의 Claude Code는 Windows의 관리형 설정을 읽지 않는다. 허용 채널을 WSL 안에서도 쓰려면 `wslInheritsWindowsSettings: true`나 WSL의 `/etc/claude-code/managed-settings.json`이 따로 필요하다(같은 문서). 시험하지 않았다.
 
 **플러그인 `phase0-bridge@phase0-local`**
 
@@ -150,4 +157,5 @@
 
 ## 사용자가 정할 것
 
-1. 업무 세션에서 `rtk` 같은 전역 hook을 그대로 둘지, 막을지
+1. 업무 세션을 Windows에서만 열지, WSL에서도 열지. 0단계는 네이티브 Windows에서만 확인했다
+2. 업무 세션에서 `rtk` 같은 전역 hook을 그대로 둘지, 막을지
