@@ -387,7 +387,7 @@ test('영구 삭제해도 외부 반영, 승인, 이벤트 기록은 남고 내�
   db.exec(`
     UPDATE runs SET request = '요청 내용';
     UPDATE steps SET result = '결과 내용', feedback = '의견 내용';
-    INSERT INTO approvals (id, work_id, kind, payload, state, reason) VALUES ('p', '${id}', 'step', '승인 내용', 'approved', '사유');
+    INSERT INTO approvals (id, work_id, kind, payload, state, reason, created_at) VALUES ('p', '${id}', 'step', '승인 내용', 'approved', '사유', 1);
     INSERT INTO effects (key, run_id, action, target, state) VALUES ('k', 'r', 'file.publish', 'reports', 'done');
     INSERT INTO messages (id, work_id, direction, body, state) VALUES ('m', '${id}', 'out', '대화', 'done');
   `)

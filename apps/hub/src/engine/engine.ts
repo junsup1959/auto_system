@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { type JobRunner, parseDefinition, type SessionTransport, type WorkDefinition } from '@hub/protocol'
+import { type DecideResult, type Decision, decideApproval } from '../approvals/approvals.ts'
 import type { ArtifactStore } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
@@ -11,6 +12,7 @@ import {
   UnsupportedStep,
 } from './steps/handler.ts'
 import { acceptReport, ackMessage, agentHandler, resendMessage, syncSession } from './steps/agent.ts'
+import { approvalHandler } from './steps/approval.ts'
 import { DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob } from './steps/job.ts'
 import { isKnownStatus, transition } from './transition.ts'
 
@@ -38,6 +40,7 @@ const HANDLERS: Partial<Record<Step['kind'], StepHandler>> = {
   script: jobHandler,
   check: jobHandler,
   agent: agentHandler,
+  approval: approvalHandler,
 }
 
 const ENDED = `('succeeded', 'failed', 'cancelled')`
@@ -122,6 +125,8 @@ export class Engine {
       if (outcome === 'succeeded') {
         const def = this.definition(run.work_id, run.version)
         const step = def.steps.find((s) => s.id === row.stepKey)!
+        // 승인은 decide로만 받는다. 확정으로 건너뛰면 보지 않은 것이 통과한다.
+        if (step.kind === 'approval') throw new Error(`승인 단계는 성공으로 확정할 수 없습니다: ${stepId}`)
         const problem = storeOutput(this.deps, { run, def, step, row, dir: runDir(this.deps, run) })
         if (problem !== undefined) throw new Error(`성공으로 확정할 수 없습니다. ${problem}`)
       }
@@ -130,6 +135,11 @@ export class Engine {
       transition(ctx, 'step', stepId, outcome, why)
       transition(ctx, 'run', runId, outcome === 'succeeded' ? 'running' : 'failed', why)
     })
+  }
+
+  /** 사용자의 승인 판정. 다음 tick이 이어 간다. */
+  decide(approvalId: string, d: Decision): DecideResult {
+    return decideApproval(this.deps, this.task, approvalId, d)
   }
 
   /** 세션이 지시를 받았다고 알렸다. */

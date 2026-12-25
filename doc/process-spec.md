@@ -1,9 +1,9 @@
 # 프로세스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 실행 권한(lease)과 쓰기 트랜잭션, 실행·단계·업무·메시지의 상태 전이를 적었다. `writeTx`가 async 함수를 거부하는 것과 업무 저장·영구 삭제 순서를 더했다. 실행 엔진의 흐름(준비, `script`·`check` 단계, 재시도, 복구, 취소, 확정)을 더했다. `agent` 단계와 메시지의 흐름, 입력 목록을 먼저 만드는 순서를 더했다.
+변경 요약: 새 문서. 실행 권한(lease)과 쓰기 트랜잭션, 실행·단계·업무·메시지의 상태 전이를 적었다. `writeTx`가 async 함수를 거부하는 것과 업무 저장·영구 삭제 순서를 더했다. 실행 엔진의 흐름(준비, `script`·`check` 단계, 재시도, 복구, 취소, 확정)을 더했다. `agent` 단계와 메시지의 흐름, 입력 목록을 먼저 만드는 순서를 더했다. 승인 상태와 `approval` 단계의 판정별 흐름을 더했다.
 
-지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent` 단계를 진행하는 실행 엔진이다. `approval`, `action` 단계, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다.
+지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval` 단계를 진행하는 실행 엔진이다. `action` 단계, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다.
 
 ## 실행 권한 (lease)
 
@@ -67,9 +67,16 @@
 | `acked` | `done`, `cancelled` |
 | `done`, `cancelled` | 없음 |
 
+### 승인 (`approval`)
+
+| 지금 상태 | 갈 수 있는 상태 |
+|---|---|
+| `pending` | `approved`, `changes_requested`, `rejected`, `invalidated` |
+| `approved`, `changes_requested`, `rejected`, `invalidated` | 없음 |
+
 ### 모르는 상태
 
-새 버전이 쓴 상태를 이전 버전이 만나면, 실행과 단계는 `needs_check`로만 갈 수 있고 업무와 메시지는 어디로도 갈 수 없다. 모르는 상태로 바꾸는 전이는 항상 거부한다.
+새 버전이 쓴 상태를 이전 버전이 만나면, 실행과 단계는 `needs_check`로만 갈 수 있고 업무, 메시지, 승인은 어디로도 갈 수 없다. 모르는 상태로 바꾸는 전이는 항상 거부한다.
 
 ### 함께 기록하는 값
 
@@ -81,7 +88,7 @@
 | 업무 | 복원할 때 | 위 두 값을 지운다 |
 | 메시지 | `sent`가 될 때마다 | `sent_at` |
 
-실행이 `failed`나 `cancelled`가 되면 그 실행의 `queued`, `sent`, `unconfirmed`, `acked` 메시지를 같은 트랜잭션에서 `cancelled`로 바꾼다. `transition` 안에서 하므로 실행을 끝내는 모든 길에 적용된다.
+실행이 `failed`나 `cancelled`가 되면 그 실행의 `queued`, `sent`, `unconfirmed`, `acked` 메시지를 같은 트랜잭션에서 `cancelled`로 바꾼다. `transition` 안에서 하므로 실행을 끝내는 모든 길에 적용된다. 그 실행의 `pending` 승인도 같은 곳에서 `invalidated`로 바꾼다.
 
 이벤트는 `type`이 `<kind>.status`, `payload`가 `{ id, from, to, reason, data }`다(`reason`, `data`는 넘기지 않으면 없다). `work_id`, `run_id`는 대상에서 찾아 채운다. 업무 이벤트와 실행에 속하지 않은 메시지의 이벤트는 `run_id`가 비어 있다.
 
@@ -136,7 +143,8 @@
 2. 일하는 업무가 `maxActiveSessions`개면 `pending`으로 두고 다음 tick까지 기다린다. `agent` 단계가 `running`이고 세션이 연결된 업무만 센다. `script`와 `check`는 이 제한을 받지 않는다.
 3. 지난 시도의 파일을 `in/previous/<output>`에 넣고 `out/<output>`을 비운다.
    - 바로 앞 시도의 산출물을 완료로 받았으면 보관한 사본을 넣는다.
-   - 바로 앞 시도가 실패했고 `out/<output>`이 있으면 `.left/<output>`으로 옮긴 뒤 그것을 넣는다. `.left`의 파일은 다음에 산출물을 받을 때까지 남으므로, 도중에 꺼지거나 실패가 이어져도 잃지 않는다.
+   - 바로 앞 시도가 지시를 받았고(`messages` 행이 있다), 산출물을 받지 못했고, `out/<output>`이 있으면 `.left/<output>`으로 옮긴 뒤 그것을 넣는다. `.left`의 파일은 다음에 산출물을 받을 때까지 남으므로, 도중에 꺼지거나 실패가 이어져도 잃지 않는다.
+     지시를 받기 전에 실패한 시도는 아무것도 만들지 않았으므로, 그때 `out/`에 있는 파일은 옮기지 않는다.
    - 실패한 시도가 남긴 파일이 없으면 그 전에 받은 산출물의 사본을 넣는다.
    - 사본이 없거나 바뀌었거나 파일을 다룰 수 없으면 단계의 실패다.
 4. 한 트랜잭션에서 단계를 `running`으로 바꾸고 지시를 `queued`로 저장한다.
@@ -158,11 +166,42 @@
 
 모든 단계가 `succeeded`면 실행도 `succeeded`다.
 
+### `approval` 단계
+
+시작: 한 트랜잭션에서 단계를 `pending → running → waiting`으로, 실행을 `waiting_approval`로 바꾸고 `pending` 승인을 만든 뒤 `approvals.created`를 남긴다. 그 뒤 tick은 아무것도 하지 않는다.
+
+보여 줄 목록(`approvals.payload`의 `shown`)은 `show`의 항목마다 `name`, `sha256`, 파일이면 사본 경로 `path`다. 그 항목을 만든 단계의 가장 최근 시도에서 가져온다.
+
+- 산출물 이름, 또는 `output`이 있는 단계의 id: 그 산출물 사본의 sha256. 사본이 없거나 바뀌었으면 `damaged: true`를 적는다.
+- `output`이 없는 단계의 id: 저장된 단계 결과를 모든 깊이에서 키 순으로 정렬한 JSON의 sha256. 결과가 없으면 `null`의 해시다.
+- 그 밖(`diff`, `review`): `UnsupportedStep` 오류다. 상태는 바꾸지 않는다.
+
+`artifact_hash`는 이름순으로 정렬한 `[{name, sha256}]` JSON의 sha256이다.
+
+판정(`decide`)은 한 트랜잭션에서 아래 순서로 확인한다.
+
+1. 없는 id는 오류다.
+2. `pending`이 아니면 `applied: false`와 그 상태를 돌려준다.
+3. 단계가 `waiting`이 아니거나 실행이 `waiting_approval`이 아니면 오류다.
+4. 모르는 판정, 반려와 수정 요청의 빈 사유, 10,000자를 넘는 사유, `onReject`가 없는 단계의 수정 요청은 오류다.
+5. 넘긴 해시가 `artifact_hash`와 다르면(어느 판정이든) 승인을 `invalidated`로 바꾸고 새 승인을 만든다.
+6. 승인(`approve`)은 사본을 모두 다시 해시한다. 없거나 바뀌었거나, 손상됨으로 보여 줬던 승인이면 5와 같이 무효로 한다. 수정 요청과 반려는 사본이 손상돼도 할 수 있다.
+
+| 판정 | 승인 | 단계 | 실행 | 그 뒤 |
+|---|---|---|---|---|
+| `approve` | `approved` | `succeeded` | `running` | 다음 tick이 다음 단계를 진행한다 |
+| `changes` | `changes_requested` | `cancelled`(사유) | `running` | `onReject.retryStep`부터 새 시도를 만들고 사유를 `feedback`에 넣는다 |
+| `reject` | `rejected` | `cancelled`(사유) | `cancelled`(사유) | 끝 |
+
+- 일시정지한 업무도 판정할 수 있다. 새 단계는 다시 켤 때까지 시작하지 않는다. `decide`는 `tick`을 부르지 않는다.
+- 승인은 단계의 시도 하나에 속한다. 뒤 단계의 실패로 승인한 단계를 지나 되돌아가면 새 시도가 새 승인을 만들며, 이전 승인은 `approved`로 남지만 새 시도에는 쓰이지 않는다.
+
 ### 실패와 재시도
 
 - `onFail`이 없거나, 이 실행에서 그 단계가 실패한 횟수가 `max`를 넘으면 단계와 실행을 `failed`로 끝낸다. `max: 2`면 세 번째 실패에서 끝난다. 시작하지 않은 뒤 단계는 `pending`으로 남는다.
 - 그 밖에는 `retryStep`과 그 뒤에 이어진 단계마다 `attempt`를 올린 새 `pending` 행을 넣고 `runs.rewound`를 남긴다. 아직 `pending`인 단계는 그대로 쓴다. 단계의 현재 상태는 `attempt`가 가장 큰 행이다.
 - `retryStep`의 새 행 `feedback`에 실패한 단계, 이유, 출력의 끝부분을 넣는다.
+- 지시에 넣는 의견이 10,000자를 넘으면 앞과 끝을 남기고 가운데를 빼며 `[N자 생략]`을 그 자리에 적는다.
 
 ### 취소
 
@@ -173,6 +212,7 @@
 `resolveStep`은 단계와 실행이 모두 `needs_check`일 때만 받는다. 단계의 `result`에 `{ confirmedBy: 'user', outcome }`을 저장한다.
 
 - `succeeded`: `output`이 있으면 `out/`에 비어 있지 않은 파일이 있어야 한다. 없으면 오류이고 상태는 그대로다. 실행은 `running`이 되어 다음 단계로 간다.
+- `approval` 단계는 `succeeded`로 확정할 수 없다. 승인은 `decide`로만 받는다.
 - `failed`: `onFail`을 따르지 않고 실행을 `failed`로 끝낸다.
 
 ## 업무 저장과 영구 삭제

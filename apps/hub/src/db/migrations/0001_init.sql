@@ -118,7 +118,8 @@ CREATE TABLE approvals (
   reason         TEXT,
   decided_by     TEXT,
   decided_via    TEXT,
-  decided_at     INTEGER
+  decided_at     INTEGER,
+  created_at     INTEGER NOT NULL
 );
 
 -- 감사 기록이라 업무나 실행을 지워도 남는다. 그래서 외래 키를 두지 않는다.

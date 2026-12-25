@@ -26,6 +26,7 @@ beforeEach(() => {
     INSERT INTO runs (id, work_id, version, trigger_kind, status, created_at) VALUES ('r', 'w', 1, 'manual', 'queued', 1);
     INSERT INTO steps (id, run_id, step_key, kind, status) VALUES ('s', 'r', 'draft', 'agent', 'pending');
     INSERT INTO messages (id, work_id, run_id, step_id, direction, body, state) VALUES ('m', 'w', 'r', 's', 'out', '본문', 'queued');
+    INSERT INTO approvals (id, work_id, run_id, step_id, kind, state, created_at) VALUES ('a', 'w', 'r', 's', 'step', 'pending', 1);
   `)
   clock = new FakeClock(1000)
   ctx = { db, lease: acquireLease(db, 'a', 10_000, clock.now())!, clock }
@@ -41,6 +42,7 @@ const target = {
   step: { table: 'steps', column: 'status', id: 's' },
   work: { table: 'works', column: 'status', id: 'w' },
   message: { table: 'messages', column: 'state', id: 'm' },
+  approval: { table: 'approvals', column: 'state', id: 'a' },
 } as const
 
 const setRaw = (kind: Kind, status: string) => {
@@ -100,6 +102,13 @@ const expected: Record<Kind, Record<string, string>> = {
     done: '',
     cancelled: '',
   },
+  approval: {
+    pending: 'approved changes_requested rejected invalidated',
+    approved: '',
+    changes_requested: '',
+    rejected: '',
+    invalidated: '',
+  },
 }
 
 const kinds = Object.keys(expected) as Kind[]
@@ -108,6 +117,7 @@ test.each(kinds)('%s: 전이 표에 있는 것만 허용한다', (kind) => {
   const states = [...Object.keys(expected[kind]), 'future_state']
   // 실행이 끝날 때 함께 취소되는 메시지는 아래에서 따로 본다.
   setRaw('message', 'done')
+  setRaw('approval', 'approved')
   for (const from of states) {
     // 휴지통에서 복원하는 전이는 지우기 전 상태에 따라 다르다.
     const origins = kind === 'work' && from === 'trashed' ? ['draft', 'archived'] : [null]
@@ -140,6 +150,15 @@ test.each([['failed', 'cancelled'], ['cancelled', 'cancelled'], ['succeeded', 'q
     setRaw('run', 'running')
     move('run', to)
     expect(statusOf('message')).toBe(state)
+  },
+)
+
+test.each([['failed', 'invalidated'], ['cancelled', 'invalidated'], ['succeeded', 'pending']])(
+  '실행이 %s로 끝나면 기다리던 승인은 %s가 된다',
+  (to, state) => {
+    setRaw('run', 'running')
+    move('run', to)
+    expect(statusOf('approval')).toBe(state)
   },
 )
 

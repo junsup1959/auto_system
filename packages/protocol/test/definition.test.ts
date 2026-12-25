@@ -98,6 +98,12 @@ test('1단계에서 못 쓰는 기능은 활성화 문제로 알린다', () => {
     .toEqual(expect.arrayContaining(['workspace.kind', 'steps.5.action']))
 })
 
+test('근거가 없는 show의 diff와 review는 활성화 문제다', () => {
+  const paths = activationProblems(ok(login)).map((p) => p.path)
+  expect(paths).toEqual(expect.arrayContaining(['steps.4.show.0', 'steps.4.show.2']))
+  expect(paths).not.toContain('steps.4.show.1')
+})
+
 test('collab 단계는 활성화 문제다', () => {
   const def = ok(YAML.stringify({
     id: 'a', name: 'a', project: 'p', type: 'document', lifetime: 'once', dataPolicy: 'external_ok',

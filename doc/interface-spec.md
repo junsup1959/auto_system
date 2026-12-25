@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다. `agent` 단계의 지시와 보고를 더했다.
+변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다. `agent` 단계의 지시와 보고를 더했다. 승인 함수, `approvals.created`, `approvals.created_at`을 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent` 단계)이다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계)이다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -11,6 +11,7 @@
 - 모르는 키는 오류다. `__proto__` 키도 버리지 않고 오류로 돌려준다.
 - YAML 경고(알 수 없는 태그 등)도 오류로 돌려주며 화면이나 stderr에 출력하지 않는다.
 - `activationProblems(def)`: 정의는 맞지만 아직 실행할 수 없는 기능의 목록. 비어 있어야 활성화할 수 있다.
+- 승인의 `show`에 적은 `diff`, `review`는 같은 이름의 단계나 산출물이 없으면 아직 실행할 수 없는 기능(`steps.N.show.M`)이다.
 - 예시: `packages/protocol/test/fixtures/weekly-report.yaml`, `login-improvement.yaml`
 
 ### 최상위 항목
@@ -86,7 +87,7 @@
 | `JobRunner` | `start(spec)`, `query(jobId)`, `kill(jobId)` | `start`는 같은 `jobId`로 두 번 불러도 한 번만 실행. `command`는 인자 배열. 세 요청은 Runner에 닿지 못했을 때만 거부하고, 응답이 없어도 제한 시간 안에 반드시 끝난다. 프로그램을 시작하지 못한 것은 `query`가 `exited`, `exitCode: null`, `outputTail`의 이유로 알린다 |
 | `SessionTransport` | `send(workId, msg)`, `status(workId)` | `status`는 `offline`, `connected`. `send`는 전송까지만 보장하고, 응답이 없어도 제한 시간 안에 반드시 끝난다 |
 
-상태 이름: `RunStatus`, `StepStatus`, `WorkStatus`, `MessageState`
+상태 이름: `RunStatus`, `StepStatus`, `WorkStatus`, `MessageState`, `ApprovalState`
 
 ## DB (`@hub/hub`)
 
@@ -109,7 +110,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `renewLease(db, lease, ttlMs, now)` | 잃었으면 `LeaseLostError` |
 | `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`. `fn`이 async 함수면 부르지 않고 `TypeError`, promise를 돌려주면 되돌리고 `TypeError` |
 | `assertLease(ctx)` | 쓰지 않고 확인만 한다. 잃었으면 `LeaseLostError` |
-| `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`. 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
+| `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`, `approval`. 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
 
 `transition`은 `<kind>.status` 이벤트(`payload`: `{ id, from, to, reason, data }`)를 남긴다.
 
@@ -144,6 +145,8 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`), lease를 잃었으면 `LeaseLostError` |
 | `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
 | `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나 산출물이 없으면 `Error` |
+| `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Error`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
+| `artifactHash([{ name, sha256 }])` | 이름순으로 정렬한 JSON의 sha256(`approvals/approvals.ts`) |
 | `ack(workId, messageId)` | `ToolResult`. 아래 "지시와 보고" |
 | `completeStep(workId, { runId, stepId, outputs, summary })` | `ToolResult` |
 | `failStep(workId, { runId, stepId, reason })` | `ToolResult` |
@@ -156,6 +159,8 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `runs.created` | `{ version }` |
 | `runs.prepared` | `{ inputs: [{ id, path, files: [{ path, size, sha256 }], skipped }] }` |
 | `runs.rewound` | `{ retryStep, steps }` |
+| `approvals.created` | `{ id, stepId, artifactHash }` |
+| `approval.status` | `{ id, from, to, reason }`. 상태 전이 이벤트 |
 | `jobs.status` | `{ id, state, exitCode }`. `state`는 `running`, `exited`, `unknown`이며 `running`에는 `exitCode`가 없다 |
 | `runner.unreachable` | `{ jobId, message }`. 연결이 끊긴 동안 작업마다 한 번 |
 | `runner.reachable` | `{ jobId }`. 끊겼던 작업의 연결이 돌아왔을 때. 시작 요청이 받아들여져 돌아온 것이면 `jobs.status`(`running`)도 함께 남긴다 |
@@ -172,7 +177,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | 식별 | `run_id`, `step_id`, 실행 폴더와 그 안의 `in`, `templates`의 절대 경로 |
 | 목표 | 단계의 `goal` |
 | 이번 실행의 요청 | `startRun`의 `request` |
-| 수정 요청과 지난 실패 | `steps.feedback`. 10,000자까지 |
+| 수정 요청과 지난 실패 | `steps.feedback`. 10,000자까지. 넘으면 가운데를 뺀다 |
 | 만들 산출물 | `out/<output>`의 절대 경로. `output`이 없으면 "없음" |
 | 지난 시도의 파일 | `in/previous/<output>`의 절대 경로. 완료로 받은 산출물의 사본인지, 실패한 시도가 남긴 파일(완료로 받은 것이 아님)인지 제목에 적는다. 둘 다 없으면 뺀다 |
 | 앞 단계의 결과 | 산출물이 보관된 성공한 단계마다 id와 `out/`의 절대 경로 |
@@ -232,7 +237,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(수정 요청 의견), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | → steps |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | → runs, steps |
-| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at | → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }` | → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `effects` | key, run_id, action, target, state, result, planned_path, updated_at | key 고유. 감사 기록이라 외래 키 없음 |
 | `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `leases` | name, holder, epoch, expires_at | 기본키 name(이름당 1행) |

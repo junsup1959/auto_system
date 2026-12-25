@@ -721,6 +721,40 @@ test('지난 파일을 옮긴 뒤 저장하기 전에 꺼져도 잃거나 잘못
   expect(lastBody()).not.toContain(ACCEPTED)
 })
 
+test('받은 뒤의 시도가 지시 없이 준비에서 실패해도 받은 산출물을 실패한 것으로 알리지 않는다', async () => {
+  h.start(work(CHECKED))
+  await h.tick()
+  write('받은 글')
+  complete()
+  await h.tick()
+  vi.spyOn(h.artifacts, 'verify').mockReturnValueOnce(false)
+  h.runner.finish(1)
+  await h.tick()
+  expect([h.attempts('draft'), sent().length]).toEqual([3, 2])
+  expect(readFileSync(previousFile(), 'utf8')).toBe('받은 글')
+  expect(lastBody()).toContain(ACCEPTED)
+  expect(lastBody()).not.toContain(LEFT)
+})
+
+test('긴 의견은 앞과 끝을 남기고 가운데를 뺀다', async () => {
+  h.start(work([`${DRAFT}`, 'id: v, kind: check, needs: [draft], run: v.py, onFail: { retryStep: draft, max: 1 }']))
+  await h.tick()
+  write('1')
+  complete()
+  await h.tick()
+  // 잘리는 두 경계에 이모지가 걸려도 반으로 자르지 않는다.
+  const tail = `처음 ${'😀'.repeat(8_000)} 마지막 오류`
+  h.runner.finish(1, {}, { tail })
+  await h.tick()
+  const feedback = /## 수정 요청과 지난 실패\n([\s\S]*?)\n\n## /.exec(lastBody())![1]!
+  expect(feedback.length).toBeLessThanOrEqual(10_000)
+  expect(feedback.startsWith('단계 v 실패: 종료 코드 1\n처음 ')).toBe(true)
+  expect(feedback.endsWith(' 마지막 오류')).toBe(true)
+  expect(feedback.isWellFormed()).toBe(true)
+  const [mark, count] = /\n\[(\d+)자 생략\]\n/.exec(feedback)!
+  expect(feedback.length - mark!.length + Number(count)).toBe(`단계 v 실패: 종료 코드 1\n${tail}`.length)
+})
+
 test('긴 보고는 잘라서 저장하고 얼마나 뺐는지 적는다', async () => {
   h.start(retrying)
   await h.tick()
@@ -735,10 +769,10 @@ test('긴 보고는 잘라서 저장하고 얼마나 뺐는지 적는다', async
   expect(kept(reason).isWellFormed()).toBe(true)
 
   await h.tick()
-  // 이미 자른 글을 의견으로 다시 잘라도 뺀 글자 수가 맞는다.
+  // 이미 자른 글을 의견으로 다시 줄여도 앞의 표시는 끝에 남는다.
   const feedback = /## 수정 요청과 지난 실패\n([\s\S]*?)\n\n## /.exec(lastBody())![1]!
   expect(feedback.length).toBeLessThanOrEqual(10_000)
-  expect(kept(feedback).length + Number(/\[(\d+)자/.exec(feedback)![1])).toBe('단계 draft 실패: '.length + long.length)
+  expect(feedback.endsWith(reason.slice(-100))).toBe(true)
 
   write('1')
   expect(complete({ summary: 'x'.repeat(10_001), outputs: ['y'.repeat(1_001), ...Array(149).fill('a')] })).toEqual(OK)

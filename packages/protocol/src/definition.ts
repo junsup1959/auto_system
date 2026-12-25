@@ -256,7 +256,14 @@ export function activationProblems(def: WorkDefinition): Problem[] {
   def.steps.forEach((step, i) => {
     if (step.kind === 'collab') report(`steps.${i}.kind`, 'collab 단계')
     if (step.kind === 'check' && step.command !== undefined) report(`steps.${i}.command`, '프로젝트 명령')
-    if (step.kind === 'approval' && step.by) report(`steps.${i}.by`, `${step.by} 승인`)
+    if (step.kind === 'approval') {
+      if (step.by) report(`steps.${i}.by`, `${step.by} 승인`)
+      // 같은 이름의 단계나 산출물이 없으면 아직 보여 줄 내용이 없다.
+      step.show.forEach((item, j) => {
+        const made = def.steps.some((s) => s.id === item || ('output' in s && s.output === item))
+        if (BUILTIN_SHOW.includes(item) && !made) report(`steps.${i}.show.${j}`, `show의 ${item}`)
+      })
+    }
     if (step.kind === 'action' && step.action !== 'file.publish') report(`steps.${i}.action`, step.action)
   })
   return problems

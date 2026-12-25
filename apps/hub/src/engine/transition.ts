@@ -1,4 +1,4 @@
-import type { MessageState, RunStatus, StepStatus, WorkStatus } from '@hub/protocol'
+import type { ApprovalState, MessageState, RunStatus, StepStatus, WorkStatus } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, inWriteTx } from '../db/lease.ts'
 
@@ -14,6 +14,7 @@ interface Statuses {
   step: StepStatus
   work: WorkStatus
   message: MessageState
+  approval: ApprovalState
 }
 type Kind = keyof Statuses
 
@@ -60,6 +61,13 @@ const TABLE: { [K in Kind]: Record<Statuses[K], readonly Statuses[K][]> } = {
     done: [],
     cancelled: [],
   },
+  approval: {
+    pending: ['approved', 'changes_requested', 'rejected', 'invalidated'],
+    approved: [],
+    changes_requested: [],
+    rejected: [],
+    invalidated: [],
+  },
 }
 
 const SELECT: Record<Kind, string> = {
@@ -67,6 +75,7 @@ const SELECT: Record<Kind, string> = {
   step: 'SELECT s.status, r.work_id, s.run_id FROM steps s JOIN runs r ON r.id = s.run_id WHERE s.id = ?',
   work: 'SELECT status, id AS work_id, NULL AS run_id, trashed_from FROM works WHERE id = ?',
   message: 'SELECT state AS status, work_id, run_id FROM messages WHERE id = ?',
+  approval: 'SELECT state AS status, work_id, run_id FROM approvals WHERE id = ?',
 }
 
 interface Row {
@@ -91,7 +100,7 @@ export function isKnownStatus(kind: Kind, status: string): boolean {
   return Object.hasOwn(TABLE[kind], status)
 }
 
-/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 실패나 취소로 끝나면 끝나지 않은 메시지도 취소한다. */
+/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 실패나 취소로 끝나면 끝나지 않은 메시지를 취소하고 기다리던 승인을 무효로 한다. */
 export function transition(
   ctx: Ctx,
   kind: Kind,
@@ -119,6 +128,8 @@ export function transition(
       db.prepare('UPDATE works SET status = ? WHERE id = ?').run(to, id)
       if (to === 'trashed') db.prepare('UPDATE works SET trashed_at = ?, trashed_from = ? WHERE id = ?').run(now, from, id)
       if (from === 'trashed') db.prepare('UPDATE works SET trashed_at = NULL, trashed_from = NULL WHERE id = ?').run(id)
+    } else if (kind === 'approval') {
+      db.prepare('UPDATE approvals SET state = ? WHERE id = ?').run(to, id)
     } else {
       db.prepare('UPDATE messages SET state = ? WHERE id = ?').run(to, id)
       if (to === 'sent') db.prepare('UPDATE messages SET sent_at = ? WHERE id = ?').run(now, id)
@@ -141,6 +152,10 @@ export function transition(
         .pluck()
         .all(id) as string[]
       for (const message of open) transition(ctx, 'message', message, 'cancelled', { reason: `실행이 끝났습니다 (${to})` })
+      const pending = db.prepare(`SELECT id FROM approvals WHERE run_id = ? AND state = 'pending' ORDER BY rowid`).pluck().all(id)
+      for (const approval of pending as string[]) {
+        transition(ctx, 'approval', approval, 'invalidated', { reason: `실행이 끝났습니다 (${to})` })
+      }
     }
   })()
 }

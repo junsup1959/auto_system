@@ -159,7 +159,7 @@ function prepareFiles({ ctx, artifacts }: Deps, { run, step, row, dir }: Task): 
     const left = resolveInside(dir, `.left/${name}`)
     if (row.attempt === 1 || earlier?.attempt === row.attempt - 1) {
       rmSync(left, { force: true })
-    } else if (statSync(output, { throwIfNoEntry: false })?.isFile()) {
+    } else if (instructed(ctx, run.id, step.id, row.attempt - 1) && statSync(output, { throwIfNoEntry: false })?.isFile()) {
       mkdirSync(dirname(left), { recursive: true })
       renameSync(output, left)
     }
@@ -184,6 +184,13 @@ function prepareFiles({ ctx, artifacts }: Deps, { run, step, row, dir }: Task): 
   }
 }
 
+/** 그 시도가 지시를 받았는가. 받지 못한 시도는 out에 아무것도 만들지 않았다. */
+function instructed({ db }: Ctx, runId: string, stepKey: string, attempt: number): boolean {
+  return db
+    .prepare(`SELECT 1 FROM messages m JOIN steps s ON s.id = m.step_id WHERE s.run_id = ? AND s.step_key = ? AND s.attempt = ?`)
+    .get(runId, stepKey, attempt) !== undefined
+}
+
 function instruction({ ctx, works }: Deps, { run, def, step, row, dir }: Task, files: Extract<Files, { ok: true }>): string {
   const { goal } = agentStep(step)
   const { request } = ctx.db.prepare('SELECT request FROM runs WHERE id = ?').get(run.id) as { request: string | null }
@@ -200,7 +207,7 @@ function instruction({ ctx, works }: Deps, { run, def, step, row, dir }: Task, f
   const sections: [string, string | null | undefined][] = [
     ['목표', goal],
     ['이번 실행의 요청', request],
-    ['수정 요청과 지난 실패', feedback && cap(feedback, MAX_TEXT)],
+    ['수정 요청과 지난 실패', feedback && cutMiddle(feedback, MAX_TEXT)],
     ['만들 산출물', files.output ?? '없음'],
     [
       files.previous?.from === 'left' ? '실패한 시도가 남긴 파일 (완료로 받은 것이 아님, 참고용)' : '지난번에 완료로 받은 산출물 (참고용 사본)',
@@ -233,17 +240,24 @@ function agentStep(step: Step): AgentStep {
 /** 세션의 요청을 거부한다. 트랜잭션을 되돌리고 이유를 돌려준다. */
 class Refused extends Error {}
 
-const CUT = /\n\[(\d+)자 생략\]$/
-
-/** max자를 넘으면 뒤를 자르고 뺀 글자 수를 적는다. 이미 자른 글이면 그때 뺀 수를 더한다. */
+/** max자를 넘으면 뒤를 자르고 뺀 글자 수를 적는다. */
 function cap(text: string, max: number): string {
   if (text.length <= max) return text
-  const cut = CUT.exec(text)
-  const body = cut ? text.slice(0, cut.index) : text
   // 표시를 넣을 자리를 남기고, 글자(서로게이트 쌍)를 반으로 자르지 않는다.
-  const kept = body.slice(0, max - 30).replace(/[\uD800-\uDBFF]$/, '')
-  return `${kept}\n[${Number(cut?.[1] ?? 0) + body.length - kept.length}자 생략]`
+  const kept = head(text, max - 30)
+  return `${kept}\n[${text.length - kept.length}자 생략]`
 }
+
+/** max자를 넘으면 가운데를 뺀다. 실패한 검사의 출력은 끝부분에 원인이 있다. */
+function cutMiddle(text: string, max: number): string {
+  if (text.length <= max) return text
+  const half = Math.floor((max - 30) / 2)
+  const first = head(text, half)
+  const last = text.slice(-half).replace(/^[\uDC00-\uDFFF]/, '')
+  return `${first}\n[${text.length - first.length - last.length}자 생략]\n${last}`
+}
+
+const head = (text: string, length: number): string => text.slice(0, length).replace(/[\uD800-\uDBFF]$/, '')
 
 function capOutputs(outputs: string[]): string[] {
   const names = outputs.map((o) => cap(o, MAX_OUTPUT_NAME))
