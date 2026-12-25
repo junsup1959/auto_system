@@ -35,6 +35,7 @@ export interface OutboundMessage {
 }
 
 export interface SessionTransport {
+  /** 전송까지만 보장한다. 응답이 없어도 구현이 제한 시간을 두고 반드시 끝낸다. */
   send(workId: string, msg: OutboundMessage): Promise<void>
   status(workId: string): 'offline' | 'connected'
 }

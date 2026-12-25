@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다.
+변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다. `agent` 단계의 지시와 보고를 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check` 단계)이다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent` 단계)이다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -61,7 +61,7 @@
 
 - 단계 `id`와 파일 산출물 이름은 겹치지 않는다. 산출물 이름은 대소문자와 `/`, `\`를 구분하지 않고 비교한다.
 - `show`와 `artifact`가 산출물을 가리킬 때는 `output`에 적은 글자 그대로 적어야 한다(대소문자, 구분자 포함).
-- `inputs`의 `id`는 대소문자를 구분하지 않고 겹치지 않으며, Windows 장치 이름(`aux` 등)은 쓸 수 없다. 입력을 이 이름의 폴더로 복사하기 때문이다.
+- `inputs`의 `id`는 대소문자를 구분하지 않고 겹치지 않으며, Windows 장치 이름(`aux` 등)과 `previous`는 쓸 수 없다. 입력을 이 이름의 폴더로 복사하고, `in/previous/`에는 시스템이 지난 산출물을 넣기 때문이다.
 - `needs`는 있는 단계만 가리키고 순환하지 않는다.
 - `retryStep`은 자신이나 선행 단계(`needs`를 따라 거슬러 올라간 단계)다.
 - `show`는 선행 단계의 산출물, 선행 단계의 id, `diff`, `review`만 쓸 수 있다.
@@ -84,7 +84,7 @@
 |---|---|---|
 | `Clock` | `now(): number` | 엔진이 시각을 받는 곳 |
 | `JobRunner` | `start(spec)`, `query(jobId)`, `kill(jobId)` | `start`는 같은 `jobId`로 두 번 불러도 한 번만 실행. `command`는 인자 배열. 세 요청은 Runner에 닿지 못했을 때만 거부하고, 응답이 없어도 제한 시간 안에 반드시 끝난다. 프로그램을 시작하지 못한 것은 `query`가 `exited`, `exitCode: null`, `outputTail`의 이유로 알린다 |
-| `SessionTransport` | `send(workId, msg)`, `status(workId)` | `status`는 `offline`, `connected` |
+| `SessionTransport` | `send(workId, msg)`, `status(workId)` | `status`는 `offline`, `connected`. `send`는 전송까지만 보장하고, 응답이 없어도 제한 시간 안에 반드시 끝난다 |
 
 상태 이름: `RunStatus`, `StepStatus`, `WorkStatus`, `MessageState`
 
@@ -136,7 +136,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 처리 순서는 [process-spec.md](process-spec.md)의 "실행 흐름"에 있다.
 
-`new Engine({ ctx, works, artifacts, runner, transport, workspaceRoot, interpreters?, limits? })`. `workspaceRoot`는 `Works`의 `workspaces`와 같은 폴더여야 한다. `interpreters`를 넘기면 아래 기본값을 모두 대신한다. `limits`는 `{ maxActiveSessions, ackTimeoutSec }`(기본값 2, 120)이고 `transport`와 함께 아직 쓰지 않는다.
+`new Engine({ ctx, works, artifacts, runner, transport, workspaceRoot, interpreters?, limits? })`. `workspaceRoot`는 `Works`의 `workspaces`와 같은 폴더여야 한다. `interpreters`를 넘기면 아래 기본값을 모두 대신한다. `limits`는 `{ maxActiveSessions, ackTimeoutSec }`(기본값 2, 120)이다.
 
 | 함수 | 결과와 오류 |
 |---|---|
@@ -144,6 +144,11 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`), lease를 잃었으면 `LeaseLostError` |
 | `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
 | `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나 산출물이 없으면 `Error` |
+| `ack(workId, messageId)` | `ToolResult`. 아래 "지시와 보고" |
+| `completeStep(workId, { runId, stepId, outputs, summary })` | `ToolResult` |
+| `failStep(workId, { runId, stepId, reason })` | `ToolResult` |
+| `resend(messageId)` | 없음. 다시 보낼 수 없으면 이유가 든 `Error` |
+| `sessionChanged(workId)` | 없음. 실행 상태만 맞춘다. 모르는 업무면 아무것도 하지 않는다 |
 | `readySteps(def, latest)`, `rewind(def, latest, retryStep)` | 시작할 수 있는 단계, 새 시도가 필요한 단계의 id. `latest`는 단계마다 가장 최근 시도 |
 
 | 이벤트 | `payload` |
@@ -153,7 +158,37 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `runs.rewound` | `{ retryStep, steps }` |
 | `jobs.status` | `{ id, state, exitCode }`. `state`는 `running`, `exited`, `unknown`이며 `running`에는 `exitCode`가 없다 |
 | `runner.unreachable` | `{ jobId, message }`. 연결이 끊긴 동안 작업마다 한 번 |
-| `runner.reachable` | `{ jobId }`. 끊겼던 작업의 연결이 돌아왔을 때 |
+| `runner.reachable` | `{ jobId }`. 끊겼던 작업의 연결이 돌아왔을 때. 시작 요청이 받아들여져 돌아온 것이면 `jobs.status`(`running`)도 함께 남긴다 |
+| `messages.send_failed` | `{ id, message }`. `transport.send`가 실패했을 때 |
+
+### 지시와 보고
+
+`agent` 단계 하나에 지시 메시지 1건을 보낸다. 원본은 `apps/hub/src/engine/steps/agent.ts`, 상태의 흐름은 [process-spec.md](process-spec.md)의 "`agent` 단계"에 있다.
+
+`transport.send(workId, { messageId, runId, stepId, body })`로 나간다. `stepId`는 `steps.id`라 다시 할 때마다 다르고, `messageId`는 `stepId`와 같다. `body`는 한국어 글이며 아래를 담는다. 값이 없는 항목은 뺀다.
+
+| 항목 | 내용 |
+|---|---|
+| 식별 | `run_id`, `step_id`, 실행 폴더와 그 안의 `in`, `templates`의 절대 경로 |
+| 목표 | 단계의 `goal` |
+| 이번 실행의 요청 | `startRun`의 `request` |
+| 수정 요청과 지난 실패 | `steps.feedback` |
+| 만들 산출물 | `out/<output>`의 절대 경로. `output`이 없으면 "없음" |
+| 지난번에 만든 산출물 | `in/previous/<output>`의 절대 경로. 지난 시도의 산출물이 보관돼 있을 때만 |
+| 앞 단계의 결과 | 산출물이 보관된 성공한 단계마다 id와 `out/`의 절대 경로 |
+| 업무 지침 | 실행이 시작할 때 버전의 `instructions.md` 전체 |
+| 보고 | 끝나면 `complete_step`, 할 수 없으면 `fail_step`. 외부에 반영하지 않는다 |
+
+`ack`, `completeStep`, `failStep`은 `ToolResult`를 돌려준다. `{ ok: true }` 또는 `{ ok: false, error }`이고 `error`는 한국어 이유다. 잘못된 요청에는 예외를 던지지 않으며, 거부하면 아무것도 바뀌지 않는다. lease를 잃었으면 `LeaseLostError`를 던진다. `workId`는 호출하는 쪽이 토큰으로 확인한 업무여야 한다.
+
+| 요청 | 받는다 | 거부한다 |
+|---|---|---|
+| `ack` | `sent`, `unconfirmed`. 이미 `acked`, `done`이면 쓰지 않고 `ok` | 모르는 id, 다른 업무의 메시지, `cancelled`, `queued` |
+| `completeStep` | 진행 중인 최근 시도이고 `output` 파일이 비어 있지 않을 때. 이미 성공한 단계면 쓰지 않고 `ok` | 모르는 단계, 다른 업무의 단계, 지난 시도, `failed`, `cancelled`, 아직 보내지 않은 지시, 산출물이 없거나 비었거나 보관할 수 없음, 형식 오류 |
+| `failStep` | 진행 중인 최근 시도. 이미 실패한 단계면 쓰지 않고 `ok` | 위와 같음(산출물은 보지 않는다). 성공한 단계 |
+
+- 진행 중이란 단계가 `running`이고 실행이 `running`이나 `waiting_session`인 것이다.
+- `outputs`는 `steps.result`에 `{ summary, outputs }`로 기록만 한다. 받을지는 정의의 `output`으로 정하고 `outputs`의 경로는 읽지 않는다.
 
 ### 스크립트 규격
 
@@ -219,6 +254,13 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `foreign_keys = ON` | 없는 실행의 단계 같은 행을 막는다. better-sqlite3가 기본으로 켜지만 빌드 설정에 기대지 않는다 | https://www.sqlite.org/foreignkeys.html#fk_enable | 외래 키 검사는 연결마다 켜야 하며 앞으로의 기본값을 가정하지 말라고 한다. |
 | `busy_timeout = 5000` | WAL 전환 뒤의 읽기와 쓰기가 잠겨 있을 때 바로 실패하지 않고 5초까지 기다린다. WAL 전환에는 적용하지 않는다(아래 행). 값은 자체 결정 | https://www.sqlite.org/pragma.html#pragma_busy_timeout | 잠겨 있을 때 기다리는 시간을 밀리초로 정한다. |
 | WAL 전환 재시도: `SQLITE_BUSY`면 10 ms 간격으로 모두 5초까지, 그동안 `busy_timeout = 0` (자체 결정) | 두 프로세스가 새 DB 파일을 동시에 열면 `busy_timeout`이 있어도 한쪽이 바로 `SQLITE_BUSY`를 받는다(시험에서 재시도 전 40회 중 14회, 재시도 뒤 100회 중 0회). 5초가 지나면 연결을 닫고 오류를 그대로 던진다 | https://www.sqlite.org/c3ref/busy_handler.html | 교착이 생길 수 있다고 판단하면 busy handler를 부르지 않고 `SQLITE_BUSY`를 돌려준다. |
+
+아래는 `limits`의 기본값이다(`apps/hub/src/engine/engine.ts`). `Engine`에 `limits`를 넘기면 바뀐다. PC 설정은 바꾸지 않는다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `maxActiveSessions: 2` (자체 결정, ARCHITECTURE.md 7장) | 여러 업무가 구독 한도를 한꺼번에 쓰지 않게 한다. 부작용은 나머지 업무의 `agent` 단계가 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `ackTimeoutSec: 120` (자체 결정, ARCHITECTURE.md 7장) | 채널은 수신 확인을 주지 않으므로 전달되지 않은 지시를 알아낼 시간이 필요하다. 세션이 바빠 늦은 `ack`는 `unconfirmed`가 된 뒤에도 받는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 
 아래는 스크립트 실행 명령의 기본값이다(`apps/hub/src/engine/steps/job.ts`의 `DEFAULT_INTERPRETERS`). 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 지우거나 `interpreters`로 다른 값을 넘긴다. 확인 날짜는 2026-12-25다.
 

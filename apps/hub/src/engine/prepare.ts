@@ -54,25 +54,39 @@ async function copyFile(from: string, to: string): Promise<Omit<CopiedFile, 'pat
   }
 }
 
+/** 복사할 것. 경로는 모두 '/'로 구분한 상대 경로이고 상위 폴더가 먼저다. */
+interface Tree {
+  from: string
+  dirs: string[]
+  files: string[]
+  skipped: string[]
+}
+
 /** 폴더 안의 링크와 junction은 복사하지 않고 skipped에 적는다. */
-async function copyTree(from: string, to: string): Promise<{ files: CopiedFile[]; skipped: string[] }> {
-  const files: CopiedFile[] = []
-  const skipped: string[] = []
+async function listTree(from: string): Promise<Tree> {
+  const tree: Tree = { from, dirs: [], files: [], skipped: [] }
   const walk = async (rel: string) => {
-    await mkdir(join(to, rel), { recursive: true })
+    tree.dirs.push(rel)
     const names = await reading(join(from, rel), readdir(join(from, rel)))
     for (const name of names.sort()) {
       const path = rel === '' ? name : `${rel}/${name}`
       const full = join(from, path)
       // readdir의 종류는 클라우드 동기화 파일도 링크로 볼 수 있어 lstat을 쓴다.
       const stat = await reading(full, lstat(full))
-      if (stat.isSymbolicLink()) skipped.push(path)
+      if (stat.isSymbolicLink()) tree.skipped.push(path)
       else if (stat.isDirectory()) await walk(path)
-      else files.push({ path, ...(await copyFile(full, join(to, path))) })
+      else tree.files.push(path)
     }
   }
   await walk('')
-  return { files, skipped }
+  return tree
+}
+
+async function copyTree({ from, dirs, files }: Tree, to: string): Promise<CopiedFile[]> {
+  for (const dir of dirs) await mkdir(join(to, dir), { recursive: true })
+  const copied: CopiedFile[] = []
+  for (const path of files) copied.push({ path, ...(await copyFile(join(from, path), join(to, path))) })
+  return copied
 }
 
 /** 둘 다 실제 경로여야 한다. path.relative는 Windows에서 대소문자를 구분하지 않는다. */
@@ -112,17 +126,23 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
 
   try {
     await rm(temp, { recursive: true, force: true })
-    for (const name of ['in', 'out', 'templates']) await mkdir(join(temp, name), { recursive: true })
-
-    const inputs: ({ id: string; path: string } & Awaited<ReturnType<typeof copyTree>>)[] = []
+    await mkdir(parent, { recursive: true })
+    // 임시 폴더를 만들기 전에 목록을 모두 만든다. 겹침 검사가 알아보지 못한 이름으로 작업 공간을 읽어도 복사가 끝난다.
+    const sources: { id: string; path: string; tree: Tree }[] = []
     for (const { id, path } of def.inputs) {
       await assertOutsideWorkspace(path, deps.workspaceRoot, join(parent, '..'))
-      const copied = await copyTree(path, join(temp, 'in', id))
-      if (copied.files.length === 0) throw new InputError(`입력 폴더에 파일이 없습니다: ${path}`)
-      inputs.push({ id, path, ...copied })
+      const tree = await listTree(path)
+      if (tree.files.length === 0) throw new InputError(`입력 폴더에 파일이 없습니다: ${path}`)
+      sources.push({ id, path, tree })
+    }
+
+    for (const name of ['in', 'out', 'templates']) await mkdir(join(temp, name), { recursive: true })
+    const inputs: { id: string; path: string; files: CopiedFile[]; skipped: string[] }[] = []
+    for (const { id, path, tree } of sources) {
+      inputs.push({ id, path, files: await copyTree(tree, join(temp, 'in', id)), skipped: tree.skipped })
     }
     const templates = join(works.versionDir(run.work_id, run.version), 'templates')
-    if (existsSync(templates)) await copyTree(templates, join(temp, 'templates'))
+    if (existsSync(templates)) await copyTree(await listTree(templates), join(temp, 'templates'))
 
     writeTx(ctx, () => {
       if (!waiting()) return

@@ -98,15 +98,34 @@ export class FakeRunner implements JobRunner {
   }
 }
 
+/** 세션 쪽을 대신한다. 보고는 테스트가 엔진 함수를 직접 불러서 한다. */
 export class FakeTransport implements SessionTransport {
+  /** 실제로 나간 것만 순서대로 */
   readonly sent: { workId: string; msg: OutboundMessage }[] = []
+  /** true면 전송이 실패한다. */
+  failing = false
+  /** 내보내기 직전과 상태를 답하기 직전에 부른다. 그 순간에 일어난 일을 흉내 낸다. */
+  beforeSend: (() => void) | undefined
+  beforeStatus: (() => void) | undefined
+  private readonly closed = new Set<string>()
+
+  offline(workId: string): void {
+    this.closed.add(workId)
+  }
+
+  online(workId: string): void {
+    this.closed.delete(workId)
+  }
 
   async send(workId: string, msg: OutboundMessage): Promise<void> {
+    this.beforeSend?.()
+    if (this.failing) throw new Error('세션에 보낼 수 없습니다')
     this.sent.push({ workId, msg })
   }
 
-  status(): 'offline' | 'connected' {
-    return 'connected'
+  status(workId: string): 'offline' | 'connected' {
+    this.beforeStatus?.()
+    return this.closed.has(workId) ? 'offline' : 'connected'
   }
 }
 

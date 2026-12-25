@@ -667,3 +667,20 @@ test.each(['succeeded', 'failed'] as const)('%s로 확정하면 사용자가 확
   h.engine.resolveStep(stepId, outcome)
   expect(JSON.parse(h.stepRow('a').result!)).toEqual({ confirmedBy: 'user', outcome })
 })
+
+test('연결이 끊겼다 돌아와 작업을 다시 실행하면 그 사실을 한 번 남긴다', async () => {
+  h.start(single(', idempotent: true'))
+  await h.tick()
+  const job = last().jobId
+  h.runner.down = true
+  await h.tick()
+  h.runner.forget(job)
+  h.runner.down = 'start'
+  for (let i = 0; i < 5; i++) await h.tick()
+  expect(h.events('jobs.status')).toHaveLength(1)
+  h.runner.down = false
+  for (let i = 0; i < 3; i++) await h.tick()
+  expect(h.runner.startsOf(job)).toBe(2)
+  expect(h.events('jobs.status')).toEqual([{ id: job, state: 'running' }, { id: job, state: 'running' }])
+  expect(h.events('runner.reachable')).toHaveLength(1)
+})

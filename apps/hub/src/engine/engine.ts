@@ -4,11 +4,13 @@ import type { ArtifactStore } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
-import { readySteps } from './graph.ts'
+import { readySteps, type StepRow } from './graph.ts'
 import { prepareRun, runDir } from './prepare.ts'
 import {
-  type Deps, insertStep, latestSteps, needsCheck, type RunRow, type Step, type StepHandler, storeOutput, UnsupportedStep,
+  type Deps, insertStep, latestSteps, needsCheck, type RunRow, type Step, type StepHandler, storeOutput, type Task,
+  UnsupportedStep,
 } from './steps/handler.ts'
+import { acceptReport, ackMessage, agentHandler, resendMessage, syncSession } from './steps/agent.ts'
 import { DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob } from './steps/job.ts'
 import { isKnownStatus, transition } from './transition.ts'
 
@@ -29,9 +31,13 @@ export interface EngineDeps {
   limits?: Limits
 }
 
+/** 세션의 도구 호출에 돌려주는 답 */
+export type ToolResult = { ok: true } | { ok: false; error: string }
+
 const HANDLERS: Partial<Record<Step['kind'], StepHandler>> = {
   script: jobHandler,
   check: jobHandler,
+  agent: agentHandler,
 }
 
 const ENDED = `('succeeded', 'failed', 'cancelled')`
@@ -129,6 +135,32 @@ export class Engine {
     })
   }
 
+  /** 세션이 지시를 받았다고 알렸다. */
+  ack(workId: string, messageId: string): ToolResult {
+    return ackMessage(this.deps, workId, messageId)
+  }
+
+  /** 세션의 완료 보고. outputs는 기록만 하고, 받을지는 정의의 output 파일로 정한다. */
+  completeStep(workId: string, a: { runId: string; stepId: string; outputs: string[]; summary: string }): ToolResult {
+    return acceptReport(this.deps, this.task, workId, { ...a, done: 'succeeded' })
+  }
+
+  /** 세션이 수행할 수 없다고 보고했다. onFail을 따른다. */
+  failStep(workId: string, a: { runId: string; stepId: string; reason: string }): ToolResult {
+    return acceptReport(this.deps, this.task, workId, { ...a, done: 'failed' })
+  }
+
+  /** 사용자가 unconfirmed 지시를 다시 보낸다. 보낼 수 없으면 이유를 던진다. */
+  resend(messageId: string): void {
+    resendMessage(this.deps, messageId)
+  }
+
+  /** 세션이 연결되거나 끊겼다. 상태만 맞추고 보내는 것은 tick이 한다. */
+  sessionChanged(workId: string): void {
+    const runs = this.deps.ctx.db.prepare(`${RUN} WHERE r.work_id = ? AND r.status IN ('running', 'waiting_session')`).all(workId)
+    for (const run of runs as RunRow[]) syncSession(this.deps, run)
+  }
+
   private async loop(): Promise<void> {
     // ticking이 채워진 뒤에 시작한다.
     await Promise.resolve()
@@ -170,22 +202,34 @@ export class Engine {
       .all() as { job_id: string; id: string; work_id: string }[]
     for (const job of orphans) await attempt(job.id, () => reapJob(this.deps, job, job.job_id))
 
-    const open = db
-      .prepare(`SELECT id FROM runs WHERE status NOT IN ('queued', 'needs_check', 'succeeded', 'failed', 'cancelled') ORDER BY created_at, rowid`)
-      .pluck()
-      .all() as string[]
-    for (const id of open) await attempt(id, () => this.advance(id))
+    const openRuns = (order: string) =>
+      db
+        .prepare(
+          `SELECT r.id FROM runs r JOIN works w ON w.id = r.work_id
+           WHERE r.status NOT IN ('queued', 'needs_check', 'succeeded', 'failed', 'cancelled') ORDER BY ${order} r.created_at, r.rowid`,
+        )
+        .pluck()
+        .all() as string[]
+    /** 세션을 쓰는 단계를 시작할 차례인 실행 */
+    const waiting = new Set<string>()
+    for (const id of openRuns('')) await attempt(id, () => this.advance(id, waiting))
 
     // 앞 실행이 끝나면 같은 업무의 다음 실행이 나온다. 준비하지 못한 실행은 이번에 다시 보지 않는다.
     const seen = new Set<string>()
     for (;;) {
       const next = this.nextRuns().filter((run) => !seen.has(run.id))
-      if (next.length === 0) return [...errors.values()]
+      if (next.length === 0) {
+        if (waiting.size === 0) return [...errors.values()]
+        const ids = openRuns('w.priority DESC,').filter((id) => waiting.has(id))
+        waiting.clear()
+        for (const id of ids) await attempt(id, () => this.advance(id))
+        continue
+      }
       for (const run of next) {
         seen.add(run.id)
         await attempt(run.id, async () => {
           await prepareRun(this.deps, run, this.definition(run.work_id, run.version))
-          await this.advance(run.id)
+          await this.advance(run.id, waiting)
         })
       }
     }
@@ -204,8 +248,8 @@ export class Engine {
     return queued.filter((run) => !works.has(run.work_id) && works.add(run.work_id))
   }
 
-  /** 기다려야 할 때까지 한 단계씩 진행한다. 매번 DB를 다시 읽는다. */
-  private async advance(runId: string): Promise<void> {
+  /** 기다려야 할 때까지 한 단계씩 진행한다. 매번 DB를 다시 읽는다. waiting을 넘기면 세션을 쓰는 단계는 시작하지 않고 거기에 넣는다. */
+  private async advance(runId: string, waiting?: Set<string>): Promise<void> {
     const { ctx } = this.deps
     for (;;) {
       const run = this.run(runId)
@@ -218,6 +262,7 @@ export class Engine {
         writeTx(ctx, () => needsCheck(ctx, { run, row }, UNKNOWN_STATUS))
         return
       }
+      if (syncSession(this.deps, run)) continue
       if (rows.every((r) => r.status === 'succeeded')) {
         writeTx(ctx, () => transition(ctx, 'run', runId, 'succeeded'))
         return
@@ -233,10 +278,20 @@ export class Engine {
 
       const handler = HANDLERS[step.kind]
       if (!handler) throw new UnsupportedStep(step.kind, step.id)
+      if (!current && handler.usesSession && waiting) {
+        waiting.add(runId)
+        return
+      }
       const task = { run, def, step, row, dir: runDir(this.deps, run) }
       const changed = current ? await handler.resume(this.deps, task) : await handler.start(this.deps, task)
       if (!changed) return
     }
+  }
+
+  private readonly task = (runId: string, row: StepRow): Task => {
+    const run = this.run(runId)
+    const def = this.definition(run.work_id, run.version)
+    return { run, def, step: def.steps.find((s) => s.id === row.stepKey)!, row, dir: runDir(this.deps, run) }
   }
 
   private run(runId: string): RunRow {

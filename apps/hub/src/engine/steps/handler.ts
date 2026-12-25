@@ -34,6 +34,8 @@ export interface Task {
  * await 뒤에는 상태가 바뀌었을 수 있으므로 쓰기 전에 unchanged를 확인한다.
  */
 export interface StepHandler {
+  /** Claude 세션을 쓴다. 자리가 모자랄 수 있어 다른 실행을 모두 본 뒤 우선순위대로 시작한다. */
+  usesSession?: boolean
   /** pending 단계를 시작한다. */
   start(deps: Deps, task: Task): Promise<boolean>
   /** running이나 waiting인 단계를 이어 간다. 다시 시작한 뒤에도 여기로 온다. */

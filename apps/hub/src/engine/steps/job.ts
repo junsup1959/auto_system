@@ -77,7 +77,7 @@ async function launch(deps: Deps, task: Task): Promise<boolean> {
          ON CONFLICT (id) DO UPDATE SET command = excluded.command, started_at = excluded.started_at`,
       )
       .run(row.id, row.id, JSON.stringify(made.command), ctx.clock.now())
-    // 연결되지 않아 되풀이하는 시작은 다시 적지 않는다.
+    // 연결되지 않아 되풀이하는 시작은 다시 적지 않는다. 실제로 시작되면 아래에서 적는다.
     if (!inOutage(ctx, run, row.id)) jobEvent(ctx, run, { id: row.id, state: 'running' })
     return made
   })
@@ -89,7 +89,7 @@ async function launch(deps: Deps, task: Task): Promise<boolean> {
     unreachable(ctx, run, row.id, error)
     return false
   }
-  reached(ctx, run, row.id)
+  reached(ctx, run, row.id, { started: true })
   return false
 }
 
@@ -186,17 +186,23 @@ function inOutage({ db }: Ctx, run: JobRun, jobId: string): boolean {
 /** Runner에 닿지 못했다. 이어지는 동안 tick마다 쌓이지 않게 작업마다 한 번만 적는다. */
 function unreachable(ctx: Ctx, run: JobRun, jobId: string, error: unknown): void {
   assertLease(ctx)
-  if (!inOutage(ctx, run, jobId)) runnerEvent(ctx, run, 'runner.unreachable', { jobId, message: String(error) })
+  if (inOutage(ctx, run, jobId)) return
+  writeTx(ctx, () => runnerEvent(ctx, run, 'runner.unreachable', { jobId, message: String(error) }))
 }
 
 /**
  * 연결이 돌아왔다. 그래야 다음에 끊긴 것을 새로 적는다.
  * unknown은 넣지 않는다. 시작 요청만 실패하는 동안 tick마다 두 이벤트가 번갈아 쌓인다.
+ * 끊긴 동안 적지 않은 시작(started)은 여기서 한 번 적는다.
  */
-function reached(ctx: Ctx, run: JobRun, jobId: string): void {
-  if (inOutage(ctx, run, jobId)) runnerEvent(ctx, run, 'runner.reachable', { jobId })
+function reached(ctx: Ctx, run: JobRun, jobId: string, { started = false } = {}): void {
+  if (!inOutage(ctx, run, jobId)) return
+  writeTx(ctx, () => {
+    runnerEvent(ctx, run, 'runner.reachable', { jobId })
+    if (started) jobEvent(ctx, run, { id: jobId, state: 'running' })
+  })
 }
 
 function runnerEvent(ctx: Ctx, run: JobRun, type: string, payload: unknown): void {
-  writeTx(ctx, () => appendEvent(ctx.db, { type, workId: run.work_id, runId: run.id, payload }, ctx.clock.now()))
+  appendEvent(ctx.db, { type, workId: run.work_id, runId: run.id, payload }, ctx.clock.now())
 }

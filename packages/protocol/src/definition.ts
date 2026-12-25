@@ -111,6 +111,8 @@ export const workDefinitionSchema = z
     // 입력은 in/<id> 폴더로 복사한다.
     const inputs = new Set<string>()
     def.inputs.forEach(({ id }, i) => {
+      // 다시 할 때 지난 산출물을 in/previous에 넣는다.
+      if (id.toLowerCase() === 'previous') report(['inputs', i, 'id'], `시스템이 쓰는 이름입니다: ${id}`)
       if (!isInsidePath(id)) report(['inputs', i, 'id'], `폴더 이름으로 쓸 수 없는 id입니다: ${id}`)
       if (inputs.has(id.toLowerCase())) report(['inputs', i, 'id'], `입력 id가 겹칩니다: ${id}`)
       inputs.add(id.toLowerCase())
