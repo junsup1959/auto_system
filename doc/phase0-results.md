@@ -1,7 +1,7 @@
 # 0단계 결과: 통신 검증
 
 - 최종 수정일: 2026-12-25
-- 변경 요약: 17번(경고 없는 연결) 통과를 반영. 채널이 등록되지 않아도 연결된 것으로 보이는 문제 추가. 로그인 때 자동 시작을 설계에 넣기로 결정. 16번(장시간 유휴)은 진행 중
+- 변경 요약: 설정과 스크립트의 근거(내용, 이유, 공식 문서 주소와 요약) 추가. 16번(장시간 유휴)은 진행 중
 - 사용자 확인: **대기 중**. 확인을 받은 뒤 1단계로 넘어간다
 
 ## 결론
@@ -86,6 +86,60 @@
 - 승인 요청의 `input_preview`와 `description`은 길면 가운데가 생략되고 비밀값은 `[REDACTED]`로 바뀐다. 이런 요청은 "전체 내용이 아님"으로 표시해야 한다. 짧은 명령의 `description`은 실제로 `Run shell command`뿐이었다.
 - HTTP hook의 기본 제한 시간은 600초이므로 짧게(시험에서는 5초) 지정해야 한다. 2xx가 아닌 응답은 도구를 막지 않는다.
 - `allowedEnvVars`에 없는 환경 변수는 오류 없이 빈 값이 된다.
+
+## 설정과 스크립트의 근거
+
+공식 문서는 2026-12-25에 열어 확인했다.
+
+### PC에 남는 설정
+
+**`C:\Program Files\ClaudeCode\managed-settings.json`** (`phase0/managed-settings.ps1`이 만듦)
+
+- 내용: `channelsEnabled: true`, `allowedChannelPlugins: [{marketplace: "phase0-local", plugin: "phase0-bridge"}]`. 관리자 권한이 필요하다. 되돌리기는 같은 스크립트에 `-Remove`
+- 이유: 직접 만든 채널을 경고 없이 열려면 허용 목록에 있어야 하고, 이 키는 관리형 설정에서만 읽는다. 없으면 `--channels`로 열어도 채널이 등록되지 않는다(8번 항목).
+- 부작용: 기본 허용 목록을 대신하므로 다른 채널 플러그인은 함께 적어야 한다. 또 Claude 데스크톱 앱이 이 PC를 조직이 관리하는 기기로 보고 **WSL 세션을 기본으로 끈다.**
+- 공식 문서와 요약
+  - [Deploy managed settings](https://code.claude.com/docs/en/managed-settings.md): Windows의 파일 위치가 이 경로로 정해져 있다.
+  - [allowedChannelPlugins](https://code.claude.com/docs/en/settings-reference.md#allowedchannelplugins): 적용 범위가 관리형 설정(`Managed`)뿐이고, 지정하면 기본 목록 대신 쓰인다.
+  - [Channels](https://code.claude.com/docs/en/channels.md#restrict-which-channel-plugins-can-run): `channelsEnabled: true`가 함께 있어야 한다. 목록에 없는 플러그인을 넘기면 세션은 정상으로 시작하지만 채널은 등록되지 않는다.
+  - [Admin setup](https://code.claude.com/docs/en/admin-setup.md): 이 파일이 있으면 데스크톱 앱이 WSL 세션을 끈다. 다시 켜려면 레지스트리 정책이 필요하다.
+
+**플러그인 `phase0-bridge@phase0-local`**
+
+- 내용: 마켓플레이스 등록은 `~/.claude/settings.json`에, 플러그인 사용은 `C:\work\hub-phase0\.claude\settings.local.json`에 기록된다. 되돌리기는 [phase0/README.md](../phase0/README.md) 17번
+- 이유: 허용 목록은 플러그인만 받으므로 bridge를 플러그인으로 묶어야 한다. 다른 폴더의 세션에 영향을 주지 않도록 `--scope local`로 설치했다.
+- 공식 문서와 요약: [Create a marketplace](https://code.claude.com/docs/en/plugins/create-marketplace.md). 마켓플레이스는 플러그인 목록을 담은 `marketplace.json`이 있는 폴더나 저장소다.
+
+### 세션 시작 옵션 (`phase0/start-session.ps1`)
+
+| 옵션 | 이유 | 공식 문서와 요약 |
+|---|---|---|
+| `--dangerously-load-development-channels server:bridge` | 허용 목록에 없는 채널을 시험한다. 열 때마다 경고를 확인해야 한다 | [Channels reference](https://code.claude.com/docs/en/channels-reference.md#test-during-the-research-preview): 허용 목록 검사만 건너뛴다. `--mcp-config`로 준 서버를 쓰는 조합은 **공식 문서에 없음**. 1번 시험으로 확인했다 |
+| `--channels plugin:...` | 허용 목록에 있는 채널을 경고 없이 연다 | [Channels](https://code.claude.com/docs/en/channels.md): 세션마다 옵션으로 켜야 하며, MCP 설정에 있는 것만으로는 메시지를 넣을 수 없다 |
+| `--session-id`, `--resume` | 업무와 세션을 1대 1로 묶고 이어 연다 | [CLI reference](https://code.claude.com/docs/en/cli-reference.md): 지정한 UUID로 시작하거나 그 ID의 세션을 이어 간다. `/clear` 뒤에 ID가 바뀌는 것은 14번 시험으로 확인했다 |
+| `--settings`, `--mcp-config`, `--append-system-prompt-file` | 사용자 설정 파일을 고치지 않고 이 세션에만 적용한다 | [CLI reference](https://code.claude.com/docs/en/cli-reference.md): `--settings`는 이 세션에서만 같은 키를 덮어쓰고, 목록형 값은 대부분 합쳐진다. 그래서 전역 `rtk` hook도 함께 적용된다 |
+| `--agents` | 서브에이전트 정의를 세션마다 고정한다 | [CLI reference](https://code.claude.com/docs/en/cli-reference.md): JSON으로 정의하며 잘못된 값이면 시작하지 않는다. 파일 경로는 `--print`에서만 받는다 |
+
+### 세션 설정 (`.run/session/settings.json`)
+
+| 설정 | 이유 | 공식 문서와 요약 |
+|---|---|---|
+| `crossSessionInbound: "refuse"` | 다른 세션이 Hub를 거치지 않고 지시하지 못하게 한다 | [Cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging.md): `refuse`면 다른 세션의 메시지를 전달하지 않고 버린다 |
+| `permissions.ask`, `permissions.allow` | 원격 승인을 시험할 명령만 묻고, bridge 도구는 묻지 않는다 | [Permissions](https://code.claude.com/docs/en/permissions.md): 거부, 확인, 허용 순서로 검사하고 먼저 맞는 규칙을 쓴다. 더 좁은 허용 규칙이 있어도 확인 규칙이 이긴다 |
+| HTTP hook, `timeout: 5` | Hub가 멈춰도 도구 호출이 오래 기다리지 않게 한다. 5초는 자체 결정 | [Hooks](https://code.claude.com/docs/en/hooks.md#timeouts): HTTP hook의 기본 제한 시간은 600초다. 실패나 2xx가 아닌 응답은 도구를 막지 않는다 |
+| hook의 `headers`, `allowedEnvVars` | 토큰을 설정 파일에 적지 않고 환경 변수로 넘긴다 | [Hooks](https://code.claude.com/docs/en/hooks.md): 목록에 없는 환경 변수는 빈 문자열로 바뀐다 |
+| `SessionEnd` hook | 세션 종료를 Hub에 알린다 | [Hooks](https://code.claude.com/docs/en/hooks.md#sessionend-input): `SessionEnd`는 기본 제한 시간이 1.5초로 짧다 |
+
+### 스크립트의 동작
+
+| 동작 | 이유 | 공식 문서와 요약 |
+|---|---|---|
+| `ANTHROPIC_API_KEY`가 있으면 멈춤 | 구독 대신 API로 과금되는 것을 막는다 | [Environment variables](https://code.claude.com/docs/en/env-vars.md): 이 키가 있으면 로그인돼 있어도 구독 대신 쓰인다. 대화형에서는 처음 한 번 확인한다 |
+| `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 등이 있으면 멈춤 | 채널 사용 여부를 조회하지 못할 수 있다 | [Environment variables](https://code.claude.com/docs/en/env-vars.md): 비어 있지 않은 값이면 필수가 아닌 통신을 끈다 |
+| MCP SDK 1.32.3 고정 | `2026-07-28` 개정판으로 협상되면 채널이 등록되지 않는다 | [Channels](https://code.claude.com/docs/en/channels.md#restrict-which-channel-plugins-can-run), [MCP](https://code.claude.com/docs/en/mcp.md): 허용 목록에 있어도 이 개정판이면 등록되지 않는다. `MCP_PROTOCOL_NEGOTIATION=legacy`로 이전 방식을 강제할 수 있다 |
+| `powershell -ExecutionPolicy Bypass -File` | Windows 기본값은 스크립트 실행을 막는다. 이 옵션은 실행하는 프로세스에만 적용돼 PC 설정을 바꾸지 않는다 | [about_Execution_Policies](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_execution_policies?view=powershell-5.1): Windows 클라이언트의 기본값은 `Restricted`이고, `Bypass`는 아무것도 막지 않는다 |
+| `.ps1`을 UTF-8(BOM)으로 저장 | BOM이 없으면 PowerShell 5.1에서 한글이 깨진다 | [about_Character_Encoding](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_character_encoding?view=powershell-5.1): BOM이 없으면 Windows PowerShell이 스크립트를 잘못 해석할 수 있다 |
+| `Start-Process -Verb RunAs` | 관리자 설정을 만드는 창만 권한을 올린다 | [Start-Process](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.management/start-process?view=powershell-5.1): `RunAs`로 관리자 권한 프로세스를 시작한다 |
 
 ## 확인하지 못한 것
 

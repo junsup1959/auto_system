@@ -623,7 +623,7 @@ claude --name weekly-report `
 
 - `<root>`는 운영 폴더(16.2)다.
 - 다시 시작할 때는 `--session-id` 대신 `--resume <UUID>`를 쓴다. `/clear`를 하면 `session_id`가 바뀌므로, 처음 만든 UUID가 아니라 `SessionStart`가 마지막으로 알린 ID를 쓴다.
-- **확인 창 줄이기:** bridge를 로컬 마켓플레이스의 플러그인으로 만들고, `C:\Program Files\ClaudeCode\managed-settings.json`에 `channelsEnabled: true`와 `allowedChannelPlugins`를 등록한다. 그러면 위의 개발용 옵션 대신 `--channels plugin:<이름>@<마켓플레이스>`로 실행해 매번 뜨는 채널 경고가 없어진다. 0단계에서 Max 요금제로 되는 것을 확인했다. 이 방식에서는 bridge 도구 이름이 `mcp__plugin_<플러그인>_bridge__*`로 바뀌므로 허용 규칙도 맞춘다. 이 목록은 기본 허용 목록을 대신하므로 다른 채널 플러그인을 쓰려면 함께 적는다.
+- **확인 창 줄이기:** bridge를 로컬 마켓플레이스의 플러그인으로 만들고, `C:\Program Files\ClaudeCode\managed-settings.json`에 `channelsEnabled: true`와 `allowedChannelPlugins`를 등록한다. 그러면 위의 개발용 옵션 대신 `--channels plugin:<이름>@<마켓플레이스>`로 실행해 매번 뜨는 채널 경고가 없어진다. 0단계에서 Max 요금제로 되는 것을 확인했다. 이 방식에서는 bridge 도구 이름이 `mcp__plugin_<플러그인>_bridge__*`로 바뀌므로 허용 규칙도 맞춘다. 이 목록은 기본 허용 목록을 대신하므로 다른 채널 플러그인을 쓰려면 함께 적는다. 이 파일이 있으면 Claude 데스크톱 앱이 WSL 세션을 기본으로 끈다.
 - **자동 시작 [확정]:** Windows 로그인 때 작업 스케줄러가 `start-work.ps1 -All`을 실행한다.
   - 세션에는 터미널 화면이 필요하므로 작업은 "사용자가 로그온할 때만 실행"으로 등록하고, 업무마다 터미널 창을 따로 연다. 로그인하기 전에는 열리지 않는다.
   - Supervisor도 로그인 때 시작하므로 Hub가 응답할 때까지 기다린 뒤 세션을 연다. 5분 안에 응답하지 않으면 열지 않고 로그에 남긴다. [기본값]
