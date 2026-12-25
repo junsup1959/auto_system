@@ -1,9 +1,9 @@
 # 프로세스 정의서
 
-최종 수정일: 2026-12-25
-변경 요약: 새 문서. 실행 권한(lease)과 쓰기 트랜잭션, 실행·단계·업무·메시지의 상태 전이를 적었다. `writeTx`가 async 함수를 거부하는 것과 업무 저장·영구 삭제 순서를 더했다. 실행 엔진의 흐름(준비, `script`·`check` 단계, 재시도, 복구, 취소, 확정)을 더했다. `agent` 단계와 메시지의 흐름, 입력 목록을 먼저 만드는 순서를 더했다. 승인 상태와 `approval` 단계의 판정별 흐름을 더했다. 외부 반영 상태와 `action` 단계(`file.publish`)의 흐름, 실행이 끝날 때 남은 단계를 취소하는 규칙을 더했다. 폴더에 닿을 수 없는 저장은 `needs_check`로 두고, 폴더 목록을 트랜잭션 밖에서 읽게 고쳤다. 강제 종료와 이어 가기를 더했다. 수정 요청이 열려 있는 기간, 이 버전이 다룰 수 없는 정의·단계·메시지 상태의 `needs_check` 처리와 이어서 진행(`resumeRun`), 출력 한도 초과, 시스템 파일만 있는 입력 폴더를 더했다.
+최종 수정일: 2026-12-26
+변경 요약: Runner가 죽었다가 다시 떴을 때 남은 프로그램을 찾고 기다리는 절차와 그 설정의 근거를 더했다.
 
-지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진이다. 다른 `action`, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다.
+지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진이다. 다른 `action`, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 `Jobs`가 있으며 이를 띄우는 프로세스는 아직 없다.
 
 ## 실행 권한 (lease)
 
@@ -270,6 +270,37 @@ Hub가 꺼지면 새 Hub가 lease를 얻고(이전 lease가 만료됐거나 hold
 
 작업이 도는 중에는 쓰기가 없으므로 Runner도 함께 꺼진 경우는 자리를 정해 따로 확인한다(`e2e-crash-scripts.test.ts`). `collect`, `verify`, `render`마다 Runner가 작업을 시작한 뒤, 그리고 Runner의 `exited` 답을 받고 기록하기 전에 둘 다 끈다. `check`이거나 `idempotent: true`면 한 번 더 실행해 모두 두 번이고, 아니면 한 번만 실행하고 `needs_check`가 되어 사용자의 성공, 실패 확정을 따른다.
 
+### Runner가 죽었다가 다시 떴을 때
+
+Runner가 죽으면 직접 띄운 프로그램(본체)은 함께 죽지만, 그 프로그램이 띄운 프로그램은 계속 돌 수 있다. 이때 `unknown`이라고 답하면 Hub가 같은 스크립트를 하나 더 시작하므로, 남은 것이 모두 끝난 뒤에만 `unknown`이라고 답한다. 원본은 `apps/runner/src/recovery.ts`와 `processes.ts`다. 새 Runner는 요청에 답하기 전에 `Jobs.recover()`를 한 번 부른다.
+
+1. `runner/jobs/`에서 `result.json`이 없는 작업을 고른다. `job.json`에 `pid`가 없거나 `lost: true`인 작업은 바로 `unknown`이다. 남은 것이 없으면 프로세스를 조회하지 않는다.
+2. Windows의 프로세스 목록을 한 번 조회해 작업마다 남은 프로그램을 찾는다.
+   - 지금의 Windows 로그인 세션보다 먼저 시작한 작업은 남은 것이 없다. 로그아웃하거나 PC를 끄면 모두 끝나고, 그 전의 pid는 다른 프로그램이 쓸 수 있기 때문이다.
+   - 본체는 pid가 같고, 띄우기 직전(`launchedAt`)부터 직후(`startedAt`)까지의 앞뒤 2초 안에 시작한 프로세스다.
+   - 본체가 없으면 부모 pid가 본체의 pid인 프로세스가 자식이다. 그 pid를 지금 다른 프로세스가 쓰거나 더 나중의 작업이 썼으면, 그보다 먼저 시작한 것만 자식이다.
+   - 자식의 자식도 같은 방법으로 잇는다. 부모보다 먼저 시작한 프로세스는 뺀다.
+3. 남은 것이 없으면 `job.json`에 `lost: true`를 적고 `unknown`이라고 답한다. 다음부터는 그 pid를 찾지 않는다. 같은 작업을 다시 시작하면 새 기록이 되어 지워진다.
+4. 남은 것이 있으면 `running`이다. 다시 시작하라는 요청에는 아무 일도 하지 않는다. 1초마다 pid가 살아 있는지 보고, 모두 없어졌거나 60초가 지났으면 다시 조회한다. 그사이 늘어난 후손이 있으면 계속 기다리고, 없으면 3으로 간다.
+5. 종료 요청이 오거나 처음 시작한 때부터 잰 제한 시간이 지나면 다시 조회해 pid와 시작 시각이 여전히 같은 것만 끝낸다. 남아 있으면 5초마다 되풀이한다. 다시 떴을 때 이미 제한 시간이 지났으면 곧바로 끝낸다.
+
+어떻게 끝나도 종료 코드를 알 수 없으므로 결과는 `unknown`이다.
+
+| 문제 | 처리 |
+|---|---|
+| 처음 조회에 실패, 작업 폴더나 `result.json`, `job.json`을 읽을 수 없음 | `recover`가 실패한다. 모르는 채로 답하지 않도록 Runner는 요청을 받으면 안 된다 |
+| 그 뒤의 조회에 실패 | `running`으로 두고 1초부터 5초까지 간격을 늘려 다시 한다. 처음과 12번째마다 `runner.log`에 남긴다 |
+| `job.json`의 내용이 잘못됨 | 남은 프로그램을 찾지 못하므로 `unknown`으로 답하고, Runner가 뜰 때마다 `runner.log`에 남긴다 |
+| 끝낼 수 없음(권한 등) | `running`으로 두고 되풀이하며 처음과 12번째마다 `runner.log`에 남긴다 |
+| `lost: true`를 적을 수 없음 | `runner.log`에 남기고 `unknown`으로 답한다. 다음에 뜰 때 다시 찾는다 |
+
+알려진 한계:
+
+- 프로그램을 띄운 뒤 `job.json`에 pid를 적기 전의 아주 짧은 사이에 Runner가 죽으면, 그 사이 스크립트가 띄운 프로그램은 찾지 못하고 `unknown`이 된다.
+- 중간 프로세스가 먼저 끝난 후손은 찾지 못한다.
+- 본체가 죽은 뒤 그 pid를 쓴 다른 프로그램이 자식을 남기고 이미 끝났으면, 그 자식을 우리 것으로 볼 수 있다. 그러면 `running`으로 남다가 제한 시간에 그 프로그램을 끝낸다.
+- 시작 시각은 PC의 시계로 비교한다. 로그인한 뒤 작업을 시작하기 전에 시계를 로그인 시각보다 뒤로 돌렸으면 살아 있는 작업을 `unknown`으로 볼 수 있다. Runner를 전과 다른 로그인 세션에서 띄운 때도 같다.
+
 ### 실패와 재시도
 
 - `onFail`이 없거나, 이 실행에서 그 단계가 실패한 횟수가 `max`를 넘으면 단계와 실행을 `failed`로 끝낸다. `max: 2`면 세 번째 실패에서 끝난다. 시작하지 않은 뒤 단계는 `cancelled`가 된다.
@@ -333,3 +364,14 @@ Hub가 꺼지면 새 Hub가 lease를 얻고(이전 lease가 만료됐거나 hold
 | `writeTx`, `acquireLease`, `renewLease`를 `BEGIN IMMEDIATE`로 시작 (`apps/hub/src/db/lease.ts`) | lease를 확인한 뒤 커밋할 때까지 다른 연결이 lease를 가져가면 안 된다. 기본값(`DEFERRED`)은 읽은 뒤 쓰기로 올릴 때 `SQLITE_BUSY`가 날 수 있다. 부작용은 쓸 것이 없어도 쓰기 잠금을 잡는 것이며, 다른 연결은 `busy_timeout`(5초)까지 기다린다 | https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions | `IMMEDIATE`는 쓰기 문장을 기다리지 않고 바로 쓰기 트랜잭션을 시작하며, 다른 연결이 쓰는 중이면 `SQLITE_BUSY`가 날 수 있다. 쓰기 트랜잭션은 동시에 하나뿐이다. |
 | better-sqlite3의 `db.transaction(fn).immediate()` 사용, `transition` 안쪽은 `db.transaction(fn)`(savepoint) | 예외가 나면 자동으로 되돌린다. 안쪽 savepoint는 호출한 쪽이 오류를 잡아도 이벤트 없는 상태 변경이 남지 않게 한다 | https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md#transactionfunction---function | 함수가 정상 종료하면 커밋하고 예외면 되돌린다. 트랜잭션 안에서 부르면 savepoint가 되며, async 함수에는 쓸 수 없다. |
 | 입력 폴더의 항목 종류를 `lstat`으로 확인 (`apps/hub/src/engine/prepare.ts`) | 링크나 junction을 따라가 등록하지 않은 폴더의 파일을 복사하지 않는다. 되돌리려면 `copyTree`의 `isSymbolicLink` 줄을 지운다. 부작용은 링크로 넣은 자료가 빠지는 것이며 `runs.prepared`의 `skipped`에 남는다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fslstatpath-options-callback | 심볼릭 링크면 가리키는 파일이 아니라 링크 자체의 정보를 준다. junction은 공식 문서에 없음. 직접 시험: Windows 11, Node 24에서 junction도 링크로 나온다(`apps/hub/test/engine-jobs.test.ts`) |
+
+아래는 Runner가 다시 떴을 때의 설정(`apps/runner/src/recovery.ts`, `processes.ts`)이다. 작업 폴더의 `job.json`과 `runner/runner.log`만 고치고 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. 되돌리려면 해당 코드를 지운다. 그러면 결과 없는 작업이 모두 바로 `unknown`이 된다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `Get-CimInstance Win32_Process`로 `ProcessId`, `ParentProcessId`, `CreationDate`를 조회 | 죽은 본체의 후손을 부모 pid로 찾는다. 시작 시각을 함께 보지 않으면 pid를 재사용한 사용자의 다른 프로그램을 끝낼 수 있다. 조회만 하며 부작용은 한 번에 1초쯤 걸리는 것이다. 관리자 권한 없이 모든 프로세스의 시작 시각이 읽힌다(직접 시험: Windows 11, 330개) | https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-process | pid는 재사용된다. `ParentProcessId`는 이미 끝난 프로세스나 그 pid를 재사용한 프로세스를 가리킬 수 있으며, `CreationDate`로 부모가 나중에 생긴 것인지 가릴 수 있다. |
+| `<SystemRoot>\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -Command <글>`, 제한 30초(자체 결정) | 절대 경로라 `PATH`의 다른 프로그램이 실행되지 않고, 사용자의 프로필에 영향을 받지 않으며, 입력을 기다리며 멈추지 않는다. 시각은 지역 설정과 관계없게 숫자(ms)로 받는다. 마지막 줄이 `end`가 아니면 잘린 것으로 보고 실패로 다룬다 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe?view=powershell-5.1#parameters | `-NoProfile`은 프로필을 읽지 않는다. `-NonInteractive`면 입력을 요구하는 기능이 멈추지 않고 오류가 된다. 스크립트를 끝내는 오류가 나면 종료 코드가 1이다. |
+| 위의 PowerShell에 `PSModulePath`를 넘기지 않음 | PowerShell 7에서 띄운 Runner가 그 값을 물려주면 Windows PowerShell이 맞지 않는 모듈을 읽어 조회가 실패할 수 있다. 이 프로세스에만 적용된다 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_psmodulepath?view=powershell-5.1#windows-powershell-startup | 값이 없으면 Windows PowerShell이 기본 경로로 만든다. PowerShell 7이 중간 프로세스를 거쳐 Windows PowerShell을 띄우면 PowerShell 7의 모듈 경로가 남아 모듈을 읽지 못할 수 있다. |
+| 같은 `SessionId`인 `winlogon.exe`의 `CreationDate`를 로그인 세션의 시작으로 봄. 없으면 이 확인을 건너뜀 | 로그아웃하면 프로그램이 모두 끝나므로 그 전의 pid를 찾지 않는다. 빠른 시작은 커널을 이어 쓰므로 PC가 켜진 시각으로는 알 수 없다 | https://learn.microsoft.com/en-us/windows/win32/shutdown/logging-off , https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/distinguishing-fast-startup-from-wake-from-hibernation#preparing-for-fast-startup (`winlogon.exe`가 세션마다 새로 뜬다는 것은 확인한 공식 문서에 없음) | 로그아웃하면 그 로그온 세션의 모든 프로세스가 끝난다. 빠른 시작을 준비할 때도 앱을 닫고 모든 사용자 세션을 로그아웃한 뒤 커널만 저장한다. 직접 시험(Windows 11): 관리자 권한 없이 읽히고, 시각이 로그인 직전이다. 로그아웃한 뒤 바뀌는지는 시험하지 않았다 |
+| 남은 프로그램은 `process.kill(pid, 'SIGKILL')`로 하나씩 끝냄 (자체 결정) | 방금 시작 시각을 확인한 프로세스만 끝낸다. `taskkill /T`는 스스로 후손을 다시 찾으므로 확인하지 않은 프로세스를 끝낼 수 있다. 부작용은 저장할 틈 없이 끝나는 것이다. 되돌릴 수 없다 | https://nodejs.org/docs/latest-v24.x/api/process.html#signal-events | Windows에서 `SIGINT`, `SIGTERM`, `SIGKILL`을 보내면 대상 프로세스가 무조건 끝난다. 신호 0은 프로세스가 있는지 시험하는 데 쓸 수 있다. |
+| 확인 1초(`POLL_MS`), 다시 조회 60초(`RECHECK_MS`), 시작 시각의 차이 2초(`START_SLACK_MS`) (자체 결정) | 평소에는 가벼운 pid 확인만 하고, 그 pid를 다른 프로그램이 쓰게 된 것은 60초 안에 알아챈다. 2초는 기록한 시각과 Windows가 아는 시각의 차이를 받아들인다. 띄우는 데 오래 걸린 때는 `launchedAt`이 따로 덮는다 | 공식 문서에 없음 | 자체 결정한 값이다 |

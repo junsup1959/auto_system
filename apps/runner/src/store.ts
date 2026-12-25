@@ -1,9 +1,9 @@
 // 작업 폴더의 기록, 출력, 결과를 읽고 쓴다.
 import {
-  appendFileSync, closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync,
+  appendFileSync, closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync,
 } from 'node:fs'
 import { join } from 'node:path'
-import { type JobReport, jobReportSchema, OUTPUT_TAIL_CHARS } from '@hub/protocol'
+import { jobIdSchema, type JobReport, jobReportSchema, OUTPUT_TAIL_CHARS } from '@hub/protocol'
 
 export type ExitedReport = Extract<JobReport, { state: 'exited' }>
 
@@ -13,9 +13,12 @@ export interface JobRecord {
   /** 이름만. 값은 남기지 않는다. */
   env: string[]
   timeoutSec: number
-  /** 프로그램을 띄운 뒤에 생긴다. */
+  /** 셋 다 프로그램을 띄운 뒤에 생긴다. launchedAt은 띄우기 직전, startedAt은 직후다. */
   pid?: number
+  launchedAt?: number
   startedAt?: number
+  /** 결과 없이 모두 끝난 것을 확인했다. pid는 다른 프로그램이 쓸 수 있으므로 다시 찾지 않는다. */
+  lost?: boolean
 }
 
 export const logPath = (dir: string) => join(dir, 'output.log')
@@ -50,18 +53,52 @@ export function writeResult(dir: string, report: ExitedReport): void {
  * 읽지 못한 것은 예외다. 없는 것으로 답하면 끝난 작업이 다시 실행된다.
  */
 export function readResult(dir: string): ExitedReport | undefined {
-  let text: string
-  try {
-    text = retryLocked(() => readFileSync(resultPath(dir), 'utf8'))
-  } catch (error) {
-    if (errorCode(error) === 'ENOENT') return undefined
-    throw new Error(`작업 결과를 읽을 수 없습니다 [${errorCode(error)}]: ${resultPath(dir)}`)
-  }
+  const text = readText(resultPath(dir), '작업 결과를')
+  if (text === undefined) return undefined
   try {
     const report = jobReportSchema.parse(JSON.parse(text))
     return report.state === 'exited' ? report : undefined
   } catch {
     return undefined
+  }
+}
+
+/** 없으면 undefined, 내용이 잘못됐으면 'broken', 읽지 못하면 예외 */
+export function readRecord(dir: string): JobRecord | 'broken' | undefined {
+  const text = readText(recordPath(dir), '작업 기록을')
+  if (text === undefined) return undefined
+  try {
+    const record = JSON.parse(text) as JobRecord
+    const { pid, launchedAt, startedAt, timeoutSec } = record
+    const valid =
+      Number.isFinite(timeoutSec) &&
+      (pid === undefined || (Number.isInteger(pid) && Number.isFinite(startedAt))) &&
+      (launchedAt === undefined || Number.isFinite(launchedAt))
+    return valid ? record : 'broken'
+  } catch {
+    return 'broken'
+  }
+}
+
+/** 작업 폴더가 있는 모든 jobId */
+export function listJobs(dataDir: string): string[] {
+  const path = join(dataDir, 'runner', 'jobs')
+  try {
+    return readdirSync(path, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && jobIdSchema.safeParse(entry.name).success)
+      .map((entry) => entry.name)
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return []
+    throw new Error(`작업 폴더를 읽을 수 없습니다 [${errorCode(error)}]: ${path}`)
+  }
+}
+
+function readText(path: string, what: string): string | undefined {
+  try {
+    return retryLocked(() => readFileSync(path, 'utf8'))
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return undefined
+    throw new Error(`${what} 읽을 수 없습니다 [${errorCode(error)}]: ${path}`)
   }
 }
 

@@ -416,9 +416,10 @@ describe('작업 폴더', () => {
     const record = JSON.parse(readFileSync(join(dir, 'job.json'), 'utf8'))
     expect(record).toEqual({
       command: job.command, cwd: work, env: ['HUB_OUT', 'API_KEY'], timeoutSec: 7,
-      pid: expect.any(Number), startedAt: expect.any(Number),
+      pid: expect.any(Number), launchedAt: expect.any(Number), startedAt: expect.any(Number),
     })
-    expect(record.startedAt).toBeGreaterThanOrEqual(before)
+    expect(record.launchedAt).toBeGreaterThanOrEqual(before)
+    expect(record.startedAt).toBeGreaterThanOrEqual(record.launchedAt)
     expect(readdirSync(dir).sort()).toEqual(['job.json', 'output.log', 'result.json'])
     for (const file of readdirSync(dir)) expect(readFileSync(join(dir, file), 'utf8')).not.toContain('value-of')
   })

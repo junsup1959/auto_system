@@ -3,7 +3,8 @@ import { type ChildProcess, spawn } from 'node:child_process'
 import { closeSync, openSync, statSync } from 'node:fs'
 import { jobDir, type JobReport, type JobSpec, OUTPUT_TAIL_CHARS } from '@hub/protocol'
 import { buildLaunch, childEnv } from './command.ts'
-import { isAlive, killTree } from './processes.ts'
+import { isAlive, KILL_RETRY_MS, killTree, shouldLog } from './processes.ts'
+import { Recovery } from './recovery.ts'
 import {
   appendRunnerLog, errorCode, type ExitedReport, type JobRecord, lastChars, logPath, prepareJob, readResult, readTail,
   writeLog, writeRecord, writeResult,
@@ -13,9 +14,6 @@ import {
 const MAX_TIMER_MS = 2_147_483_647
 /** 본체가 끝난 뒤, 출력을 붙잡고 있는 후손을 기다리는 시간 */
 const CLOSE_WAIT_MS = 2000
-const KILL_RETRY_MS = 5000
-/** 끝내지 못하는 동안 이 횟수마다 runner.log에 남긴다. */
-const KILL_LOG_EVERY = 12
 const MAX_REASON_CHARS = 1000
 
 /** cmd.exe와 Microsoft Store 연결용 python.exe가 프로그램이 없을 때 내는 종료 코드. 뒤의 것은 이유를 "Python "까지만 출력한다. */
@@ -47,10 +45,20 @@ export class Jobs {
   readonly #active = new Map<string, Active>()
   /** 파일로 남기지 못한 결과 */
   readonly #unsaved = new Map<string, ExitedReport>()
+  readonly #recovery: Recovery
 
   constructor(opts: { dataDir: string; baseEnv?: NodeJS.ProcessEnv }) {
     this.#dataDir = opts.dataDir
     this.#baseEnv = opts.baseEnv ?? process.env
+    this.#recovery = new Recovery(opts.dataDir)
+  }
+
+  /**
+   * 이전 Runner가 결과 없이 남긴 작업을 찾는다. 요청에 답하기 전에 한 번 부른다.
+   * 실패하면 요청에 답하면 안 된다. 모르는 채로 unknown이라고 하면 스크립트가 두 번 돌 수 있다.
+   */
+  async recover(): Promise<void> {
+    await this.#recovery.load()
   }
 
   /** 폴더나 기록을 만들 수 없으면 예외이고, 그때는 아무것도 실행하지 않았다. */
@@ -71,6 +79,7 @@ export class Jobs {
     } catch (error) {
       return this.#save(spec.jobId, dir, failed(dir, `출력 파일을 만들 수 없습니다 [${errorCode(error)}]`))
     }
+    const launchedAt = Date.now()
     const child = launch(spec, childEnv(this.#baseEnv, spec.env))
     if (typeof child === 'string') {
       closeSync(log)
@@ -85,7 +94,7 @@ export class Jobs {
     if (child.pid === undefined) return // 곧 error가 온다
 
     try {
-      writeRecord(dir, { ...record, pid: child.pid, startedAt: Date.now() })
+      writeRecord(dir, { ...record, pid: child.pid, launchedAt, startedAt: Date.now() })
     } catch (error) {
       // pid를 모르면 Runner가 죽은 뒤 남은 프로그램을 찾지 못해 같은 스크립트가 두 번 돌 수 있다.
       job.problem = `작업 기록을 저장할 수 없습니다 [${errorCode(error)}]`
@@ -95,7 +104,7 @@ export class Jobs {
   }
 
   query(jobId: string): JobReport {
-    if (this.#active.has(jobId)) return { state: 'running' }
+    if (this.#active.has(jobId) || this.#recovery.has(jobId)) return { state: 'running' }
     return this.#unsaved.get(jobId) ?? readResult(jobDir(this.#dataDir, jobId)) ?? { state: 'unknown' }
   }
 
@@ -103,10 +112,11 @@ export class Jobs {
   kill(jobId: string): void {
     const job = this.#active.get(jobId)
     if (job) this.#stop(job)
+    else this.#recovery.stop(jobId)
   }
 
   running(): number {
-    return this.#active.size
+    return this.#active.size + this.#recovery.size
   }
 
   #watch(job: Active): void {
@@ -170,7 +180,7 @@ export class Jobs {
       job.kills.push(
         killTree(pid).catch((error) => {
           // 본체를 끝냈어도 실패로 답할 때가 있다.
-          if (job.exited || !isAlive(pid) || (count !== 1 && count % KILL_LOG_EVERY !== 0)) return
+          if (job.exited || !isAlive(pid) || !shouldLog(count)) return
           appendRunnerLog(this.#dataDir, `작업 ${job.jobId}을(를) ${count}번째 시도에도 끝내지 못했습니다 [${errorCode(error)}]`)
         }),
       )
