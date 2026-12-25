@@ -877,7 +877,7 @@ sequenceDiagram
 | POST | `/api/works/:id/messages` | 담당 Claude에 직접 지시. 진행 중인 실행이 있으면 추가 메모로 전달하고, 없으면 이 지시를 `request`로 새 실행을 시작 |
 | PUT | `/api/works/:id/auto-rules` | 자동 반영 범위 설정 |
 | GET | `/api/runs/:id` | 단계, 산출물, 기록 |
-| POST | `/api/runs/:id/cancel`, `/resume` | 취소, 한도 도달로 멈춘 실행 재개 |
+| POST | `/api/runs/:id/cancel`, `/resume` | 취소, 한도 도달이나 확인 필요(`needs_check`)로 멈춘 실행을 멈춘 자리에서 재개. 결과를 정하지 않으며, 여전히 알 수 없으면 다시 `needs_check`가 된다 |
 | POST | `/api/steps/:id/retry`, `/resolve` | 단계 재시도, 확인 필요(`needs_check`) 단계를 완료 또는 실패로 확정 |
 | GET | `/api/artifacts/:id` | 산출물 미리보기, 내려받기 |
 | POST | `/api/approvals/:id/decision` | 승인, 수정 요청, 반려, 답변 |
