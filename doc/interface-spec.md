@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다. Runner의 작업 실행(`Jobs`), 작업 폴더의 파일과 그 근거를 더했다. 다시 뜬 Runner의 `recover`와 프로세스 조회, `job.json`의 `launchedAt`, `lost`를 더했다. Runner 프로세스의 서버(응답 코드, `shutdown`, 시작 순서)와 pipe, 토큰 파일의 접근 권한을 잰 결과를 더했다. `Works`의 `jobs` 폴더와 `resolveStep`의 거부 조건을 더했다.
+변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다. Runner의 작업 실행(`Jobs`), 작업 폴더의 파일과 그 근거를 더했다. 다시 뜬 Runner의 `recover`와 프로세스 조회, `job.json`의 `launchedAt`, `lost`를 더했다. Runner 프로세스의 서버(응답 코드, `shutdown`, 시작 순서)와 pipe, 토큰 파일의 접근 권한을 잰 결과를 더했다. `Works`의 `jobs` 폴더와 `resolveStep`의 거부 조건을 더했다. 실제 프로세스로 하는 시험의 설정과 `.ps1`의 저장 형식을 더했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
 
@@ -408,6 +408,14 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 |---|---|---|---|
 | `synchronous = OFF` | 쓰기마다 Hub를 꺼 보는 시험이 디스크 동기화를 기다리지 않게 한다. 없으면 이 시험이 두 배 넘게 걸린다. 부작용은 정전을 시험하지 못하는 것이다 | https://www.sqlite.org/pragma.html#pragma_synchronous | 데이터를 운영체제에 넘긴 뒤 동기화하지 않고 진행한다. 프로그램이 죽어도 데이터는 안전하지만, 운영체제가 죽거나 정전되면 DB가 손상될 수 있다. |
 
+아래는 실제 프로세스로 하는 시험에만 쓰는 설정이다(`apps/hub/test/hub-process.ts`, `e2e-runner.test.ts`). 임시 폴더만 쓰고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 값을 고친다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| lease 1초, `tick`과 lease 갱신 100 ms마다 (자체 결정) | 강제 종료한 Hub의 lease가 끝나기를 새 Hub가 짧게 기다린다. 두 Hub를 동시에 띄우지 않으므로 짧아도 빼앗기지 않는다. 운영 값이 아니다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| Hub와 Runner를 `child.kill('SIGKILL')`로 끝냄 | 정리할 틈 없이 죽은 것을 흉내 낸다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#subprocesskillsignal | Windows에는 POSIX 신호가 없어 `SIGKILL`, `SIGTERM` 등은 프로세스를 강제로 바로 끝낸다. |
+| 자식의 `stdio`에 `ipc`를 넣고, 시험용 Hub는 `disconnect`에서 끝남 | 시험이 실행과 승인을 요청한다. 시험이 먼저 죽어도 Hub가 남지 않는다. Runner는 이 연결을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#optionsstdio | `ipc`는 부모와 자식이 메시지를 주고받는 통로를 만들고, 자식이 Node.js면 `process.send()`와 `message`, `disconnect` 이벤트를 쓸 수 있다. |
+
 아래는 `limits`의 기본값이다(`apps/hub/src/engine/engine.ts`). `Engine`에 `limits`를 넘기면 바뀐다. PC 설정은 바꾸지 않는다.
 
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
@@ -415,7 +423,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `maxActiveSessions: 2` (자체 결정, ARCHITECTURE.md 7장) | 여러 업무가 구독 한도를 한꺼번에 쓰지 않게 한다. 부작용은 나머지 업무의 `agent` 단계가 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | `ackTimeoutSec: 120` (자체 결정, ARCHITECTURE.md 7장) | 채널은 수신 확인을 주지 않으므로 전달되지 않은 지시를 알아낼 시간이 필요하다. 세션이 바빠 늦은 `ack`는 `unconfirmed`가 된 뒤에도 받는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 
-아래는 `script`, `check` 단계의 기본값이다(`packages/protocol/src/definition.ts`). 단계에 값을 적으면 그 값을 쓴다. 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 코드의 기본값이나 단계의 값을 고친다. `JobSpec`으로 넘기며, 지키는 것은 Runner의 `Jobs`다. 그 둘을 잇는 Runner 프로세스는 아직 없다.
+아래는 `script`, `check` 단계의 기본값이다(`packages/protocol/src/definition.ts`). 단계에 값을 적으면 그 값을 쓴다. 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 코드의 기본값이나 단계의 값을 고친다. `JobSpec`으로 넘기며, 지키는 것은 Runner의 `Jobs`다.
 
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|
@@ -430,6 +438,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 |---|---|---|---|
 | `.py`: `python -X utf8` | 한글 파일과 출력을 PC의 코드 페이지와 관계없이 UTF-8로 다룬다. PATH의 `python`을 쓰므로 Python이 설치돼 있어야 한다 | https://docs.python.org/3/using/cmdline.html#cmdoption-X | `-X utf8`은 Python의 UTF-8 모드를 켠다. |
 | `.ps1`: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` | 사용자 프로필에 따라 결과가 달라지지 않고, PC의 실행 정책이 등록한 스크립트를 막지 않게 한다. 부작용은 이 프로세스에서 실행 정책 검사가 꺼지는 것이며, 등록한 파일만 실행하므로 받아들인다. `-File`은 뒤에 경로가 오므로 마지막에 둔다 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe?view=powershell-5.1 | `-NoProfile`은 프로필을 읽지 않는다. `-ExecutionPolicy`는 그 세션에만 적용되고 레지스트리의 정책은 바꾸지 않는다. 스크립트가 `exit`로 끝나면 그 번호가 종료 코드가 되고, 스크립트를 중단시키는 오류는 1이다. |
+| 한글이 든 `.ps1`은 UTF-8 BOM으로 저장 (사용자가 지킬 것, Hub는 고치거나 검사하지 않음) | BOM이 없으면 `powershell.exe`(5.1)가 한글을 잘못 읽어 스크립트가 틀리게 동작하거나 구문 오류가 난다. 확인 날짜 2026-12-26 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_character_encoding?view=powershell-5.1 | ASCII가 아닌 글자를 쓰는 스크립트는 BOM이 있는 UTF-8로 저장하라고 한다. 없으면 Windows PowerShell이 ANSI 코드 페이지로 잘못 해석한다. |
 | `.mjs`: `process.execPath` | Hub와 같은 Node로 실행해 PATH의 다른 버전을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/process.html#processexecpath | Node 프로세스를 시작한 실행 파일의 절대 경로다. |
 
 아래는 Hub와 Runner의 IPC 설정이다. PC 설정, 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. Runner가 `<데이터 폴더>/runner/`에 `token`과 `runner.log`를 만들며, 되돌리려면 Runner를 끄고 그 폴더를 지운다. 값은 `packages/protocol/src/runner.ts`, `apps/hub/src/runner/client.ts`, `apps/runner/src/server.ts`, `main.ts`에서 고친다. 확인 날짜는 2026-12-26이다.

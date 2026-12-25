@@ -1,9 +1,9 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다. `apps/runner`의 모듈과 작업 폴더를 더했다. `recovery.ts`와 Windows 프로세스 조회를 더했다. Runner 프로세스(`main.ts`, `server.ts`)와 토큰 파일을 더했다. 성공으로 확정하기 전에 Runner에 묻는 것을 더했다.
+변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다. `apps/runner`의 모듈과 작업 폴더를 더했다. `recovery.ts`와 Windows 프로세스 조회를 더했다. Runner 프로세스(`main.ts`, `server.ts`)와 토큰 파일을 더했다. 성공으로 확정하기 전에 Runner에 묻는 것을 더했다. 실제 프로세스로 하는 시험의 연결을 더했다.
 
-실행할 수 있는 프로세스는 Runner뿐이고 Hub 쪽은 아직 라이브러리다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
+실행할 수 있는 프로세스는 Runner뿐이고 Hub 쪽은 아직 라이브러리다(시험용 Hub 프로세스는 아래 "실제 프로세스로 하는 시험"). 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
 ## 모듈 연결
 
@@ -115,7 +115,7 @@ flowchart TB
 ```
 
 - 상태와 이벤트는 모두 `writeTx`를 거쳐 SQLite에 쓴다. 엔진은 메모리에 진행 상태를 두지 않는다.
-- `JobRunner`, `SessionTransport`는 인터페이스다. `JobRunner`는 `RunnerClient`와 테스트의 가짜(`apps/hub/test/fakes.ts`)가 구현하고, `SessionTransport`를 구현한 것은 가짜뿐이다. Runner 프로세스는 `node apps/runner/src/main.ts <데이터 폴더>`로 직접 띄운다. 이를 자동으로 띄우는 프로세스는 아직 없다.
+- `JobRunner`, `SessionTransport`는 인터페이스다. `JobRunner`는 `RunnerClient`와 테스트의 가짜(`apps/hub/test/fakes.ts`)가 구현하고, `SessionTransport`를 구현한 것은 테스트의 가짜뿐이다. Runner 프로세스는 `node apps/runner/src/main.ts <데이터 폴더>`로 직접 띄운다. 이를 자동으로 띄우는 프로세스는 아직 없다.
 - 세션이 Hub를 부르는 길(`ack`, `completeStep`, `failStep`, `sessionChanged`)은 `Engine`의 함수로만 있고, 부르는 프로세스가 없다.
 
 ## 업무 실행 순서
@@ -274,4 +274,29 @@ sequenceDiagram
     runner->>pipe: 닫기
     Note over runner: 코드 0으로 끝난다
   end
+```
+
+## 실제 프로세스로 하는 시험
+
+`apps/hub/test/e2e-runner.test.ts`는 Hub, Runner, 스크립트를 따로 띄운다. `hub-process.ts`는 이 시험만 쓰는 Hub 프로세스로, 진짜 엔진과 `RunnerClient`에 가짜 세션을 붙이고 100 ms마다 `tick`을 부른다. Hub는 Runner 패키지를 import하지 않으므로 시험은 `main.ts`를 경로로 띄운다.
+
+```mermaid
+flowchart LR
+  e2e["e2e-runner.test.ts<br/>사용자의 몫"]
+  hub1["hub-process.ts<br/>강제 종료되는 Hub"]
+  hub2["hub-process.ts<br/>이어받는 Hub"]
+  runner["apps/runner/src/main.ts"]
+  script["스크립트 프로세스"]
+  db[("hub.db")]
+  gate[("시작한 pid 목록, 열림 파일")]
+
+  e2e -- "IPC: 실행, 승인" --> hub1
+  e2e -- "띄우기" --> hub2
+  e2e -- "띄우기, 강제 종료" --> runner
+  e2e -- "읽기" --> db
+  hub1 & hub2 --> db
+  hub1 & hub2 -- "named pipe" --> runner
+  runner --> script
+  script -- "시작할 때 한 줄, 열릴 때까지 기다림" --> gate
+  e2e --> gate
 ```

@@ -1,7 +1,7 @@
 # 사용 매뉴얼
 
 최종 수정일: 2026-12-26
-변경 요약: `apps/runner` 패키지의 설정(`type: module`, `typecheck`, `tsconfig.json`)을 더했다. `private: true`를 적은 파일의 수를 바로잡았다. Runner를 직접 띄우고 끄는 방법과 `@hub/hub` 개발 의존성을 더했다.
+변경 요약: `apps/runner` 패키지의 설정(`type: module`, `typecheck`, `tsconfig.json`)을 더했다. `private: true`를 적은 파일의 수를 바로잡았다. Runner를 직접 띄우고 끄는 방법과 `@hub/hub` 개발 의존성을 더했다. 실제 프로세스를 띄우는 시험과 한글이 든 `.ps1`의 저장 방법을 더했다.
 
 지금 실행할 수 있는 프로그램은 Runner뿐이다. Runner에 일을 시키는 Hub 프로세스는 아직 없으므로 평소에 띄울 필요는 없다.
 
@@ -24,7 +24,7 @@ pnpm install     # 저장소 루트에서
 
 `phase0/`는 별도 npm 프로젝트라 위 명령에 포함되지 않는다.
 
-강제 종료 시험(`apps/hub/test/e2e-crash*.test.ts`)은 업무 하나를 끝까지 실행하면서 쓰기마다 Hub를 꺼 본다. 실패하면 `n=<몇 번째 쓰기> (<마지막으로 저장한 이벤트>)`와 이유가 나온다. 테스트는 임시 폴더만 쓰고 Claude를 부르지 않는다.
+강제 종료 시험(`apps/hub/test/e2e-crash*.test.ts`)은 업무 하나를 끝까지 실행하면서 쓰기마다 Hub를 꺼 본다. 실패하면 `n=<몇 번째 쓰기> (<마지막으로 저장한 이벤트>)`와 이유가 나온다. `e2e-runner.test.ts`와 `apps/runner`의 시험은 Hub, Runner, 스크립트를 실제 프로세스로 띄웠다가 끈다. 테스트는 임시 폴더만 쓰고 Claude를 부르지 않는다. 전체는 1분 안에 끝나야 한다.
 
 ## Runner 띄우고 끄기
 
@@ -57,6 +57,7 @@ Runner는 `<데이터 폴더>/runner/`에 `token`(요청을 확인하는 비밀�
 | 새 터미널에서 `pnpm`을 찾지 못함 | `%APPDATA%\npm`이 PATH에 있는지 확인한다 |
 | `이 데이터 폴더의 Runner가 이미 떠 있습니다` | 먼저 띄운 Runner를 그대로 쓰거나, 그것을 끄고 다시 띄운다 |
 | `Runner를 시작할 수 없습니다: ...` | 이유를 고치고 다시 띄운다. 같은 이유가 `<데이터 폴더>/runner/runner.log`에도 있다 |
+| `.ps1` 스크립트의 한글이 깨지거나 구문 오류가 남 | 파일을 "UTF-8(BOM)"으로 저장한다. 이유는 [interface-spec.md](interface-spec.md)의 `.ps1` 항목에 있다 |
 | `ERR_PNPM_IGNORED_BUILDS` | 의존성의 빌드 스크립트가 막힌 것이다. 필요한 패키지인지 확인한 뒤 `pnpm-workspace.yaml`의 `allowBuilds`에 적는다 |
 
 ## 설정과 스크립트의 근거

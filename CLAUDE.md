@@ -4,14 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 현재 상태
 
-업무 자동화 플랫폼(Windows PC 1대, 사용자 1명)을 만드는 저장소다. 지금은 실행 엔진(`packages/protocol`, `apps/hub`)까지 있고, 서버, Runner, bridge, 웹은 아직 없다. 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
+업무 자동화 플랫폼(Windows PC 1대, 사용자 1명)을 만드는 저장소다. 지금은 실행 엔진(`packages/protocol`, `apps/hub`의 라이브러리)과 스크립트를 실행하는 Runner 프로세스(`apps/runner`)까지 있고, Hub 서버, bridge, 웹, Supervisor는 아직 없다. 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
 
 - `[확정]`은 바꾸지 않는다. `[기본값]`을 바꾸려면 이유를 먼저 설명한다. `[검증]`은 0단계에서 실제로 확인한다.
 - 유료 서비스와 유료 MCP는 추가하지 않는다.
 
 ## 구현 순서 (18장)
 
-각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 0단계는 끝났다([결과](doc/phase0-results.md)). 지금 해야 할 단계는 **1단계**이며 [doc/plans/phase1-roadmap.md](doc/plans/phase1-roadmap.md)의 순서대로 한다. 1-1(엔진)을 마쳤고 다음은 1-2(Runner)다. 단계를 마치면 이 줄을 고친다.
+각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 0단계는 끝났다([결과](doc/phase0-results.md)). 지금 해야 할 단계는 **1단계**이며 [doc/plans/phase1-roadmap.md](doc/plans/phase1-roadmap.md)의 순서대로 한다. 1-1(엔진)과 1-2(Runner)를 마쳤고 다음은 1-3(Hub 서버)이다. 단계를 마치면 이 줄을 고친다.
 
 0. 통신 검증 (버릴 코드). 시작 전에 Channels, hooks, 서브에이전트, CLI 공식 문서를 다시 확인하고 달라진 점을 알린다. 결과를 `doc/phase0-results.md`에 남기고 사용자 확인을 받는다. **(필수)** 항목이 하나라도 실패하면 멈추고 알린다.
 1. 엔진, 수동 실행. Supervisor, Runner, Caddy, lease, 추가 전용 마이그레이션도 이때 만든다.
@@ -64,7 +64,7 @@ TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). �
 - 상태 전이는 함수 하나에서만 처리하고, 상태 변경과 이벤트 기록은 한 트랜잭션이다.
 - 실행되지 않았거나 실패한 것이 정상으로 보이면 안 된다.
 - DB 마이그레이션은 추가만 한다. 직전 버전의 Hub가 같은 DB에서 동작해야 한다(16.4).
-- `script`/`check`는 등록된 파일과 명령만 실행한다. 명령은 인자 배열이며 셸 문자열로 합치지 않는다. Windows의 `.cmd`는 `shell: true` 없이 `cmd.exe /d /s /c`로 직접 이스케이프해 실행한다(7장).
+- `script`/`check`는 등록된 파일과 명령만 실행한다. 명령은 인자 배열이며 셸 문자열로 합치지 않는다. Windows의 `.cmd`는 `shell: true` 없이 `cmd.exe /d /v:off /s /c`로 인자를 큰따옴표로 감싸 실행하고, 감쌀 수 없는 글자가 있으면 거부한다(7장).
 - 세션 통신은 `SessionTransport` 뒤에 둔다. 테스트는 `FakeTransport`를 써서 구독 한도를 쓰지 않는다. 필수 자동 테스트 목록은 18장 끝에 있다.
 - bridge의 stdout은 MCP 전용이다. MCP SDK 버전은 고정한다(9.2).
 - `claude -p`, 터미널 키 입력 흉내, `bypassPermissions`는 쓰지 않는다.

@@ -335,7 +335,8 @@ test('복사하다 꺼지면 처음부터 다시 복사한다', async () => {
   expect(h.run()).toBe('running')
   expect(readdirSync(join(h.runDir('w'), 'in', 'logs'))).toHaveLength(50)
   expect(readdirSync(runs)).toEqual([run])
-})
+  // 파일을 100번 넘게 복사하므로, 전체 시험을 함께 돌리면 기본 제한 시간 5초를 넘을 때가 있다.
+}, 30_000)
 
 test('복사하는 사이에 취소하거나 일시정지하면 시작하지 않는다', async () => {
   const source = join(h.tmp, 'source')
