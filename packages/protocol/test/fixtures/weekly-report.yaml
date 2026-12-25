@@ -1,0 +1,20 @@
+id: weekly-report
+name: 주간 보고서 작성
+project: project-a
+type: document
+lifetime: recurring
+dataPolicy: external_ok          # external_ok | local_only
+triggers:
+  - { kind: schedule, cron: "0 16 * * 5", timezone: Asia/Seoul, missed: run_once }
+overlap: skip                    # 이전 실행이 끝나지 않았으면 건너뜀
+inputs:
+  - { id: logs, kind: folder, path: "C:/work/a/daily", mode: read }
+steps:
+  - { id: collect, kind: script, run: collect.py, timeoutSec: 120, idempotent: true }
+  - { id: draft, kind: agent, needs: [collect], goal: "양식에 맞춰 보고서 초안 작성", output: report.md }
+  - { id: verify, kind: check, needs: [draft], run: verify_numbers.py }
+  - { id: render, kind: script, needs: [verify], run: render_docx.py, output: report.docx, idempotent: true }
+  - { id: confirm, kind: approval, needs: [render], show: [report.docx, verify] }
+  - { id: publish, kind: action, needs: [confirm], action: file.publish, artifact: report.docx, target: reports }
+targets:
+  reports: { kind: folder, path: "C:/work/a/reports", onConflict: new_version }
