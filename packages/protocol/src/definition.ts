@@ -13,12 +13,19 @@ const BUILTIN_SHOW = ['diff', 'review']
 const text = z.string().min(1)
 const name = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/, '영문, 숫자, _, -만 쓸 수 있습니다')
 
+// Windows가 파일 이름으로 저장하지 못하는 것. 장치 이름은 확장자가 붙어도 장치다.
+const DEVICE_NAME = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])$/i
+const FORBIDDEN_CHAR = /[\p{Cc}:*?<>|"]/u
+
 // Windows는 조각 끝의 점과 공백을 지우므로 '..'과 함께 막는다.
 const insidePath = text.refine(
-  (p) => !p.includes(':') && p.split(/[\\/]/).every((part) => part !== '' && !/[. ]$/.test(part)),
-  '업무 폴더 안의 상대 경로만 쓸 수 있습니다',
+  (p) =>
+    !FORBIDDEN_CHAR.test(p) &&
+    p.split(/[\\/]/).every((part) => part !== '' && !/[. ]$/.test(part) && !DEVICE_NAME.test(part.split('.')[0]!.trimEnd())),
+  '업무 폴더 안의 상대 경로만 쓸 수 있고, Windows에서 못 쓰는 이름과 문자는 뺍니다',
 )
-const absolutePath = z.string().regex(/^([A-Za-z]:[\\/]|\\\\|\/)/, '절대 경로를 적어야 합니다')
+// '/x'처럼 드라이브가 없는 경로는 현재 드라이브에 따라 달라지므로 받지 않는다.
+const absolutePath = z.string().regex(/^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/, '드라이브나 공유 이름이 있는 절대 경로를 적어야 합니다')
 
 const retry = z.strictObject({ retryStep: name, max: z.int().positive().default(1) })
 const base = { id: name, needs: z.array(name).default([]) }
@@ -102,8 +109,10 @@ export const workDefinitionSchema = z
       if (byId.has(step.id)) report(['steps', i, 'id'], `단계 id가 겹칩니다: ${step.id}`)
       else byId.set(step.id, step)
       if ('output' in step && step.output && step.output !== COMMIT_OUTPUT) {
-        if (outputs.has(step.output)) report(['steps', i, 'output'], `산출물 이름이 겹칩니다: ${step.output}`)
-        outputs.add(step.output)
+        // Windows에서는 대소문자와 구분자만 다른 이름이 같은 파일이다.
+        const file = step.output.replaceAll('\\', '/').toLowerCase()
+        if (outputs.has(file)) report(['steps', i, 'output'], `산출물 이름이 겹칩니다: ${step.output}`)
+        outputs.add(file)
       }
     })
 
@@ -180,22 +189,34 @@ export type WorkDefinition = z.infer<typeof workDefinitionSchema>
 export function parseDefinition(
   yamlText: string,
 ): { ok: true; value: WorkDefinition } | { ok: false; problems: Problem[] } {
+  // 경고를 stderr에 쓰지 않고 문제로 돌려준다.
+  const yamlProblem = (message: string): Problem => ({ path: '', message: `YAML 문법 오류: ${message}` })
   let data: unknown
   try {
-    data = YAML.parse(yamlText)
+    const doc = YAML.parseDocument(yamlText, { logLevel: 'error' })
+    const found = [...doc.errors, ...doc.warnings]
+    if (found.length > 0) return { ok: false, problems: found.map((e) => yamlProblem(e.message)) }
+    data = doc.toJS()
   } catch (error) {
-    return { ok: false, problems: [{ path: '', message: `YAML 문법 오류: ${(error as Error).message}` }] }
+    return { ok: false, problems: [yamlProblem((error as Error).message)] }
   }
 
   const result = workDefinitionSchema.safeParse(data, { error: z.locales.ko().localeError })
-  if (result.success) return { ok: true, value: result.data }
+  const problems = result.success
+    ? []
+    : result.error.issues.flatMap((issue) =>
+        issue.code === 'unrecognized_keys'
+          ? issue.keys.map((key) => ({ path: [...issue.path, key].join('.'), message: '모르는 키입니다' }))
+          : [{ path: issue.path.join('.'), message: issue.message }],
+      )
 
-  const problems = result.error.issues.flatMap((issue) =>
-    issue.code === 'unrecognized_keys'
-      ? issue.keys.map((key) => ({ path: [...issue.path, key].join('.'), message: '모르는 키입니다' }))
-      : [{ path: issue.path.join('.'), message: issue.message }],
-  )
-  return { ok: false, problems }
+  // z.record는 __proto__ 키를 오류 없이 버린다.
+  const targets = (data as { targets?: unknown } | null)?.targets
+  if (targets && typeof targets === 'object' && Object.hasOwn(targets, '__proto__')) {
+    problems.push({ path: 'targets.__proto__', message: '쓸 수 없는 대상 이름입니다' })
+  }
+
+  return result.success && problems.length === 0 ? { ok: true, value: result.data } : { ok: false, problems }
 }
 
 export function activationProblems(def: WorkDefinition): Problem[] {
@@ -209,6 +230,7 @@ export function activationProblems(def: WorkDefinition): Problem[] {
   if (def.workspace) report('workspace.kind', `${def.workspace.kind} 작업 공간`)
   def.steps.forEach((step, i) => {
     if (step.kind === 'collab') report(`steps.${i}.kind`, 'collab 단계')
+    if (step.kind === 'check' && step.command !== undefined) report(`steps.${i}.command`, '프로젝트 명령')
     if (step.kind === 'approval' && step.by) report(`steps.${i}.by`, `${step.by} 승인`)
     if (step.kind === 'action' && step.action !== 'file.publish') report(`steps.${i}.action`, step.action)
   })

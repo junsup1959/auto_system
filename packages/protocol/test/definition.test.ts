@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import YAML from 'yaml'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { activationProblems, parseDefinition, type WorkDefinition } from '../src/index.ts'
 
 const fixture = (name: string) => readFileSync(new URL(`./fixtures/${name}.yaml`, import.meta.url), 'utf8')
@@ -107,4 +107,75 @@ test('트리거와 collab이 없는 문서 업무는 활성화할 수 있다', (
   const d = YAML.parse(weekly)
   d.triggers = []
   expect(activationProblems(ok(YAML.stringify(d)))).toEqual([])
+})
+
+test('프로젝트 명령을 쓰는 check 단계는 활성화 문제다', () => {
+  const d = YAML.parse(weekly)
+  d.triggers = []
+  delete d.steps[2].run
+  d.steps[2].command = 'testCommand'
+  expect(activationProblems(ok(YAML.stringify(d))).map((p) => p.path)).toEqual(['steps.2.command'])
+})
+
+describe('Windows에 저장할 수 없는 정의', () => {
+  test.each([
+    ['대소문자만 다른 산출물', 'report.md', 'Report.MD'],
+    ['구분자만 다른 산출물', 'd/r.md', 'd\\R.md'],
+  ])('%s은 겹침이다', (_n, first, second) => {
+    expect(bad((d) => { d.steps[1].output = first; d.steps[3].output = second })).toContain('steps.3.output')
+  })
+
+  test('산출물 이름을 가리킬 때는 대소문자까지 같아야 한다', () => {
+    expect(bad((d) => { d.steps[4].show = ['Report.docx'] })).toContain('steps.4.show.0')
+  })
+
+  const names = [
+    'CON', 'prn.txt', 'Aux.tar.gz', 'nul .md', 'com1', 'LPT9.log', 'COM¹', 'out/con/x.md',
+    'a*.md', 'a?.md', 'a<b', 'a>b', 'a|b', 'a"b', 'a\u0001b', 'a\tb', 'a\u007fb',
+  ]
+  test.each(names)('%j는 파일 이름으로 쓸 수 없다', (file) => {
+    expect(bad((d) => { d.steps[0].run = file })).toContain('steps.0.run')
+    expect(bad((d) => { d.steps[1].output = file })).toContain('steps.1.output')
+    expect(bad((d) => { d.steps[4].show = [file] })).toContain('steps.4.show.0')
+    expect(bad((d) => { d.steps[5].artifact = file })).toContain('steps.5.artifact')
+  })
+
+  test.each(['console.md', 'com10.txt', 'nul_report.md', 'a.con', '보고서 (1).docx'])('%s는 쓸 수 있다', (file) => {
+    accepted((d) => { d.steps[0].run = file })
+  })
+
+  test.each(['/x', '\\x', '//', 'C:x'])('%s는 절대 경로가 아니다', (path) => {
+    expect(bad((d) => { d.targets.reports.path = path })).toContain('targets.reports.path')
+    expect(bad((d) => { d.inputs[0].path = path })).toContain('inputs.0.path')
+  })
+
+  test.each(['D:\\out', '\\\\server\\share', '//server/share'])('%s는 절대 경로다', (path) => {
+    accepted((d) => { d.targets.reports.path = path })
+  })
+})
+
+test.each([
+  ['대상 이름', 'targets:\n', 'targets:\n  __proto__: { kind: folder, path: "C:/x" }\n', 'targets.__proto__'],
+  ['최상위 키', 'targets:\n', '__proto__: 1\ntargets:\n', '__proto__'],
+  ['단계의 키', 'run: collect.py,', 'run: collect.py, __proto__: 1,', 'steps.0.__proto__'],
+])('__proto__ %s는 조용히 버리지 않는다', (_n, from, to, path) => {
+  const r = parseDefinition(weekly.replace(from, to))
+  expect(r.ok ? [] : r.problems.map((p) => p.path)).toContain(path)
+})
+
+test('자기 자신을 가리키는 별칭이 있어도 끝난다', () => {
+  expect(parseDefinition('a: &a [*a]').ok).toBe(false)
+})
+
+test.each([
+  ['알 수 없는 태그', weekly.replace('name: 주간 보고서 작성', 'name: !foo 주간')],
+  ['묶음을 키로 쓰기', `${weekly}\n? [a]\n: 1\n`],
+])('YAML 경고(%s)는 출력하지 않고 문제로 돌려준다', (_n, yaml) => {
+  const spies = [vi.spyOn(process, 'emitWarning'), vi.spyOn(console, 'warn')]
+  const r = parseDefinition(yaml)
+  expect(r.ok).toBe(false)
+  for (const spy of spies) {
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
+  }
 })
