@@ -1,0 +1,301 @@
+# 인터페이스 정의서
+
+최종 수정일: 2026-12-25
+변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다. 실행 엔진 함수, 스크립트 규격, 실행 이벤트, 입력 id 검증을 더했다. `agent` 단계의 지시와 보고를 더했다. 승인 함수, `approvals.created`, `approvals.created_at`을 더했다. 외부 반영 함수와 이벤트, `publishSource`를 더했다. 테스트용 구현과 테스트 DB 설정의 근거를 더했다. 지시의 수정 요청과 지난 실패를 나누고, `resumeRun`, `outputExceeded`, 이 버전이 다룰 수 없는 정의와 상태의 처리, `timeoutSec`와 `maxOutputBytes` 기본값의 근거를 더했다.
+
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`)이다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
+
+## 업무 정의 (work.yaml)
+
+- `parseDefinition(yamlText)`: 성공하면 `{ ok: true, value }`, 실패하면 `{ ok: false, problems: [{ path, message }] }`. 예외를 던지지 않는다. `path`는 `steps.2.onFail.retryStep` 형식이고 YAML 문법 오류는 `path`가 빈 문자열이다.
+- 모르는 키는 오류다. `__proto__` 키도 버리지 않고 오류로 돌려준다.
+- YAML 경고(알 수 없는 태그 등)도 오류로 돌려주며 화면이나 stderr에 출력하지 않는다.
+- `publishSource(steps, actionStep)`: `artifact`를 만드는 선행 단계 `source`와, 그 산출물을 보여 주는 선행 승인 단계들 `approvals`(`{ step, items }`, `items`는 그 산출물을 가리키는 `show` 항목). 만드는 단계가 없으면 `undefined`.
+- `showSource(steps, approvalStep, item)`: 승인의 `show` 항목이 가리키는 선행 단계(산출물 이름이 단계 id보다 먼저). 없으면 `undefined`.
+- `activationProblems(def)`: 정의는 맞지만 아직 실행할 수 없는 기능의 목록. 비어 있어야 활성화할 수 있다.
+- 승인의 `show`에 적은 `diff`, `review`는 같은 이름의 선행 단계나 선행 산출물이 없으면 아직 실행할 수 없는 기능(`steps.N.show.M`)이다.
+- 예시: `packages/protocol/test/fixtures/weekly-report.yaml`, `login-improvement.yaml`
+
+### 최상위 항목
+
+| 키 | 필수 | 값 |
+|---|---|---|
+| `id` | 예 | 영문 소문자, 숫자, `-` |
+| `name` | 예 | 문자열 |
+| `project`, `type` | 예 | 영문, 숫자, `_`, `-` |
+| `lifetime` | 예 | `once`, `recurring` |
+| `dataPolicy` | 예 | `external_ok`, `local_only` |
+| `triggers` | 아니오 (`[]`) | 아래 표 |
+| `overlap` | 아니오 | `skip` |
+| `inputs` | 아니오 (`[]`) | `{ id, kind: folder, path(절대 경로), mode: read }` |
+| `workspace` | 아니오 | `{ kind: git }` |
+| `steps` | 예 (1개 이상) | 아래 표 |
+| `targets` | 아니오 (`{}`) | 이름: `{ kind: folder, path(절대 경로), onConflict: new_version(기본값) }` |
+
+| 트리거 `kind` | 다른 키 |
+|---|---|
+| `manual`, `webhook` | 없음 |
+| `schedule` | `cron`, `timezone`, `missed`(`skip` 기본값, `run_once`) |
+| `folder` | `path`(절대 경로) |
+| `work_done` | `work`(업무 id) |
+
+### 단계
+
+모든 단계에 `id`(영문, 숫자, `_`, `-`), `kind`, `needs`(기본값 `[]`)가 있다.
+
+| `kind` | 필수 | 선택 |
+|---|---|---|
+| `agent` | `goal` | `output`, `onFail` |
+| `script` | `run` | `output`, `onFail`, `timeoutSec`, `maxOutputBytes`, `idempotent` |
+| `check` | `run`과 `command` 중 하나만 | `output`, `onFail`, `timeoutSec`, `maxOutputBytes`, `idempotent` |
+| `approval` | `show`(1개 이상) | `by: mergePolicy`, `onReject: { retryStep }` |
+| `action` | `action` (`file.publish`는 `artifact`, `target`도) | `artifact`, `target`, `onFail` |
+| `collab` | `goal` | `output`, `onFail` |
+
+- 기본값(근거는 아래 "설정과 스크립트의 근거"): `timeoutSec` 600, `maxOutputBytes` 10485760(10 MiB), `idempotent` false, `onFail.max` 1
+- `action` 값: `file.publish`, `git.merge`, `email.send`, `http.request`, `self.deploy`, `notify`
+- `command`는 프로젝트에 등록한 명령의 이름이다. 명령 문자열은 쓸 수 없다.
+- `run`, `output`, `show`, `artifact`는 상대 경로다. 절대 경로, `..`, 빈 조각, 점이나 공백으로 끝나는 조각은 거부한다.
+- 같은 네 값에 제어 문자와 `: * ? < > | "`는 쓸 수 없다. 조각의 첫 점 앞이 Windows 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `COM1`~`COM9`, `LPT1`~`LPT9`, 위 첨자 `¹²³`)이면 확장자가 있어도 거부한다. 대소문자는 가리지 않는다.
+- `inputs`, `targets`, `folder` 트리거의 절대 경로는 드라이브(`C:/`)나 공유 이름(`//서버/공유`)으로 시작해야 한다. `/x`는 거부한다.
+- `output: commit`은 파일 산출물이 아니다.
+
+### 단계 사이의 검증
+
+- 단계 `id`와 파일 산출물 이름은 겹치지 않는다. 산출물 이름은 대소문자와 `/`, `\`를 구분하지 않고 비교한다.
+- `show`와 `artifact`가 산출물을 가리킬 때는 `output`에 적은 글자 그대로 적어야 한다(대소문자, 구분자 포함).
+- `inputs`의 `id`는 대소문자를 구분하지 않고 겹치지 않으며, Windows 장치 이름(`aux` 등)과 `previous`는 쓸 수 없다. 입력을 이 이름의 폴더로 복사하고, `in/previous/`에는 시스템이 지난 산출물을 넣기 때문이다.
+- `needs`는 있는 단계만 가리키고 순환하지 않는다.
+- `retryStep`은 자신이나 선행 단계(`needs`를 따라 거슬러 올라간 단계)다.
+- `show`는 선행 단계의 산출물, 선행 단계의 id, `diff`, `review`만 쓸 수 있다.
+- `action`의 `target`은 `targets`에 있어야 한다. `artifact`는 선행 단계가 만들고, 선행 승인 단계의 `show`에 산출물 이름이나 만든 단계의 id로 있어야 한다. 그 항목이 실제로 같은 산출물을 가리키는지는 `publishSource`로 확인한다(같은 이름의 다른 산출물이 먼저면 거부).
+- `local_only` 업무에는 `agent`, `collab` 단계를 쓸 수 없다.
+
+### 저장한 정의 읽기 (`usesGitWorkspace`)
+
+`usesGitWorkspace(yaml)`은 저장해 둔 정의가 `workspace.kind: git`인지 돌려준다. 지금 버전의 검증을 통과하지 않아도 읽으며, 해석할 수 없으면 `true`다.
+
+### 아직 실행할 수 없는 기능 (`activationProblems`)
+
+`manual` 이외의 트리거, `workspace`, `collab` 단계, `command`를 쓰는 `check` 단계, `by: mergePolicy` 승인, `file.publish` 이외의 `action`, 같은 산출물을 보여 준 선행 승인이 없는 `file.publish`(`steps.N.artifact`)
+
+## 내부 인터페이스 (`@hub/protocol`)
+
+타입 정의만 있고 실제 구현은 아직 없다. 원본은 `packages/protocol/src/ports.ts`, `states.ts`다. 테스트는 `apps/hub/test/fakes.ts`의 `FakeClock`, `FakeRunner`, `FakeTransport`를 쓴다. 연결은 [interface-diagram.md](interface-diagram.md)에 있다.
+
+| 인터페이스 | 메서드 | 약속 |
+|---|---|---|
+| `Clock` | `now(): number` | 엔진이 시각을 받는 곳 |
+| `JobRunner` | `start(spec)`, `query(jobId)`, `kill(jobId)` | `start`는 같은 `jobId`로 두 번 불러도 한 번만 실행. `command`는 인자 배열. 세 요청은 Runner에 닿지 못했을 때만 거부하고, 응답이 없어도 제한 시간 안에 반드시 끝난다. 프로그램을 시작하지 못한 것은 `query`가 `exited`, `exitCode: null`, `outputTail`의 이유로 알린다. `exited`의 값은 `{ exitCode, timedOut, outputExceeded, outputTail, logPath }`이고, 출력이 `maxOutputBytes`를 넘었으면 `outputExceeded: true`다 |
+| `SessionTransport` | `send(workId, msg)`, `status(workId)` | `status`는 `offline`, `connected`. `send`는 전송까지만 보장하고, 응답이 없어도 제한 시간 안에 반드시 끝난다 |
+
+상태 이름: `RunStatus`, `StepStatus`, `WorkStatus`, `MessageState`, `ApprovalState`, `EffectState`
+
+## DB (`@hub/hub`)
+
+SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
+
+| 함수 | 동작 |
+|---|---|
+| `openDb(file)` | DB를 열고 아래 "설정과 스크립트의 근거"의 pragma를 건다. 파일이 없으면 만들고, 폴더가 없으면 오류다. WAL 전환이 5초 안에 되지 않으면 `SQLITE_BUSY` 오류다 |
+| `migrate(db, dir?, now?)` | `dir`(기본값 `db/migrations`)의 `.sql`을 이름순으로 적용하고 새로 적용한 파일 이름을 돌려준다. `now`(기본값 현재 시각)가 `applied_at`이 된다 |
+| `appendEvent(db, { type, workId?, runId?, payload? }, now)` | 이벤트 1건을 넣고 `seq`를 돌려준다. `payload`는 JSON 문자열로 저장한다 |
+| `eventsAfter(db, seq, limit = 1000)` | `seq`보다 큰 이벤트를 순서대로 돌려준다. 행의 키는 컬럼 이름 그대로다(`work_id`, `run_id`, `created_at`, `payload`는 문자열) |
+
+### lease와 상태 전이
+
+동작과 전이 표는 [process-spec.md](process-spec.md)에 있다. `Ctx`는 `{ db, lease, clock }`, `Lease`는 `{ holder, epoch }`다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `acquireLease(db, holder, ttlMs, now)` | `Lease`, 다른 holder의 lease가 유효하면 `null` |
+| `renewLease(db, lease, ttlMs, now)` | 잃었으면 `LeaseLostError` |
+| `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`. `fn`이 async 함수면 부르지 않고 `TypeError`, promise를 돌려주면 되돌리고 `TypeError` |
+| `assertLease(ctx)` | 쓰지 않고 확인만 한다. 잃었으면 `LeaseLostError` |
+| `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`, `approval`, `effect`(`id`는 `effects.key`). 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
+
+`transition`은 `<kind>.status` 이벤트(`payload`: `{ id, from, to, reason, data }`)를 남긴다.
+
+### 업무 관리와 산출물 사본
+
+기능 설명은 [functional-spec.md](functional-spec.md)에 있다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `new Works(ctx, { works, versions, workspaces }, artifacts, commit?)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더. `commit(dir, message, exclude)`은 커밋 단계이며 기본값은 git, 테스트가 바꿔 넣는다 |
+| `create(yaml, files)` | `{ workId, version: 1 }`. `InvalidDefinition`(`problems`), 쓴 적 있는 ID면 `Error` |
+| `update(workId, baseVersion, yaml, files)` | 새 버전 번호. `VersionConflict`, `InvalidDefinition` |
+| `revert(workId, version, baseVersion)` | 새 버전 번호. 없는 버전이거나 버전 폴더가 바뀌었으면 `Error` |
+| `activate(workId)` | `Problem[]`. 비어 있으면 `active`로 바꿨다 |
+| `setStatus(workId, to)` | `to`는 `active`, `paused`, `archived`, `trashed`. `active`의 검사 실패는 `InvalidDefinition` |
+| `restore(workId)`, `purge(workId)` | `purge`는 지우지 못한 파일이 있으면 `Error` |
+| `versionDir(workId, version)` | 버전 폴더의 절대 경로 |
+| `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)` |
+| `resolveInside(base, rel)` | `base` 안의 절대 경로. 밖, 특수 이름, 밖을 가리키는 링크면 `Error` |
+
+`purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`)다.
+
+### 실행 엔진
+
+처리 순서는 [process-spec.md](process-spec.md)의 "실행 흐름"에 있다.
+
+`new Engine({ ctx, works, artifacts, runner, transport, workspaceRoot, interpreters?, limits? })`. `workspaceRoot`는 `Works`의 `workspaces`와 같은 폴더여야 한다. `interpreters`를 넘기면 아래 기본값을 모두 대신한다. `limits`는 `{ maxActiveSessions, ackTimeoutSec }`(기본값 2, 120)이다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `startRun(workId, { request? })` | 실행 id. 활성 업무가 아니면 `Error`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
+| `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
+| `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
+| `resolveStep(stepId, 'succeeded' \| 'failed')` | `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Error`. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Error` |
+| `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Error` |
+| `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Error`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
+| `artifactHash([{ name, sha256 }])` | 이름순으로 정렬한 JSON의 sha256(`approvals/approvals.ts`) |
+| `effectKey({ runId, stepKey, target, sha256 })` | 외부 반영의 고유 키. 네 값의 JSON 배열(`effects/publish.ts`) |
+| `nextVersionName(existing, name)` | `existing`에 없는 이름. `name`이 없으면 그대로 |
+| `publishFile(ctx, { runId, stepId, stepKey, target, dir, name, sha256, source })` | `{ state: 'done', path }` 또는 `{ state: 'failed' \| 'needs_check', reason }`. 승인은 확인하지 않는다. 단계와 실행이 `running`일 때만 저장한다. lease를 잃었으면 `LeaseLostError` |
+| `ack(workId, messageId)` | `ToolResult`. 아래 "지시와 보고" |
+| `completeStep(workId, { runId, stepId, outputs, summary })` | `ToolResult` |
+| `failStep(workId, { runId, stepId, reason })` | `ToolResult` |
+| `resend(messageId)` | 없음. 다시 보낼 수 없으면 이유가 든 `Error` |
+| `sessionChanged(workId)` | 없음. 실행 상태만 맞춘다. 모르는 업무면 아무것도 하지 않는다 |
+| `readySteps(def, latest)`, `rewind(def, latest, retryStep)` | 시작할 수 있는 단계, 새 시도가 필요한 단계의 id. `latest`는 단계마다 가장 최근 시도 |
+
+| 이벤트 | `payload` |
+|---|---|
+| `runs.created` | `{ version }` |
+| `runs.prepared` | `{ inputs: [{ id, path, files: [{ path, size, sha256 }], skipped }] }` |
+| `runs.rewound` | `{ retryStep, steps }` |
+| `approvals.created` | `{ id, stepId, artifactHash }` |
+| `approval.status` | `{ id, from, to, reason }`. 상태 전이 이벤트 |
+| `effects.planned` | `{ key, path }`. 저장할 경로를 정하거나 바꿀 때마다 |
+| `effect.status` | `{ id, from, to, reason }`. 상태 전이 이벤트. `id`는 `effects.key` |
+| `jobs.status` | `{ id, state, exitCode }`. `state`는 `running`, `exited`, `unknown`이며 `running`에는 `exitCode`가 없다 |
+| `runner.unreachable` | `{ jobId, message }`. 연결이 끊긴 동안 작업마다 한 번 |
+| `runner.reachable` | `{ jobId }`. 끊겼던 작업의 연결이 돌아왔을 때. 시작 요청이 받아들여져 돌아온 것이면 `jobs.status`(`running`)도 함께 남긴다 |
+| `messages.send_failed` | `{ id, message }`. `transport.send`가 실패했을 때 |
+
+### 지시와 보고
+
+`agent` 단계 하나에 지시 메시지 1건을 보낸다. 원본은 `apps/hub/src/engine/steps/agent.ts`, 상태의 흐름은 [process-spec.md](process-spec.md)의 "`agent` 단계"에 있다.
+
+`transport.send(workId, { messageId, runId, stepId, body })`로 나간다. `stepId`는 `steps.id`라 다시 할 때마다 다르고, `messageId`는 `stepId`와 같다. `body`는 한국어 글이며 아래를 담는다. 값이 없는 항목은 뺀다.
+
+| 항목 | 내용 |
+|---|---|
+| 식별 | `run_id`, `step_id`, 실행 폴더와 그 안의 `in`, `templates`의 절대 경로 |
+| 목표 | 단계의 `goal` |
+| 이번 실행의 요청 | `startRun`의 `request` |
+| 사용자의 수정 요청 | 이 단계를 `onReject.retryStep`으로 둔 승인 단계의 아직 열린 수정 요청(`approvals.reason`). 줄이지 않는다(받을 때 10,000자까지). 승인 단계 여러 곳의 요청이 열려 있으면 `[승인 단계 id]`를 붙여 모두 적는다 |
+| 지난 실패 | `steps.feedback`. 10,000자까지. 넘으면 가운데를 뺀다 |
+| 만들 산출물 | `out/<output>`의 절대 경로. `output`이 없으면 "없음" |
+| 지난 시도의 파일 | `in/previous/<output>`의 절대 경로. 완료로 받은 산출물의 사본인지, 실패한 시도가 남긴 파일(완료로 받은 것이 아님)인지 제목에 적는다. 둘 다 없으면 뺀다 |
+| 앞 단계의 결과 | 산출물이 보관된 성공한 단계마다 id와 `out/`의 절대 경로 |
+| 업무 지침 | 실행이 시작할 때 버전의 `instructions.md` 전체 |
+| 보고 | 끝나면 `complete_step`, 할 수 없으면 `fail_step`. 외부에 반영하지 않는다 |
+
+`ack`, `completeStep`, `failStep`은 `ToolResult`를 돌려준다. `{ ok: true }` 또는 `{ ok: false, error }`이고 `error`는 한국어 이유다. 잘못된 요청이나, 이 버전이 정의나 메시지 상태를 읽을 수 없는 경우에는 예외를 던지지 않으며, 거부하면 아무것도 바뀌지 않는다. lease를 잃었으면 `LeaseLostError`를 던진다. 글자가 아닌 id, 빠진 인자 같은 형식 오류의 이유는 항상 "요청의 형식이 맞지 않습니다"다. 실행이 끝났으면 이유는 "이미 끝난 실행입니다 (상태)"다. `workId`는 호출하는 쪽이 토큰으로 확인한 업무여야 한다.
+
+| 요청 | 받는다 | 거부한다 |
+|---|---|---|
+| `ack` | `sent`, `unconfirmed`. 이미 `acked`, `done`이면 쓰지 않고 `ok` | 모르는 id, 다른 업무의 메시지, `cancelled`(끝난 실행), `queued`, 형식 오류 |
+| `completeStep` | 진행 중인 최근 시도이고 `output` 파일이 비어 있지 않을 때. 이미 성공한 단계면 쓰지 않고 `ok` | 모르는 단계, 다른 업무의 단계, 지난 시도, 끝난 실행, 아직 보내지 않은 지시, 산출물이 없거나 비었거나 보관할 수 없음, 형식 오류 |
+| `failStep` | 진행 중인 최근 시도. 이미 실패한 단계면 쓰지 않고 `ok` | 위와 같음(산출물은 보지 않는다). 성공한 단계 |
+
+- 진행 중이란 단계가 `running`이고 실행이 `running`이나 `waiting_session`인 것이다.
+- 완료하면 `steps.result`에 `{ summary, reportedOutputs, artifact }`를 저장한다. `reportedOutputs`는 보고에 적힌 `outputs`를 기록만 한 것이다. 받을지는 정의의 `output`으로 정하고 `outputs`의 경로는 읽지 않는다. `artifact`는 실제로 받은 산출물 `{ name, sha256 }`이며 `output`이 없는 단계에는 없다.
+- `reason`과 `summary`는 10,000자, `outputs`는 100개와 항목마다 1,000자까지 저장한다. 넘으면 뒤를 자르고 끝에 `[N자 생략]`, `[N개 생략]`을 적으며, 이 표시도 한도에 든다. 글자 수는 JavaScript 문자열 길이(UTF-16)다.
+
+### 스크립트 규격
+
+`script`와 `check` 단계의 `run` 파일이 지켜야 하는 약속이다.
+
+| 항목 | 값 |
+|---|---|
+| 명령 | `[...interpreters[확장자], <버전 폴더>/scripts/<run>]`. 확장자는 대소문자를 구분하지 않는다. 다른 인자는 없다 |
+| 작업 폴더 | 실행 폴더 `<workspaceRoot>/<workId>/runs/<runId>/` |
+| `HUB_IN` | 입력 사본. `<HUB_IN>/<입력 id>/` |
+| `HUB_OUT` | 산출물을 쓰는 폴더. 단계의 `output`은 이 폴더 기준이며, 이 실행의 앞 단계가 만든 파일도 여기에 있다 |
+| `HUB_TEMPLATES` | 양식 사본. 양식이 없으면 빈 폴더 |
+| 성공 | 종료 코드 0. `output`이 있으면 비어 있지 않은 파일도 있어야 한다 |
+| 실패 | 그 밖의 종료 코드, `timeoutSec` 초과, 출력이 `maxOutputBytes`를 넘음(종료 코드가 0이어도) |
+
+- `JobSpec.env`에는 위 세 변수만 넣는다. 경로는 모두 절대 경로다.
+- 단계를 시작하기 전에 `output` 파일을 지운다. 다른 파일은 지난 시도의 것이 남아 있을 수 있다.
+- `.ps1`은 스크립트를 중단시키는 오류나 `exit <번호>`가 있어야 0이 아닌 코드로 끝난다. 첫 줄에 `$ErrorActionPreference = 'Stop'`을 두는 것이 안전하다.
+
+### 마이그레이션
+
+- 파일 하나와 그 `schema_migrations(name, sha256, applied_at)` 행이 한 트랜잭션이다. 도중에 실패하면 그 파일은 흔적이 남지 않고, 앞 파일은 적용된 채 남는다.
+- 파일에 `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`로 시작하는 문장이 있으면 그 파일은 실행하지 않고 거부한다(오류에 파일 이름과 단어를 적는다). 트리거의 `BEGIN ... END`와 주석, 문자열, 따옴표 이름 속의 단어는 받는다. 실행 뒤 트랜잭션이 끝나 있어도 적용 기록을 남기지 않는다.
+- `sha256`은 `CRLF`를 `LF`로 바꾼 내용으로 계산한다. 적용한 파일의 내용이 다르면 `이미 적용한 마이그레이션 파일이 바뀌었습니다: <이름>` 오류다.
+- 적용 기록에는 있고 폴더에는 없는 파일은 오류가 아니다. 직전 버전의 Hub가 새 DB에서 동작해야 한다.
+- 새 파일은 추가만 한다. `DROP`, `RENAME`을 쓰지 않는다(자동 테스트가 검사한다).
+
+### 테이블 (`0001_init.sql`)
+
+id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEXT` 컬럼이다. 상태와 종류 컬럼에는 `CHECK`가 없다. 외래 키는 따라 지우지 않는다(`ON DELETE CASCADE` 없음). 토큰과 비밀값은 해시만 저장한다.
+
+| 테이블 | 컬럼 | 키와 참조 |
+|---|---|---|
+| `projects` | id, name, folders, origin_url, base_branch, merge_policy, config | 기본키 id |
+| `works` | id, project_id, type, lifetime, name, status, trashed_at, trashed_from, purged_at, restart_required(0), automation_level(`L2`), priority(0), data_policy, current_version | 기본키 id. `project_id`에는 외래 키가 없다(아래 설명) |
+| `work_versions` | work_id, version, definition, files_hash, approved_at | (work_id, version). → works |
+| `work_tokens` | token_hash, work_id, kind, issued_at, revoked_at | 기본키 token_hash. → works |
+| `sessions` | work_id, session_id, status, model, context_used, last_seen_at | 기본키 work_id(업무당 1행). → works |
+| `runs` | id, work_id, version, trigger_kind, request, status, created_at(대기 순서), started_at, ended_at | → works |
+| `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(지난 실패. 수정 요청은 `approvals.reason`), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
+| `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | → steps |
+| `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | → runs, steps |
+| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }`(`damaged`는 이유 글) | → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `effects` | key, run_id, action, target, state, result, planned_path, updated_at | key 고유. 감사 기록이라 외래 키 없음. `state`는 `EffectState`, `target`은 `targets`의 이름, `planned_path`는 저장할(저장한) 전체 경로, `result`는 `{ sha256, path?, found?, foundAt?, reason?, confirmedBy? }`(`found`는 `matched`, `differs`, `missing`, `unreachable`) |
+| `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `leases` | name, holder, epoch, expires_at | 기본키 name(이름당 1행) |
+| `events` | seq(자동 증가), type, work_id, run_id, payload, created_at | 추가만 한다. (run_id, seq) 색인 |
+| `users` | id, name, password_hash, created_at | name 고유 |
+| `auth_sessions` | id, user_id, secret_hash, created_at, expires_at, revoked_at | secret_hash 고유. → users |
+
+`works.project_id`에 외래 키를 두지 않는 이유: 지금은 `projects` 행을 만드는 기능이 없어, 외래 키를 걸면 업무를 저장할 수 없다.
+
+`events`의 수정, 삭제, `INSERT OR REPLACE`를 통한 교체는 DB 트리거가 `RAISE(ABORT)`로 거부한다.
+
+## 설정과 스크립트의 근거
+
+모두 `apps/hub/src/db/open.ts`의 `openDb`가 거는 SQLite 설정과 재시도다. `journal_mode`는 DB 파일에 남고 나머지는 연결에만 적용된다. 되돌리려면 해당 줄을 지운다(`journal_mode`는 `PRAGMA journal_mode = DELETE`도 실행해야 한다). 확인 날짜는 모두 2026-12-25다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `journal_mode = WAL` | 쓰는 중에도 읽을 수 있어야 한다. DB 옆에 `-wal`, `-shm` 파일이 생기므로 DB를 복사할 때 함께 다뤄야 한다 | https://www.sqlite.org/pragma.html#pragma_journal_mode | WAL은 롤백 저널 대신 쓰기 전 로그로 트랜잭션을 구현하며, 한 번 켜면 DB를 다시 열어도 유지된다. |
+| `synchronous = FULL` (자체 결정) | 외부 반영을 기록한 커밋이 정전으로 사라지면 같은 동작을 다시 할 수 있다. 부작용은 커밋마다 디스크 동기화가 한 번 더 드는 것이다 | https://www.sqlite.org/pragma.html#pragma_synchronous , https://github.com/WiseLibs/better-sqlite3/blob/master/docs/compilation.md | WAL에서 `NORMAL`은 정전 때 커밋이 되돌아갈 수 있고 `FULL`은 지속성이 있다. better-sqlite3는 WAL 기본값을 `NORMAL`(1)로 빌드한다. |
+| `foreign_keys = ON` | 없는 실행의 단계 같은 행을 막는다. better-sqlite3가 기본으로 켜지만 빌드 설정에 기대지 않는다 | https://www.sqlite.org/foreignkeys.html#fk_enable | 외래 키 검사는 연결마다 켜야 하며 앞으로의 기본값을 가정하지 말라고 한다. |
+| `busy_timeout = 5000` | WAL 전환 뒤의 읽기와 쓰기가 잠겨 있을 때 바로 실패하지 않고 5초까지 기다린다. WAL 전환에는 적용하지 않는다(아래 행). 값은 자체 결정 | https://www.sqlite.org/pragma.html#pragma_busy_timeout | 잠겨 있을 때 기다리는 시간을 밀리초로 정한다. |
+| WAL 전환 재시도: `SQLITE_BUSY`면 10 ms 간격으로 모두 5초까지, 그동안 `busy_timeout = 0` (자체 결정) | 두 프로세스가 새 DB 파일을 동시에 열면 `busy_timeout`이 있어도 한쪽이 바로 `SQLITE_BUSY`를 받는다(시험에서 재시도 전 40회 중 14회, 재시도 뒤 100회 중 0회). 5초가 지나면 연결을 닫고 오류를 그대로 던진다 | https://www.sqlite.org/c3ref/busy_handler.html | 교착이 생길 수 있다고 판단하면 busy handler를 부르지 않고 `SQLITE_BUSY`를 돌려준다. |
+
+아래는 테스트에만 쓰는 설정이다(`apps/hub/test/fakes.ts`의 `setupHub`). 임시 폴더의 DB 연결에만 적용되고 운영 DB는 바꾸지 않는다. 되돌리려면 해당 줄을 지운다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `synchronous = OFF` | 쓰기마다 Hub를 꺼 보는 시험이 디스크 동기화를 기다리지 않게 한다. 없으면 이 시험이 두 배 넘게 걸린다. 부작용은 정전을 시험하지 못하는 것이다 | https://www.sqlite.org/pragma.html#pragma_synchronous | 데이터를 운영체제에 넘긴 뒤 동기화하지 않고 진행한다. 프로그램이 죽어도 데이터는 안전하지만, 운영체제가 죽거나 정전되면 DB가 손상될 수 있다. |
+
+아래는 `limits`의 기본값이다(`apps/hub/src/engine/engine.ts`). `Engine`에 `limits`를 넘기면 바뀐다. PC 설정은 바꾸지 않는다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `maxActiveSessions: 2` (자체 결정, ARCHITECTURE.md 7장) | 여러 업무가 구독 한도를 한꺼번에 쓰지 않게 한다. 부작용은 나머지 업무의 `agent` 단계가 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `ackTimeoutSec: 120` (자체 결정, ARCHITECTURE.md 7장) | 채널은 수신 확인을 주지 않으므로 전달되지 않은 지시를 알아낼 시간이 필요하다. 세션이 바빠 늦은 `ack`는 `unconfirmed`가 된 뒤에도 받는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+
+아래는 `script`, `check` 단계의 기본값이다(`packages/protocol/src/definition.ts`). 단계에 값을 적으면 그 값을 쓴다. 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 코드의 기본값이나 단계의 값을 고친다. 지금은 `JobSpec`으로 넘기기만 하며, 실제로 지키는 Runner는 아직 없다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `timeoutSec: 600` (자체 결정) | 멈춘 스크립트가 업무를 끝없이 막지 않게 한다. 자료 수집, 검사, 문서 변환은 10분이면 끝난다고 보고 정했다. 부작용은 더 오래 걸리는 정상 작업도 실패하는 것이며, 그런 단계에는 값을 적는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `maxOutputBytes: 10485760`(10 MiB) (자체 결정) | 되풀이해 출력하는 스크립트가 로그로 디스크를 채우지 않게 한다. 사람이 읽을 로그에는 넉넉한 크기로 정했다. 넘으면 결과를 믿지 않고 단계의 실패로 둔다. 부작용은 출력이 많은 정상 작업도 실패하는 것이며, 그런 단계에는 값을 적거나 출력을 파일로 쓴다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+
+보고의 한도(`apps/hub/src/engine/steps/agent.ts`의 `MAX_TEXT` 10,000, `MAX_OUTPUTS` 100, `MAX_OUTPUT_NAME` 1,000, 자체 결정)는 긴 보고가 DB와 다음 지시를 키워 토큰을 쓰는 것을 막는다. 부작용은 뒤쪽 내용이 빠지는 것이다. 공식 문서에 없음. 되돌리려면 값을 고친다.
+
+아래는 스크립트 실행 명령의 기본값이다(`apps/hub/src/engine/steps/job.ts`의 `DEFAULT_INTERPRETERS`). 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 지우거나 `interpreters`로 다른 값을 넘긴다. 확인 날짜는 2026-12-25다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `.py`: `python -X utf8` | 한글 파일과 출력을 PC의 코드 페이지와 관계없이 UTF-8로 다룬다. PATH의 `python`을 쓰므로 Python이 설치돼 있어야 한다 | https://docs.python.org/3/using/cmdline.html#cmdoption-X | `-X utf8`은 Python의 UTF-8 모드를 켠다. |
+| `.ps1`: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` | 사용자 프로필에 따라 결과가 달라지지 않고, PC의 실행 정책이 등록한 스크립트를 막지 않게 한다. 부작용은 이 프로세스에서 실행 정책 검사가 꺼지는 것이며, 등록한 파일만 실행하므로 받아들인다. `-File`은 뒤에 경로가 오므로 마지막에 둔다 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe?view=powershell-5.1 | `-NoProfile`은 프로필을 읽지 않는다. `-ExecutionPolicy`는 그 세션에만 적용되고 레지스트리의 정책은 바꾸지 않는다. 스크립트가 `exit`로 끝나면 그 번호가 종료 코드가 되고, 스크립트를 중단시키는 오류는 1이다. |
+| `.mjs`: `process.execPath` | Hub와 같은 Node로 실행해 PATH의 다른 버전을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/process.html#processexecpath | Node 프로세스를 시작한 실행 파일의 절대 경로다. |

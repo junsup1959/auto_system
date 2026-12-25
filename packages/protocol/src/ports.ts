@@ -25,7 +25,8 @@ export type JobReport =
     }
 
 /**
- * 세 요청은 Runner에 닿지 못했을 때만 거부(reject)한다. 응답이 없어도 구현이 제한 시간을 두고 반드시 끝낸다.
+ * 세 요청은 Runner에 닿지 못했거나, Runner가 거절했거나(예: 작업 폴더를 만들 수 없다), 답을 읽을 수 없을 때 거부(reject)한다.
+ * 응답이 없어도 구현이 제한 시간을 두고 반드시 끝낸다. 엔진은 거부를 모두 같게 다룬다.
  * 프로그램을 시작하지 못한 것은 거부하지 않고, query가 exitCode null인 exited와 outputTail의 이유로 알린다.
  */
 export interface JobRunner {
