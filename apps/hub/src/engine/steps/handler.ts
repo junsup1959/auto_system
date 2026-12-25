@@ -76,7 +76,15 @@ export const outputOf = (step: Step): string | undefined => ('output' in step ? 
 /** 단계의 산출물 경로. 링크로 실행 폴더를 벗어나면 오류다. */
 export const outputPath = (dir: string, output: string): string => resolveInside(dir, `out/${output}`)
 
-/** 산출물을 보관하고 기록한다. 받을 수 없으면 이유를 돌려준다. writeTx 안에서 부른다. */
+/** 산출물 파일을 읽거나 보관하지 못했다. 원본이 잠겼거나 디스크가 모자란 것 등이다. */
+export class StoreError extends Error {
+  constructor(output: string, cause: unknown) {
+    super(`산출물을 보관하지 못했습니다: ${output} (${(cause as Error).message})`, { cause })
+    this.name = 'StoreError'
+  }
+}
+
+/** 산출물을 보관하고 기록한다. 받을 수 없으면 이유를 돌려주고, 파일 오류는 StoreError로 던진다. writeTx 안에서 부른다. */
 export function storeOutput({ ctx, artifacts }: Deps, { run, step, row, dir }: Task): string | undefined {
   const output = outputOf(step)
   if (output === undefined) return undefined
@@ -86,14 +94,19 @@ export function storeOutput({ ctx, artifacts }: Deps, { run, step, row, dir }: T
   } catch (error) {
     return (error as Error).message
   }
-  const stat = statSync(file, { throwIfNoEntry: false })
-  if (!stat?.isFile()) return `산출물이 없습니다: ${output}`
-  if (stat.size === 0) return `산출물이 비어 있습니다: ${output}`
-  // 보관과 기록 사이에 await를 넣지 않는다. 영구 삭제가 사본을 지울 수 있다.
-  const { sha256, path } = artifacts.put(file)
+  let stored: ReturnType<typeof artifacts.put>
+  try {
+    const stat = statSync(file, { throwIfNoEntry: false })
+    if (!stat?.isFile()) return `산출물이 없습니다: ${output}`
+    if (stat.size === 0) return `산출물이 비어 있습니다: ${output}`
+    // 보관과 기록 사이에 await를 넣지 않는다. 영구 삭제가 사본을 지울 수 있다.
+    stored = artifacts.put(file)
+  } catch (error) {
+    throw new StoreError(output, error)
+  }
   ctx.db
     .prepare(`INSERT INTO artifacts (id, run_id, step_id, kind, path, sha256, version) VALUES (?, ?, ?, 'file', ?, ?, ?)`)
-    .run(randomUUID(), run.id, row.id, path, sha256, row.attempt)
+    .run(randomUUID(), run.id, row.id, stored.path, stored.sha256, row.attempt)
   return undefined
 }
 

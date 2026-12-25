@@ -1,8 +1,19 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import { createHash } from 'node:crypto'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { ArtifactStore, resolveInside } from '../src/artifacts/store.ts'
+
+// 2 GiB가 넘는 파일을 통째로 읽으면 나는 오류를 1 MiB에서 낸다.
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>()
+  const readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+    if (fs.statSync(args[0] as string).size > 1024 * 1024) throw Object.assign(new RangeError('File size is greater than 2 GiB'), { code: 'ERR_FS_FILE_TOO_LARGE' })
+    return fs.readFileSync(...args)
+  }) as typeof fs.readFileSync
+  return { ...fs, readFileSync }
+})
 
 let tmp: string
 let dir: string
@@ -49,6 +60,19 @@ test('사본이 바뀌었거나 없으면 verify가 실패하고, 다시 넣으�
   store.remove(a.sha256)
   expect(store.verify(a.sha256)).toBe(false)
   store.remove(a.sha256)
+})
+
+test('큰 파일도 메모리에 모두 올리지 않고 보관하고 확인한다', () => {
+  const content = Buffer.alloc(2_500_000, 'abcdefg')
+  const f = join(dir, 'big')
+  writeFileSync(f, content)
+  const a = store.put(f)
+  expect(a).toMatchObject({ size: content.length, sha256: createHash('sha256').update(content).digest('hex') })
+  expect(store.verify(a.sha256)).toBe(true)
+  // 마지막 조각만 달라도 알아낸다.
+  content[content.length - 1] = 0
+  writeFileSync(a.path, content)
+  expect(store.verify(a.sha256)).toBe(false)
 })
 
 test('원본이 없으면 오류이고 임시 파일이 남지 않는다', () => {

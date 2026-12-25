@@ -101,9 +101,6 @@ export class Engine {
       cancel('run', runId, row.status)
       const steps = db.prepare(`SELECT id, status FROM steps WHERE run_id = ? AND status NOT IN ${ENDED}`).all(runId)
       for (const step of steps as { id: string; status: string }[]) cancel('step', step.id, step.status)
-      for (const id of ids(`SELECT id FROM messages WHERE run_id = ? AND state = 'queued'`)) {
-        transition(ctx, 'message', id, 'cancelled', { reason })
-      }
       return row
     })
     const jobs = ids(`SELECT j.id FROM jobs j JOIN steps s ON s.id = j.step_id WHERE s.run_id = ? AND j.state = 'running'`)
@@ -140,7 +137,7 @@ export class Engine {
     return ackMessage(this.deps, workId, messageId)
   }
 
-  /** 세션의 완료 보고. outputs는 기록만 하고, 받을지는 정의의 output 파일로 정한다. */
+  /** 세션의 완료 보고. outputs는 reportedOutputs로 기록만 하고, 받을지는 정의의 output 파일로 정한다. */
   completeStep(workId: string, a: { runId: string; stepId: string; outputs: string[]; summary: string }): ToolResult {
     return acceptReport(this.deps, this.task, workId, { ...a, done: 'succeeded' })
   }
@@ -157,6 +154,7 @@ export class Engine {
 
   /** 세션이 연결되거나 끊겼다. 상태만 맞추고 보내는 것은 tick이 한다. */
   sessionChanged(workId: string): void {
+    if (typeof workId !== 'string') return
     const runs = this.deps.ctx.db.prepare(`${RUN} WHERE r.work_id = ? AND r.status IN ('running', 'waiting_session')`).all(workId)
     for (const run of runs as RunRow[]) syncSession(this.deps, run)
   }

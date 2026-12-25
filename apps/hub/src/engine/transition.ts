@@ -91,7 +91,7 @@ export function isKnownStatus(kind: Kind, status: string): boolean {
   return Object.hasOwn(TABLE[kind], status)
 }
 
-/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. */
+/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 실패나 취소로 끝나면 끝나지 않은 메시지도 취소한다. */
 export function transition(
   ctx: Ctx,
   kind: Kind,
@@ -134,5 +134,13 @@ export function transition(
       },
       now,
     )
+
+    if (kind === 'run' && (to === 'failed' || to === 'cancelled')) {
+      const open = db
+        .prepare(`SELECT id FROM messages WHERE run_id = ? AND state IN ('queued', 'sent', 'unconfirmed', 'acked') ORDER BY rowid`)
+        .pluck()
+        .all(id) as string[]
+      for (const message of open) transition(ctx, 'message', message, 'cancelled', { reason: `실행이 끝났습니다 (${to})` })
+    }
   })()
 }

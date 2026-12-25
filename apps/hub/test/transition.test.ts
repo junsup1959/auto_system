@@ -106,6 +106,8 @@ const kinds = Object.keys(expected) as Kind[]
 
 test.each(kinds)('%s: 전이 표에 있는 것만 허용한다', (kind) => {
   const states = [...Object.keys(expected[kind]), 'future_state']
+  // 실행이 끝날 때 함께 취소되는 메시지는 아래에서 따로 본다.
+  setRaw('message', 'done')
   for (const from of states) {
     // 휴지통에서 복원하는 전이는 지우기 전 상태에 따라 다르다.
     const origins = kind === 'work' && from === 'trashed' ? ['draft', 'archived'] : [null]
@@ -131,6 +133,15 @@ test.each(kinds)('%s: 전이 표에 있는 것만 허용한다', (kind) => {
     }
   }
 })
+
+test.each([['failed', 'cancelled'], ['cancelled', 'cancelled'], ['succeeded', 'queued']])(
+  '실행이 %s로 끝나면 끝나지 않은 메시지는 %s가 된다',
+  (to, state) => {
+    setRaw('run', 'running')
+    move('run', to)
+    expect(statusOf('message')).toBe(state)
+  },
+)
 
 test('상태와 이벤트가 함께 저장되거나 함께 취소된다', () => {
   expect(() =>

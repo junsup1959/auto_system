@@ -1,12 +1,26 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs'
+import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isInsidePath } from '@hub/protocol'
 
 const SHA256 = /^[0-9a-f]{64}$/
 
-function hashFile(path: string): string {
-  return createHash('sha256').update(readFileSync(path)).digest('hex')
+/** 조각으로 읽는다. 통째로 읽으면 2 GiB가 넘는 파일에서 오류가 난다. */
+function hashFile(path: string): { sha256: string; size: number } {
+  const hash = createHash('sha256')
+  const buffer = Buffer.allocUnsafe(1024 * 1024)
+  const file = openSync(path, 'r')
+  try {
+    let size = 0
+    for (;;) {
+      const read = readSync(file, buffer, 0, buffer.length, null)
+      if (read === 0) return { sha256: hash.digest('hex'), size }
+      hash.update(buffer.subarray(0, read))
+      size += read
+    }
+  } finally {
+    closeSync(file)
+  }
 }
 
 /** 산출물 사본. 파일 이름이 내용의 sha256이라 같은 내용은 한 번만 보관한다. */
@@ -23,11 +37,10 @@ export class ArtifactStore {
     try {
       // 원본은 복사하는 동안에도 바뀔 수 있으므로 사본의 해시를 쓴다.
       copyFileSync(src, temp)
-      const data = readFileSync(temp)
-      const sha256 = createHash('sha256').update(data).digest('hex')
+      const { sha256, size } = hashFile(temp)
       const path = join(this.dir, sha256)
       if (!this.verify(sha256)) renameSync(temp, path)
-      return { sha256, size: data.length, path }
+      return { sha256, size, path }
     } finally {
       rmSync(temp, { force: true })
     }
@@ -37,7 +50,7 @@ export class ArtifactStore {
   verify(sha256: string): boolean {
     if (!SHA256.test(sha256)) return false
     try {
-      return hashFile(join(this.dir, sha256)) === sha256
+      return hashFile(join(this.dir, sha256)).sha256 === sha256
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
       throw error

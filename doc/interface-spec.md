@@ -127,7 +127,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `setStatus(workId, to)` | `to`는 `active`, `paused`, `archived`, `trashed`. `active`의 검사 실패는 `InvalidDefinition` |
 | `restore(workId)`, `purge(workId)` | `purge`는 지우지 못한 파일이 있으면 `Error` |
 | `versionDir(workId, version)` | 버전 폴더의 절대 경로 |
-| `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`, `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)` |
+| `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)` |
 | `resolveInside(base, rel)` | `base` 안의 절대 경로. 밖, 특수 이름, 밖을 가리키는 링크면 `Error` |
 
 `purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`)다.
@@ -172,23 +172,24 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | 식별 | `run_id`, `step_id`, 실행 폴더와 그 안의 `in`, `templates`의 절대 경로 |
 | 목표 | 단계의 `goal` |
 | 이번 실행의 요청 | `startRun`의 `request` |
-| 수정 요청과 지난 실패 | `steps.feedback` |
+| 수정 요청과 지난 실패 | `steps.feedback`. 10,000자까지 |
 | 만들 산출물 | `out/<output>`의 절대 경로. `output`이 없으면 "없음" |
-| 지난번에 만든 산출물 | `in/previous/<output>`의 절대 경로. 지난 시도의 산출물이 보관돼 있을 때만 |
+| 지난 시도의 파일 | `in/previous/<output>`의 절대 경로. 완료로 받은 산출물의 사본인지, 실패한 시도가 남긴 파일(완료로 받은 것이 아님)인지 제목에 적는다. 둘 다 없으면 뺀다 |
 | 앞 단계의 결과 | 산출물이 보관된 성공한 단계마다 id와 `out/`의 절대 경로 |
 | 업무 지침 | 실행이 시작할 때 버전의 `instructions.md` 전체 |
 | 보고 | 끝나면 `complete_step`, 할 수 없으면 `fail_step`. 외부에 반영하지 않는다 |
 
-`ack`, `completeStep`, `failStep`은 `ToolResult`를 돌려준다. `{ ok: true }` 또는 `{ ok: false, error }`이고 `error`는 한국어 이유다. 잘못된 요청에는 예외를 던지지 않으며, 거부하면 아무것도 바뀌지 않는다. lease를 잃었으면 `LeaseLostError`를 던진다. `workId`는 호출하는 쪽이 토큰으로 확인한 업무여야 한다.
+`ack`, `completeStep`, `failStep`은 `ToolResult`를 돌려준다. `{ ok: true }` 또는 `{ ok: false, error }`이고 `error`는 한국어 이유다. 잘못된 요청에는 예외를 던지지 않으며, 거부하면 아무것도 바뀌지 않는다. lease를 잃었으면 `LeaseLostError`를 던진다. 글자가 아닌 id, 빠진 인자 같은 형식 오류의 이유는 항상 "요청의 형식이 맞지 않습니다"다. 실행이 끝났으면 이유는 "이미 끝난 실행입니다 (상태)"다. `workId`는 호출하는 쪽이 토큰으로 확인한 업무여야 한다.
 
 | 요청 | 받는다 | 거부한다 |
 |---|---|---|
-| `ack` | `sent`, `unconfirmed`. 이미 `acked`, `done`이면 쓰지 않고 `ok` | 모르는 id, 다른 업무의 메시지, `cancelled`, `queued` |
-| `completeStep` | 진행 중인 최근 시도이고 `output` 파일이 비어 있지 않을 때. 이미 성공한 단계면 쓰지 않고 `ok` | 모르는 단계, 다른 업무의 단계, 지난 시도, `failed`, `cancelled`, 아직 보내지 않은 지시, 산출물이 없거나 비었거나 보관할 수 없음, 형식 오류 |
+| `ack` | `sent`, `unconfirmed`. 이미 `acked`, `done`이면 쓰지 않고 `ok` | 모르는 id, 다른 업무의 메시지, `cancelled`(끝난 실행), `queued`, 형식 오류 |
+| `completeStep` | 진행 중인 최근 시도이고 `output` 파일이 비어 있지 않을 때. 이미 성공한 단계면 쓰지 않고 `ok` | 모르는 단계, 다른 업무의 단계, 지난 시도, 끝난 실행, 아직 보내지 않은 지시, 산출물이 없거나 비었거나 보관할 수 없음, 형식 오류 |
 | `failStep` | 진행 중인 최근 시도. 이미 실패한 단계면 쓰지 않고 `ok` | 위와 같음(산출물은 보지 않는다). 성공한 단계 |
 
 - 진행 중이란 단계가 `running`이고 실행이 `running`이나 `waiting_session`인 것이다.
-- `outputs`는 `steps.result`에 `{ summary, outputs }`로 기록만 한다. 받을지는 정의의 `output`으로 정하고 `outputs`의 경로는 읽지 않는다.
+- 완료하면 `steps.result`에 `{ summary, reportedOutputs, artifact }`를 저장한다. `reportedOutputs`는 보고에 적힌 `outputs`를 기록만 한 것이다. 받을지는 정의의 `output`으로 정하고 `outputs`의 경로는 읽지 않는다. `artifact`는 실제로 받은 산출물 `{ name, sha256 }`이며 `output`이 없는 단계에는 없다.
+- `reason`과 `summary`는 10,000자, `outputs`는 100개와 항목마다 1,000자까지 저장한다. 넘으면 뒤를 자르고 끝에 `[N자 생략]`, `[N개 생략]`을 적으며, 이 표시도 한도에 든다. 글자 수는 JavaScript 문자열 길이(UTF-16)다.
 
 ### 스크립트 규격
 
@@ -261,6 +262,8 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 |---|---|---|---|
 | `maxActiveSessions: 2` (자체 결정, ARCHITECTURE.md 7장) | 여러 업무가 구독 한도를 한꺼번에 쓰지 않게 한다. 부작용은 나머지 업무의 `agent` 단계가 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | `ackTimeoutSec: 120` (자체 결정, ARCHITECTURE.md 7장) | 채널은 수신 확인을 주지 않으므로 전달되지 않은 지시를 알아낼 시간이 필요하다. 세션이 바빠 늦은 `ack`는 `unconfirmed`가 된 뒤에도 받는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+
+보고의 한도(`apps/hub/src/engine/steps/agent.ts`의 `MAX_TEXT` 10,000, `MAX_OUTPUTS` 100, `MAX_OUTPUT_NAME` 1,000, 자체 결정)는 긴 보고가 DB와 다음 지시를 키워 토큰을 쓰는 것을 막는다. 부작용은 뒤쪽 내용이 빠지는 것이다. 공식 문서에 없음. 되돌리려면 값을 고친다.
 
 아래는 스크립트 실행 명령의 기본값이다(`apps/hub/src/engine/steps/job.ts`의 `DEFAULT_INTERPRETERS`). 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 지우거나 `interpreters`로 다른 값을 넘긴다. 확인 날짜는 2026-12-25다.
 

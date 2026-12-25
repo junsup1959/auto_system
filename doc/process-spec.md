@@ -81,6 +81,8 @@
 | 업무 | 복원할 때 | 위 두 값을 지운다 |
 | 메시지 | `sent`가 될 때마다 | `sent_at` |
 
+실행이 `failed`나 `cancelled`가 되면 그 실행의 `queued`, `sent`, `unconfirmed`, `acked` 메시지를 같은 트랜잭션에서 `cancelled`로 바꾼다. `transition` 안에서 하므로 실행을 끝내는 모든 길에 적용된다.
+
 이벤트는 `type`이 `<kind>.status`, `payload`가 `{ id, from, to, reason, data }`다(`reason`, `data`는 넘기지 않으면 없다). `work_id`, `run_id`는 대상에서 찾아 채운다. 업무 이벤트와 실행에 속하지 않은 메시지의 이벤트는 `run_id`가 비어 있다.
 
 ## 실행 흐름
@@ -132,9 +134,13 @@
 
 1. 세션이 `offline`이면 단계를 `pending`으로 두고 실행을 `waiting_session`으로 바꾼다.
 2. 일하는 업무가 `maxActiveSessions`개면 `pending`으로 두고 다음 tick까지 기다린다. `agent` 단계가 `running`이고 세션이 연결된 업무만 센다. `script`와 `check`는 이 제한을 받지 않는다.
-3. 이 단계의 지난 산출물이 보관돼 있으면 사본을 `in/previous/<output>`에 복사하고, `out/<output>`을 지운다. 사본이 없거나 바뀌었거나 파일을 다룰 수 없으면 단계의 실패다.
+3. 지난 시도의 파일을 `in/previous/<output>`에 넣고 `out/<output>`을 비운다.
+   - 바로 앞 시도의 산출물을 완료로 받았으면 보관한 사본을 넣는다.
+   - 바로 앞 시도가 실패했고 `out/<output>`이 있으면 `.left/<output>`으로 옮긴 뒤 그것을 넣는다. `.left`의 파일은 다음에 산출물을 받을 때까지 남으므로, 도중에 꺼지거나 실패가 이어져도 잃지 않는다.
+   - 실패한 시도가 남긴 파일이 없으면 그 전에 받은 산출물의 사본을 넣는다.
+   - 사본이 없거나 바뀌었거나 파일을 다룰 수 없으면 단계의 실패다.
 4. 한 트랜잭션에서 단계를 `running`으로 바꾸고 지시를 `queued`로 저장한다.
-5. 업무가 활성이고 세션이 연결돼 있으면 `sent`로 저장한 뒤 `transport.send`를 부른다.
+5. 업무가 활성이고 세션이 연결돼 있고, 이미 지시를 보낸 다른 업무가 `maxActiveSessions`보다 적으면 `sent`로 저장한 뒤 `transport.send`를 부른다.
 
 | 상황 | 처리 |
 |---|---|
@@ -143,7 +149,7 @@
 | `sent_at`부터 `ackTimeoutSec`이 지남 | `unconfirmed`. 세션이 끊기거나 업무를 일시정지한 동안에도, 절전으로 시각이 건너뛰어도 같다. 늦은 `ack`와 보고는 받는다 |
 | 사용자가 `resend` | `unconfirmed`이고, 단계가 진행 중이고, 업무가 활성이고, 세션이 연결돼 있을 때만. `sent`와 새 `sent_at`을 저장한 뒤 같은 id와 본문을 보낸다 |
 | 진행 중에 세션이 끊김 | 실행이 `waiting_session`. 돌아오면 `running`이 되고 다시 보내지 않는다 |
-| 완료 보고 | 한 트랜잭션에서 산출물 사본과 기록, 결과, 메시지 `acked → done`, 단계 `succeeded`를 저장한다. 산출물이 없거나 비었으면 거부하고 단계는 `running`으로 둔다 |
+| 완료 보고 | 한 트랜잭션에서 산출물 사본과 기록, 결과, 메시지 `acked → done`, 단계 `succeeded`를 저장한다. 산출물이 없거나 비었거나 읽을 수 없으면 거부하고 단계는 `running`으로 둔다 |
 | 실패 보고 | 메시지를 `done`으로 두고 아래 "실패와 재시도"를 따른다 |
 
 - `waiting_session`에서 온 보고는 실행을 `running`으로 돌린 뒤 처리한다.
@@ -160,7 +166,7 @@
 
 ### 취소
 
-`cancelRun`은 실행, 끝나지 않은 단계, `queued` 메시지를 한 트랜잭션에서 `cancelled`로 바꾼 뒤 작업을 죽인다. 이 버전이 모르는 상태의 실행과 단계는 같은 트랜잭션에서 `needs_check`를 거쳐 취소한다. 이미 끝난 실행이면 `ForbiddenTransition`이다. 이미 보낸 지시는 상태를 그대로 두며, 그 뒤에 온 보고는 거부한다. 죽이지 못했거나 그 전에 Hub가 꺼지면, tick이 Runner가 `exited`나 `unknown`이라고 답할 때까지 다시 죽인다. 늦게 온 결과는 `jobs` 행만 고친다.
+`cancelRun`은 실행, 끝나지 않은 단계, 끝나지 않은 메시지를 한 트랜잭션에서 `cancelled`로 바꾼 뒤 작업을 죽인다. 이 버전이 모르는 상태의 실행과 단계는 같은 트랜잭션에서 `needs_check`를 거쳐 취소한다. 이미 끝난 실행이면 `ForbiddenTransition`이다. 그 뒤에 온 `ack`와 보고는 거부한다. 세션에 취소를 알리지는 않는다. 죽이지 못했거나 그 전에 Hub가 꺼지면, tick이 Runner가 `exited`나 `unknown`이라고 답할 때까지 다시 죽인다. 늦게 온 결과는 `jobs` 행만 고친다.
 
 ### `needs_check` 확정
 

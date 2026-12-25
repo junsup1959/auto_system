@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -62,7 +64,10 @@ test('지시를 보내고 완료 보고를 받으면 산출물을 보관한다',
   write('보고서')
   expect(complete()).toEqual(OK)
   expect([h.step('draft'), message()]).toEqual(['succeeded', 'done'])
-  expect(JSON.parse(h.stepRow('draft').result!)).toEqual({ summary: '다 썼다', outputs: ['report.md'] })
+  expect(JSON.parse(h.stepRow('draft').result!)).toEqual({
+    summary: '다 썼다', reportedOutputs: ['report.md'],
+    artifact: { name: 'report.md', sha256: createHash('sha256').update('보고서').digest('hex') },
+  })
   expect(artifacts()).toMatchObject([{ step_id: step.id }])
   expect(readFileSync(artifacts()[0]!.path, 'utf8')).toBe('보고서')
   await h.tick()
@@ -182,6 +187,13 @@ test('산출물을 읽거나 보관하지 못하면 이유를 돌려주고 단�
   h.start(agentOnly())
   await h.tick()
   write('1')
+  execFileSync('icacls', [out(), '/deny', '*S-1-1-0:(RD)'])
+  expect(complete()).toEqual(refused('보관하지 못했습니다'))
+  execFileSync('icacls', [out(), '/remove:d', '*S-1-1-0'])
+  // syscall이 없는 파일 오류도 있다.
+  const large = Object.assign(new RangeError('File size is greater than 2 GiB'), { code: 'ERR_FS_FILE_TOO_LARGE' })
+  vi.spyOn(h.artifacts, 'put').mockImplementationOnce(() => { throw large })
+  expect(complete()).toEqual(refused('2 GiB'))
   const busy = Object.assign(new Error('EBUSY: 사용 중'), { code: 'EBUSY', syscall: 'copyfile' })
   vi.spyOn(h.artifacts, 'put').mockImplementationOnce(() => { throw busy })
   expect(complete()).toEqual(refused('EBUSY'))
@@ -225,8 +237,25 @@ test('모르는 id나 형식이 틀린 보고는 오류를 던지지 않고 거�
     expect(complete(bad).ok).toBe(false)
   }
   expect(fail({ reason: 3 }).ok).toBe(false)
-  expect(h.engine.completeStep('w', null as never).ok).toBe(false)
-  expect(h.engine.ack('w', {} as never).ok).toBe(false)
+  const malformed = refused('형식')
+  const odd = [undefined, null, 1, {}, [], { toString: 1 }] as never[]
+  const id = messages()[0]!.id
+  for (const x of odd) {
+    expect(h.engine.ack('w', x)).toEqual(malformed)
+    expect(h.engine.ack(x, id)).toEqual(malformed)
+    expect(h.engine.ack(x, '없음')).toEqual(malformed)
+    expect(h.engine.completeStep('w', x)).toEqual(malformed)
+    expect(h.engine.failStep('w', x)).toEqual(malformed)
+    expect(h.engine.completeStep(x, { ...args(), outputs: [], summary: '' })).toEqual(malformed)
+    expect(h.engine.failStep(x, { ...args(), reason: '' })).toEqual(malformed)
+    for (const key of ['runId', 'stepId', 'summary', 'outputs']) {
+      if (key !== 'outputs' || !Array.isArray(x)) expect(complete({ [key]: x })).toEqual(malformed)
+    }
+    for (const key of ['runId', 'stepId', 'reason']) expect(fail({ [key]: x })).toEqual(malformed)
+    expect(complete({ outputs: [x] })).toEqual(malformed)
+    expect(() => h.engine.resend(x)).toThrow('형식')
+    expect(() => h.engine.sessionChanged(x)).not.toThrow()
+  }
   expect(h.step('draft')).toBe('running')
 })
 
@@ -315,8 +344,11 @@ test('취소한 실행의 보고를 거부한다', async () => {
   await h.tick()
   write('1')
   await h.engine.cancelRun(run, '그만')
-  expect(complete()).toEqual(refused('cancelled'))
-  expect(fail()).toEqual(refused('cancelled'))
+  expect(message()).toBe('cancelled')
+  expect(complete()).toEqual(refused('끝난 실행입니다 (cancelled)'))
+  expect(fail()).toEqual(refused('끝난 실행입니다 (cancelled)'))
+  expect(h.engine.ack('w', messages()[0]!.id)).toEqual(refused('끝난 실행입니다 (cancelled)'))
+  expect(() => h.engine.resend(messages()[0]!.id)).toThrow('끝난 실행입니다 (cancelled)')
   expect(artifacts()).toEqual([])
 })
 
@@ -379,9 +411,9 @@ test('세션이 끊기거나 일시정지해도 ack 시간은 계속 센다', as
 })
 
 /** 지시를 저장한 직후, 보내기로 표시하기 전에 끄거나 다른 일을 일으킨다. */
-function whenQueued(then: () => void) {
+function whenQueued(then: () => void, count = 1) {
   h.transport.beforeStatus = () => {
-    if (messages().at(-1)?.state !== 'queued') return
+    if (messages().length < count || messages().at(-1)!.state !== 'queued') return
     h.transport.beforeStatus = undefined
     then()
   }
@@ -503,7 +535,7 @@ test('끝난 단계의 지시는 다시 보내지 않는다', async () => {
   await h.tick()
   await h.engine.cancelRun(run, '그만')
   expect(() => h.engine.resend(messages()[0]!.id)).toThrow('cancelled')
-  expect([message(), sent().length]).toEqual(['unconfirmed', 1])
+  expect([message(), sent().length]).toEqual(['cancelled', 1])
 })
 
 test('동시에 Claude를 쓰는 업무는 2개까지다', async () => {
@@ -572,4 +604,189 @@ test('lease를 잃은 Hub는 보고를 받거나 지시를 보내지 않는다',
   expect(() => fail()).toThrow(LeaseLostError)
   expect(() => h.engine.ack('w', id)).toThrow(LeaseLostError)
   expect(h.step('draft')).toBe('running')
+})
+
+test.each(['queued', 'sent', 'unconfirmed', 'acked'])('실행이 실패로 끝나면 %s 메시지도 취소한다', async (state) => {
+  const run = h.start(agentOnly())
+  await h.tick()
+  h.db.prepare('UPDATE messages SET state = ?').run(state)
+  h.db.prepare("INSERT INTO messages (id, work_id, run_id, direction, body, state) VALUES ('d', 'w', ?, 'out', 'b', 'done')").run(run)
+  // 이 버전이 모르는 상태는 needs_check가 되고 사용자가 실패로 확정한다.
+  h.db.prepare("UPDATE steps SET status = 'new_state'").run()
+  await h.tick()
+  h.engine.resolveStep(h.stepRow('draft').id, 'failed')
+  expect(messages().map((m) => m.state)).toEqual(['cancelled', 'done'])
+  expect(h.engine.ack('w', messages()[0]!.id)).toEqual(refused('끝난 실행입니다 (failed)'))
+  expect(complete()).toEqual(refused('끝난 실행입니다 (failed)'))
+  expect(() => h.engine.resend(messages()[0]!.id)).toThrow('끝난 실행입니다 (failed)')
+})
+
+const ACCEPTED = '완료로 받은 산출물'
+const LEFT = '실패한 시도가 남긴 파일'
+const previousFile = () => join(h.runDir('w'), 'in', 'previous', 'report.md')
+const lastBody = () => sent().at(-1)!.msg.body
+
+test('실패한 시도가 남긴 파일을 in/previous로 옮기고 받은 것이 아니라고 알린다', async () => {
+  h.start(retrying)
+  await h.tick()
+  write('쓰다 만 글')
+  fail()
+  await h.tick()
+  expect(existsSync(out())).toBe(false)
+  expect(readFileSync(previousFile(), 'utf8')).toBe('쓰다 만 글')
+  expect(lastBody()).toContain(previousFile())
+  expect(lastBody()).toContain(LEFT)
+  expect(lastBody()).not.toContain(ACCEPTED)
+  expect(complete()).toEqual(refused('report.md'))
+})
+
+const CHECKED = [`${DRAFT}, onFail: { retryStep: draft, max: 3 }`, 'id: v, kind: check, needs: [draft], run: v.py, onFail: { retryStep: draft, max: 3 }']
+/** 받은 산출물이 검사에서 떨어져 두 번째 시도를 한다. */
+async function rejected() {
+  h.start(work(CHECKED))
+  await h.tick()
+  write('받은 글')
+  complete()
+  await h.tick()
+  h.runner.finish(1)
+  await h.tick()
+}
+
+test('받은 산출물 뒤의 시도가 실패하면 그 파일을, 남긴 것이 없으면 받은 산출물을 준다', async () => {
+  await rejected()
+  expect(lastBody()).toContain(ACCEPTED)
+  expect(lastBody()).not.toContain(LEFT)
+  fail()
+  await h.tick()
+  expect(readFileSync(previousFile(), 'utf8')).toBe('받은 글')
+  expect(lastBody()).toContain(ACCEPTED)
+  write('쓰다 만 글')
+  fail()
+  await h.tick()
+  expect(readFileSync(previousFile(), 'utf8')).toBe('쓰다 만 글')
+  expect(lastBody()).toContain(LEFT)
+})
+
+test('실패가 이어져도 마지막으로 남긴 파일을 준다', async () => {
+  h.start(retrying)
+  await h.tick()
+  write('쓰다 만 글')
+  fail()
+  await h.tick()
+  // 두 번째 시도는 준비하다 실패한다: in/previous에 쓸 수 없다.
+  rmSync(previousFile())
+  mkdirSync(previousFile())
+  fail()
+  await h.tick()
+  expect([h.run(), h.attempts('draft'), sent().length]).toEqual(['failed', 3, 2])
+  expect(readFileSync(join(h.runDir('w'), '.left', 'report.md'), 'utf8')).toBe('쓰다 만 글')
+})
+
+test('새로 받은 산출물이 있으면 그 전에 실패한 시도의 파일을 주지 않는다', async () => {
+  h.start(work(CHECKED))
+  await h.tick()
+  write('쓰다 만 글')
+  fail()
+  await h.tick()
+  fail()
+  await h.tick()
+  expect(readFileSync(previousFile(), 'utf8')).toBe('쓰다 만 글')
+  expect(lastBody()).toContain(LEFT)
+  write('받은 글')
+  complete()
+  await h.tick()
+  h.runner.finish(1)
+  await h.tick()
+  expect(readFileSync(previousFile(), 'utf8')).toBe('받은 글')
+  fail()
+  await h.tick()
+  expect(readFileSync(previousFile(), 'utf8')).toBe('받은 글')
+  expect(lastBody()).toContain(ACCEPTED)
+})
+
+test('지난 파일을 옮긴 뒤 저장하기 전에 꺼져도 잃거나 잘못 알리지 않는다', async () => {
+  await rejected()
+  write('쓰다 만 글')
+  fail()
+  for (let i = 0; i < 2; i++) {
+    vi.spyOn(h.works, 'versionDir').mockImplementationOnce(() => { h.crash(); throw new Error('꺼짐') })
+    await h.tick().catch(() => {})
+    h.restart()
+    expect([h.step('draft'), existsSync(out())]).toEqual(['pending', false])
+  }
+  await h.tick()
+  expect(sent()).toHaveLength(3)
+  expect(readFileSync(previousFile(), 'utf8')).toBe('쓰다 만 글')
+  expect(lastBody()).toContain(LEFT)
+  expect(lastBody()).not.toContain(ACCEPTED)
+})
+
+test('긴 보고는 잘라서 저장하고 얼마나 뺐는지 적는다', async () => {
+  h.start(retrying)
+  await h.tick()
+  // 경계에 걸린 이모지를 반으로 자르지 않는다.
+  const long = `${'가'.repeat(9_900)}${'😀'.repeat(3_000)}`
+  expect(fail({ reason: long })).toEqual(OK)
+  const reason = h.events('step.status').at(-1).reason as string
+  expect(reason.length).toBeLessThanOrEqual(10_000)
+  const kept = (text: string) => text.replace(/\n\[\d+자 생략\]$/, '')
+  expect(reason).toMatch(/\[\d+자 생략\]$/)
+  expect(kept(reason).length + Number(/\[(\d+)자/.exec(reason)![1])).toBe(long.length)
+  expect(kept(reason).isWellFormed()).toBe(true)
+
+  await h.tick()
+  // 이미 자른 글을 의견으로 다시 잘라도 뺀 글자 수가 맞는다.
+  const feedback = /## 수정 요청과 지난 실패\n([\s\S]*?)\n\n## /.exec(lastBody())![1]!
+  expect(feedback.length).toBeLessThanOrEqual(10_000)
+  expect(kept(feedback).length + Number(/\[(\d+)자/.exec(feedback)![1])).toBe('단계 draft 실패: '.length + long.length)
+
+  write('1')
+  expect(complete({ summary: 'x'.repeat(10_001), outputs: ['y'.repeat(1_001), ...Array(149).fill('a')] })).toEqual(OK)
+  const { summary, reportedOutputs } = JSON.parse(h.stepRow('draft').result!)
+  expect(summary.length).toBeLessThanOrEqual(10_000)
+  expect(summary).toMatch(/자 생략\]$/)
+  expect(reportedOutputs).toHaveLength(100)
+  expect(reportedOutputs[0].length).toBeLessThanOrEqual(1_000)
+  expect(reportedOutputs[0]).toMatch(/자 생략\]$/)
+  expect(reportedOutputs.at(-1)).toBe('[51개 생략]')
+})
+
+test('한도에 맞는 보고는 그대로 저장한다', async () => {
+  h.start(work(['id: draft, kind: agent, goal: g']))
+  await h.tick()
+  const report = { summary: 'x'.repeat(10_000), outputs: Array(100).fill('y'.repeat(1_000)) }
+  expect(complete(report)).toEqual(OK)
+  // output이 없는 단계에는 받은 산출물도 없다.
+  expect(JSON.parse(h.stepRow('draft').result!)).toEqual({ summary: report.summary, reportedOutputs: report.outputs })
+})
+
+test('저장만 한 지시는 자리가 있을 때 보낸다', async () => {
+  const run = h.start(agentOnly())
+  whenQueued(() => h.transport.offline('w'))
+  await h.tick()
+  const [b] = [h.start(agentOnly('w2')), h.start(agentOnly('w3'))]
+  await h.tick()
+  expect(sentTo()).toEqual(['w2', 'w3'])
+  h.transport.online('w')
+  await h.tick()
+  expect([sentTo(), h.step('draft', run), messages()[0]!.state]).toEqual([['w2', 'w3'], 'running', 'queued'])
+  write('1', out('report.md', b, 'w2'))
+  h.engine.completeStep('w2', { ...args(b), outputs: [], summary: '' })
+  await h.tick()
+  expect(sentTo()).toEqual(['w2', 'w3', 'w'])
+})
+
+test('저장만 한 지시끼리 서로 기다리지 않는다', async () => {
+  h.close()
+  h = setupHub({ limits: { maxActiveSessions: 1, ackTimeoutSec: 120 } })
+  for (const [i, id] of ['w', 'w2'].entries()) {
+    h.start(agentOnly(id))
+    whenQueued(() => h.transport.offline(id), i + 1)
+    await h.tick()
+  }
+  expect(messages().map((m) => m.state)).toEqual(['queued', 'queued'])
+  h.transport.online('w')
+  h.transport.online('w2')
+  await h.tick()
+  expect(sentTo()).toEqual(['w'])
 })

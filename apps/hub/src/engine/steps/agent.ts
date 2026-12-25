@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { MessageState, OutboundMessage } from '@hub/protocol'
 import { resolveInside } from '../../artifacts/store.ts'
@@ -8,8 +8,8 @@ import type { ToolResult } from '../engine.ts'
 import type { StepRow } from '../graph.ts'
 import { transition } from '../transition.ts'
 import {
-  type Deps, failStep, latestSteps, outputOf, outputPath, type RunRow, type Step, type StepHandler, storeOutput, type Task,
-  UnsupportedStep,
+  type Deps, failStep, latestSteps, outputOf, outputPath, type RunRow, type Step, type StepHandler, StoreError, storeOutput,
+  type Task, UnsupportedStep,
 } from './handler.ts'
 
 type AgentStep = Extract<Step, { kind: 'agent' }>
@@ -26,6 +26,12 @@ interface MessageRow {
 
 const OK: ToolResult = { ok: true }
 const NO_SESSION = '세션이 연결되어 있지 않습니다'
+const MALFORMED = '요청의 형식이 맞지 않습니다'
+
+/** 세션이 보낸 글과 지시에 넣는 의견의 한도 (자체 결정) */
+const MAX_TEXT = 10_000
+const MAX_OUTPUTS = 100
+const MAX_OUTPUT_NAME = 1_000
 
 /** 세션에 지시 1건을 보내고 보고를 기다린다. 메시지 id는 단계 id와 같다. */
 export const agentHandler: StepHandler = {
@@ -62,6 +68,8 @@ export const agentHandler: StepHandler = {
       writeTx(ctx, () => transition(ctx, 'message', message.id, 'unconfirmed', { reason: `${limits.ackTimeoutSec}초 안에 ack가 없습니다` }))
     }
     if (message.state === 'queued' && connected(deps, run.work_id)) {
+      // 저장한 뒤에 세션이 끊겼거나 꺼졌으면 그사이 다른 업무가 자리를 썼을 수 있다.
+      if (activeSessions(deps, { sentOnly: true }) >= limits.maxActiveSessions) return false
       const sending = writeTx(ctx, () => {
         if (!mayReceive(ctx, message.step_id)) return false
         transition(ctx, 'message', message.id, 'sent')
@@ -75,10 +83,16 @@ export const agentHandler: StepHandler = {
 
 const connected = ({ transport }: Deps, workId: string): boolean => transport.status(workId) === 'connected'
 
-/** 지시를 받아 일하는 중이고 세션이 연결된 업무의 수 */
-function activeSessions(deps: Deps): number {
+/**
+ * agent 단계가 진행 중이고 세션이 연결된 업무의 수.
+ * sentOnly면 아직 보내지 않은 지시(자기 것 포함)를 뺀다. 보내지 않은 지시끼리 서로 기다리지 않게 한다.
+ */
+function activeSessions(deps: Deps, { sentOnly = false } = {}): number {
   const works = deps.ctx.db
-    .prepare(`SELECT DISTINCT r.work_id FROM steps s JOIN runs r ON r.id = s.run_id WHERE s.kind = 'agent' AND s.status = 'running'`)
+    .prepare(
+      `SELECT DISTINCT r.work_id FROM steps s JOIN runs r ON r.id = s.run_id WHERE s.kind = 'agent' AND s.status = 'running'
+       ${sentOnly ? `AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = s.id AND m.state = 'queued')` : ''}`,
+    )
     .pluck()
     .all() as string[]
   return works.filter((id) => connected(deps, id)).length
@@ -124,9 +138,13 @@ async function send({ ctx, transport }: Deps, m: MessageRow): Promise<void> {
   }
 }
 
-type Files = { ok: true; output?: string; previous?: string } | { ok: false; error: string }
+/** accepted는 완료로 받은 산출물의 사본, left는 실패한 시도가 남긴 파일 */
+type Files = { ok: true; output?: string; previous?: { path: string; from: 'accepted' | 'left' } } | { ok: false; error: string }
 
-/** 지난 시도의 산출물을 in/previous로 옮기고 out에서 지운다. 옛 결과를 새 결과로 받지 않기 위해서다. */
+/**
+ * 지난 시도의 결과를 in/previous에 넣고 out에서 지운다. 옛 결과를 새 결과로 받지 않기 위해서다.
+ * 실패한 시도가 남긴 파일은 .left에 옮겨 두고 다음에 산출물을 받을 때까지 둔다. 도중에 꺼져도 잃지 않고 무엇인지 안다.
+ */
 function prepareFiles({ ctx, artifacts }: Deps, { run, step, row, dir }: Task): Files {
   const name = outputOf(step)
   if (name === undefined) return { ok: true }
@@ -134,16 +152,29 @@ function prepareFiles({ ctx, artifacts }: Deps, { run, step, row, dir }: Task): 
     const output = outputPath(dir, name)
     const earlier = ctx.db
       .prepare(
-        `SELECT a.path, a.sha256 FROM artifacts a JOIN steps s ON s.id = a.step_id
+        `SELECT a.path, a.sha256, s.attempt FROM artifacts a JOIN steps s ON s.id = a.step_id
          WHERE s.run_id = ? AND s.step_key = ? AND s.attempt < ? ORDER BY s.attempt DESC LIMIT 1`,
       )
-      .get(run.id, step.id, row.attempt) as { path: string; sha256: string } | undefined
-    let previous: string | undefined
-    if (earlier) {
+      .get(run.id, step.id, row.attempt) as { path: string; sha256: string; attempt: number } | undefined
+    const left = resolveInside(dir, `.left/${name}`)
+    if (row.attempt === 1 || earlier?.attempt === row.attempt - 1) {
+      rmSync(left, { force: true })
+    } else if (statSync(output, { throwIfNoEntry: false })?.isFile()) {
+      mkdirSync(dirname(left), { recursive: true })
+      renameSync(output, left)
+    }
+
+    const target = resolveInside(dir, `in/previous/${name}`)
+    let previous: Extract<Files, { ok: true }>['previous']
+    if (existsSync(left)) {
+      mkdirSync(dirname(target), { recursive: true })
+      copyFileSync(left, target)
+      previous = { path: target, from: 'left' }
+    } else if (earlier) {
       if (!artifacts.verify(earlier.sha256)) return { ok: false, error: `지난 산출물의 사본이 없거나 바뀌었습니다: ${name}` }
-      previous = resolveInside(dir, `in/previous/${name}`)
-      mkdirSync(dirname(previous), { recursive: true })
-      copyFileSync(earlier.path, previous)
+      mkdirSync(dirname(target), { recursive: true })
+      copyFileSync(earlier.path, target)
+      previous = { path: target, from: 'accepted' }
     }
     rmSync(output, { recursive: true, force: true })
     mkdirSync(dirname(output), { recursive: true })
@@ -169,9 +200,12 @@ function instruction({ ctx, works }: Deps, { run, def, step, row, dir }: Task, f
   const sections: [string, string | null | undefined][] = [
     ['목표', goal],
     ['이번 실행의 요청', request],
-    ['수정 요청과 지난 실패', feedback],
+    ['수정 요청과 지난 실패', feedback && cap(feedback, MAX_TEXT)],
     ['만들 산출물', files.output ?? '없음'],
-    ['지난번에 만든 산출물 (참고용 사본)', files.previous],
+    [
+      files.previous?.from === 'left' ? '실패한 시도가 남긴 파일 (완료로 받은 것이 아님, 참고용)' : '지난번에 완료로 받은 산출물 (참고용 사본)',
+      files.previous?.path,
+    ],
     ['앞 단계의 결과', results.join('\n')],
     ['업무 지침', existsSync(guide) ? readFileSync(guide, 'utf8').trim() : ''],
   ]
@@ -199,27 +233,50 @@ function agentStep(step: Step): AgentStep {
 /** 세션의 요청을 거부한다. 트랜잭션을 되돌리고 이유를 돌려준다. */
 class Refused extends Error {}
 
+const CUT = /\n\[(\d+)자 생략\]$/
+
+/** max자를 넘으면 뒤를 자르고 뺀 글자 수를 적는다. 이미 자른 글이면 그때 뺀 수를 더한다. */
+function cap(text: string, max: number): string {
+  if (text.length <= max) return text
+  const cut = CUT.exec(text)
+  const body = cut ? text.slice(0, cut.index) : text
+  // 표시를 넣을 자리를 남기고, 글자(서로게이트 쌍)를 반으로 자르지 않는다.
+  const kept = body.slice(0, max - 30).replace(/[\uD800-\uDBFF]$/, '')
+  return `${kept}\n[${Number(cut?.[1] ?? 0) + body.length - kept.length}자 생략]`
+}
+
+function capOutputs(outputs: string[]): string[] {
+  const names = outputs.map((o) => cap(o, MAX_OUTPUT_NAME))
+  if (names.length <= MAX_OUTPUTS) return names
+  const kept = names.slice(0, MAX_OUTPUTS - 1)
+  return [...kept, `[${names.length - kept.length}개 생략]`]
+}
+
+const ended = (status: string): string | undefined =>
+  status === 'succeeded' || status === 'failed' || status === 'cancelled' ? `이미 끝난 실행입니다 (${status})` : undefined
+
 /** 잘못된 요청은 던지지 않고 이유를 돌려준다. lease를 잃은 것과 DB 오류는 던진다. */
 function answer(ctx: Ctx, work: () => void): ToolResult {
   try {
     writeTx(ctx, work)
     return OK
   } catch (error) {
-    if (error instanceof Refused) return { ok: false, error: error.message }
-    // 산출물이 잠겨 있는 것 같은 파일 오류. 세션이 고치고 다시 보고할 수 있다.
-    if ((error as NodeJS.ErrnoException).syscall !== undefined) {
-      return { ok: false, error: `산출물을 보관하지 못했습니다: ${(error as Error).message}` }
-    }
+    // 파일 오류는 세션이 고치고 다시 보고할 수 있다.
+    if (error instanceof Refused || error instanceof StoreError) return { ok: false, error: error.message }
     throw error
   }
 }
 
+const runStatus = ({ db }: Ctx, runId: string): string =>
+  db.prepare('SELECT status FROM runs WHERE id = ?').pluck().get(runId) as string
+
 export function ackMessage({ ctx }: Deps, workId: string, messageId: string): ToolResult {
   return answer(ctx, () => {
-    const message = typeof messageId === 'string' ? findMessage(ctx, messageId) : undefined
-    if (message?.work_id !== workId) throw new Refused(`이 업무에 없는 메시지입니다: ${String(messageId)}`)
+    if (typeof workId !== 'string' || typeof messageId !== 'string') throw new Refused(MALFORMED)
+    const message = findMessage(ctx, messageId)
+    if (!message || message.work_id !== workId) throw new Refused(`이 업무에 없는 메시지입니다: ${messageId}`)
     if (message.state === 'acked' || message.state === 'done') return
-    if (message.state === 'cancelled') throw new Refused(`취소한 메시지입니다: ${messageId}`)
+    if (message.state === 'cancelled') throw new Refused(ended(runStatus(ctx, message.run_id)) ?? `취소한 메시지입니다: ${messageId}`)
     if (message.state !== 'sent' && message.state !== 'unconfirmed') {
       throw new Refused(`수신 확인을 받을 수 없는 메시지입니다: ${messageId} (${message.state})`)
     }
@@ -247,7 +304,7 @@ export function acceptReport(
 ): ToolResult {
   const { ctx } = deps
   return answer(ctx, () => {
-    if (malformed(report)) throw new Refused('보고의 형식이 맞지 않습니다')
+    if (typeof workId !== 'string' || malformed(report)) throw new Refused(MALFORMED)
     const { runId, stepId, done } = report
     const step = ctx.db
       .prepare(
@@ -255,30 +312,37 @@ export function acceptReport(
          WHERE s.id = ? AND s.run_id = ? AND s.kind = 'agent'`,
       )
       .get(stepId, runId) as { status: string; work_id: string } | undefined
-    if (step?.work_id !== workId) throw new Refused(`이 업무에 없는 단계입니다: ${stepId}`)
+    if (!step || step.work_id !== workId) throw new Refused(`이 업무에 없는 단계입니다: ${stepId}`)
     // 실패는 바로 새 시도를 만들 수 있어 지난 시도인지 보기 전에 받는다.
     if (done === 'failed' && step.status === 'failed') return
     const row = latestSteps(ctx, runId).find((r) => r.id === stepId)
-    if (!row) throw new Refused(`지난 시도의 보고는 받지 않습니다: ${stepId}`)
-    if (done === 'succeeded' && step.status === 'succeeded') return
+    if (row && done === 'succeeded' && step.status === 'succeeded') return
 
-    const runStatus = ctx.db.prepare('SELECT status FROM runs WHERE id = ?').pluck().get(runId) as string
-    if (step.status !== 'running' || (runStatus !== 'running' && runStatus !== 'waiting_session')) {
-      throw new Refused(`보고를 받을 수 있는 단계가 아닙니다: ${stepId} (단계 ${step.status}, 실행 ${runStatus})`)
+    const status = runStatus(ctx, runId)
+    const over = ended(status)
+    if (over) throw new Refused(over)
+    if (!row) throw new Refused(`지난 시도의 보고는 받지 않습니다: ${stepId}`)
+    if (step.status !== 'running' || (status !== 'running' && status !== 'waiting_session')) {
+      throw new Refused(`보고를 받을 수 있는 단계가 아닙니다: ${stepId} (단계 ${step.status}, 실행 ${status})`)
     }
     const message = findMessage(ctx, stepId)
     if (!message || message.state === 'queued') throw new Refused(`아직 보내지 않은 지시입니다: ${stepId}`)
 
-    if (runStatus === 'waiting_session') transition(ctx, 'run', runId, 'running', { reason: '세션이 보고했습니다' })
+    if (status === 'waiting_session') transition(ctx, 'run', runId, 'running', { reason: '세션이 보고했습니다' })
     const task = loadTask(runId, row)
     if (message.state === 'sent' || message.state === 'unconfirmed') transition(ctx, 'message', stepId, 'acked')
     transition(ctx, 'message', stepId, 'done')
 
-    if (report.done === 'failed') return failStep(ctx, task, report.reason)
+    if (report.done === 'failed') return failStep(ctx, task, cap(report.reason, MAX_TEXT))
     const problem = storeOutput(deps, task)
     if (problem !== undefined) throw new Refused(problem)
-    const result = JSON.stringify({ summary: report.summary, outputs: report.outputs })
-    ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(result, stepId)
+    const sha256 = ctx.db.prepare('SELECT sha256 FROM artifacts WHERE step_id = ?').pluck().get(stepId) as string | undefined
+    const result = {
+      summary: cap(report.summary, MAX_TEXT),
+      reportedOutputs: capOutputs(report.outputs),
+      artifact: sha256 && { name: outputOf(task.step), sha256 },
+    }
+    ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(JSON.stringify(result), stepId)
     transition(ctx, 'step', stepId, 'succeeded')
   })
 }
@@ -286,10 +350,13 @@ export function acceptReport(
 /** 사용자가 고른 재전송. 같은 id와 본문을 보낸다. */
 export function resendMessage(deps: Deps, messageId: string): void {
   const { ctx } = deps
+  if (typeof messageId !== 'string') throw new Error(MALFORMED)
   const message = writeTx(ctx, () => {
     const cannot = (why: string) => new Error(`다시 보낼 수 없습니다: ${messageId} (${why})`)
     const found = findMessage(ctx, messageId)
     if (!found) throw cannot('없는 메시지')
+    const over = ended(runStatus(ctx, found.run_id))
+    if (over) throw cannot(over)
     if (found.state !== 'unconfirmed') throw cannot(`메시지 상태 ${found.state}`)
     const now = ctx.db
       .prepare(

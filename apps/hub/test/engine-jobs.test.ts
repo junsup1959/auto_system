@@ -430,14 +430,14 @@ test('작업 상태를 묻는 사이에 취소돼도 결과를 반영하지 않�
   expect(artifacts()).toEqual([])
 })
 
-test('취소하면 보내지 않은 메시지도 취소하고, 끝난 실행은 취소할 수 없다', async () => {
+test('취소하면 끝나지 않은 메시지도 취소하고, 끝난 실행은 취소할 수 없다', async () => {
   const run = h.start(single())
   await h.tick()
   const add = h.db.prepare("INSERT INTO messages (id, work_id, run_id, step_id, direction, body, state) VALUES (?, 'w', ?, ?, 'out', 'b', ?)")
   add.run('m1', run, h.stepRow('a').id, 'queued')
   add.run('m2', run, h.stepRow('a').id, 'sent')
   await h.engine.cancelRun(run, '그만')
-  expect(h.db.prepare('SELECT state FROM messages ORDER BY id').pluck().all()).toEqual(['cancelled', 'sent'])
+  expect(h.db.prepare('SELECT state FROM messages ORDER BY id').pluck().all()).toEqual(['cancelled', 'cancelled'])
   await expect(h.engine.cancelRun(run, '또')).rejects.toThrow('cancelled')
 })
 
