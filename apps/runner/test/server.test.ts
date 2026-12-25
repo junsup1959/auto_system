@@ -1,173 +1,20 @@
-import { type ChildProcess, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { type ClientRequest, type IncomingMessage, request } from 'node:http'
-import { tmpdir } from 'node:os'
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs'
+import type { ClientRequest, IncomingMessage } from 'node:http'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { RunnerClient } from '@hub/hub'
-import { type JobReport, type JobSpec, RUNNER_PROTOCOL, runnerPipe, runnerTokenPath } from '@hub/protocol'
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { jobDir, type JobReport, runnerTokenPath } from '@hub/protocol'
+import { describe, expect, test, vi } from 'vitest'
 import { Jobs } from '../src/jobs.ts'
-import { isAlive, killTree } from '../src/processes.ts'
-import { startServer } from '../src/server.ts'
+import { isAlive } from '../src/processes.ts'
+import { SAME_FAILURE_MS, startServer } from '../src/server.ts'
+import {
+  client, dataDir, ended, FOREVER, launch, logText, MAIN, raw, ready, root, run, SECRET, servers, setupServers, spec, tokenOf, until,
+} from './server-setup.ts'
 
-vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 })
-
-const MAIN = join(import.meta.dirname, '../src/main.ts')
-const SECRET = 'env-secret-1f0c'
-const FOREVER = 'setInterval(() => {}, 1000)'
-
-interface Runner {
-  child: ChildProcess
-  stdout: string
-  stderr: string
-  /** 끝났으면 종료 코드 */
-  code?: number | null
-}
-
-let root: string
-let dataDir: string
-let runners: Runner[]
-let servers: { close(): Promise<void> }[]
-
-beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'hub 서버 '))
-  dataDir = join(root, 'data 폴더')
-  runners = []
-  servers = []
-})
-
-afterEach(async () => {
-  for (const { child, code } of runners) if (code === undefined) await killTree(child.pid!).catch(() => {})
-  await until(() => runners.every(({ code }) => code !== undefined))
-  for (const server of servers) await server.close()
-  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
-})
-
-async function until(done: () => boolean | Promise<boolean>, ms = 15_000): Promise<void> {
-  const end = Date.now() + ms
-  while (!(await done())) {
-    if (Date.now() > end) throw new Error('조건이 제한 시간 안에 이루어지지 않았다')
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-}
-
-const run = (...args: string[]) => launch([MAIN, ...args])
-
-function launch(args: string[]): Runner {
-  const child = spawn(process.execPath, args, {
-    cwd: root, env: { ...process.env, RUNNER_SECRET: SECRET }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-  })
-  const runner: Runner = { child, stdout: '', stderr: '' }
-  child.stdout.setEncoding('utf8').on('data', (text) => (runner.stdout += text))
-  child.stderr.setEncoding('utf8').on('data', (text) => (runner.stderr += text))
-  child.on('close', (code) => (runner.code = code))
-  runners.push(runner)
-  return runner
-}
-
-async function ready(dir = dataDir, runner = run(dir)): Promise<Runner> {
-  await until(() => runner.stdout.includes('\n') || runner.code !== undefined)
-  expect(runner.stderr).toBe('')
-  return runner
-}
-
-async function ended(runner: Runner): Promise<Runner> {
-  await until(() => runner.code !== undefined)
-  return runner
-}
-
-const client = (dir = dataDir) => new RunnerClient({ dataDir: dir })
-const tokenOf = (dir = dataDir) => readFileSync(runnerTokenPath(dir), 'utf8')
-const logText = () => readFileSync(join(dataDir, 'runner', 'runner.log'), 'utf8')
-
-const spec = (jobId: string, code: string, more: Partial<JobSpec> = {}): JobSpec => ({
-  jobId, command: [process.execPath, '-e', code], cwd: root, env: {}, timeoutSec: 60, maxOutputBytes: 1_000_000, ...more,
-})
-
-type Answer = { status: number; body: { error?: string } & Record<string, unknown> }
-type Raw = { token?: string | null; body?: string; send?: (req: ClientRequest) => void }
-
-/** RunnerClient가 보내지 않는 요청을 보낸다. token이 null이면 인증 헤더를 뺀다. */
-async function raw(method: string, path: string, { token = tokenOf(), body, send }: Raw = {}): Promise<Answer> {
-  const res = await new Promise<IncomingMessage>((resolve, reject) => {
-    const headers = token === null ? {} : { authorization: `Bearer ${token}` }
-    const req = request({ socketPath: runnerPipe(dataDir), method, path, headers, agent: false, timeout: 10_000 }, resolve)
-    req.on('error', reject).on('timeout', () => req.destroy(new Error('답이 없다')))
-    if (send) send(req)
-    else req.end(body)
-  })
-  let text = ''
-  for await (const chunk of res.setEncoding('utf8')) text += chunk
-  return { status: res.statusCode!, body: JSON.parse(text) }
-}
+setupServers()
 
 describe('Runner 프로세스', () => {
-  test('준비되면 한 줄을 출력하고 작업을 시작, 조회, 종료한다', async () => {
-    const runner = await ready()
-    expect(runner.stdout).toMatch(/^Runner가 준비됐습니다: .*data 폴더\n$/)
-    expect(await client().health()).toEqual({ protocol: RUNNER_PROTOCOL, pid: runner.child.pid, running: 0 })
-    expect(await client().query('none')).toEqual({ state: 'unknown' })
-
-    await client().start(spec('quick', 'console.log("끝")'))
-    await until(async () => (await client().query('quick')).state === 'exited')
-    expect(await client().query('quick')).toMatchObject({ exitCode: 0, outputTail: '끝\n' })
-
-    await client().start(spec('long', FOREVER))
-    expect(await client().query('long')).toEqual({ state: 'running' })
-    expect((await client().health()).running).toBe(1)
-    await client().kill('long')
-    await until(async () => (await client().query('long')).state === 'exited')
-    expect(await client().query('long')).toMatchObject({ exitCode: null })
-  })
-
-  test('토큰을 32바이트로 한 번만 만든다', async () => {
-    const first = await ready()
-    const token = tokenOf()
-    expect(token).toMatch(/^[0-9a-f]{64}$/)
-    first.child.kill()
-    await ended(first)
-    await ready()
-    expect(tokenOf()).toBe(token)
-    expect(readdirSync(join(dataDir, 'runner'))).toEqual(['token'])
-  })
-
-  test.each(['', 'short', 'x'.repeat(64)])('쓸 수 없는 토큰 파일은 새로 만든다: %j', async (bad) => {
-    mkdirSync(join(dataDir, 'runner'), { recursive: true })
-    writeFileSync(runnerTokenPath(dataDir), bad)
-    await ready()
-    expect(tokenOf()).toMatch(/^[0-9a-f]{64}$/)
-    await client().health()
-  })
-
-  test('같은 폴더의 두 번째는 아무것도 바꾸지 않고 끝나고 첫 번째는 계속 동작한다', async () => {
-    const first = await ready()
-    // 두 번째가 토큰을 다시 만들거나 작업을 되찾으면 드러난다.
-    const token = tokenOf()
-    await client().start(spec('long', FOREVER))
-    const files = () => readdirSync(join(dataDir, 'runner'), { recursive: true }).sort()
-    const before = files()
-    rmSync(runnerTokenPath(dataDir))
-
-    const second = await ended(run(dataDir.toUpperCase()))
-    expect(second.code).toBe(1)
-    expect(second.stderr).toContain('이미 떠 있습니다')
-    expect(second.stdout).toBe('')
-    expect(existsSync(runnerTokenPath(dataDir))).toBe(false)
-
-    writeFileSync(runnerTokenPath(dataDir), token)
-    expect(files()).toEqual(before)
-    expect(await client().health()).toMatchObject({ pid: first.child.pid, running: 1 })
-  })
-
-  test('다른 폴더면 함께 뜬다', async () => {
-    const other = join(root, 'other')
-    const [first, second] = [await ready(), await ready(other)]
-    expect((await client().health()).pid).toBe(first.child.pid)
-    expect((await client(other).health()).pid).toBe(second.child.pid)
-    expect(tokenOf(other)).not.toBe(tokenOf())
-  })
-
   test('도는 작업이 있으면 shutdown을 거절하고 없으면 0으로 끝난다', async () => {
     const runner = await ready()
     await client().start(spec('long', FOREVER))
@@ -201,14 +48,6 @@ require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); ${F
     } finally {
       if (isAlive(left)) process.kill(left)
     }
-  })
-
-  test.each([[[]], [['']], [['a', 'b']]])('데이터 폴더를 하나 주지 않으면 사용법을 알리고 끝난다: %j', async (args) => {
-    const runner = await ended(run(...args))
-    expect(runner.code).toBe(1)
-    expect(runner.stderr).toContain('사용법: node')
-    expect(runner.stdout).toBe('')
-    expect(readdirSync(root)).toEqual([])
   })
 
   test('작업 폴더를 읽을 수 없으면 이유를 남기고 끝난다', async () => {
@@ -313,7 +152,8 @@ describe('startServer', () => {
   /** 필요한 함수만 바꾼 Jobs */
   const fake = (parts: Partial<Record<keyof Jobs, unknown>>) =>
     ({
-      recover: async () => {}, running: () => 0, query: (): JobReport => ({ state: 'unknown' }), start: () => {}, kill: () => {}, ...parts,
+      recover: async () => {}, running: () => 0, query: (): JobReport => ({ state: 'unknown' }), start: () => {}, kill: () => {},
+      saveUnsaved: () => 0, ...parts,
     }) as unknown as Jobs
 
   async function serve(parts: Partial<Record<keyof Jobs, unknown>>): Promise<void> {
@@ -364,6 +204,63 @@ describe('startServer', () => {
     expect((await raw('GET', '/v1/health')).status).toBe(200)
     // 엔진이 되풀이해 물어도 기록이 커지지 않는다. 조회와 시작이 한 번씩이다.
     expect(logText().match(/EBUSY/g)).toHaveLength(2)
+  })
+
+  test('다른 오류와 번갈아 나도 10분에 한 번만 남긴다', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      await serve({
+        query: (jobId: string) => {
+          throw new Error(`읽을 수 없음 <${jobId}>`)
+        },
+      })
+      const ask = async () => {
+        for (const jobId of ['a', 'b', 'a', 'b']) await raw('POST', '/v1/jobs/query', { body: JSON.stringify({ jobId }) })
+        return ['<a>', '<b>'].map((each) => logText().split(each).length - 1)
+      }
+      expect(await ask()).toEqual([1, 1])
+      vi.setSystemTime(Date.now() + SAME_FAILURE_MS - 1000)
+      expect(await ask()).toEqual([1, 1])
+      vi.setSystemTime(Date.now() + 1000)
+      expect(await ask()).toEqual([2, 2])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  test('요청한 쪽이 도중에 끊은 것은 남기지 않는다', async () => {
+    await serve({})
+    let received: IncomingMessage | undefined
+    const onRequest = (message: unknown) => (received = (message as { request: IncomingMessage }).request)
+    subscribe('http.server.request.start', onRequest)
+    try {
+      let req!: ClientRequest
+      const asking = raw('POST', '/v1/jobs/query', { send: (each) => (req = each).write('{"jobId"') }).catch(() => 'aborted')
+      await until(() => received !== undefined)
+      req.destroy()
+      expect(await asking).toBe('aborted')
+      await until(() => received!.closed)
+    } finally {
+      unsubscribe('http.server.request.start', onRequest)
+    }
+    expect((await raw('GET', '/v1/health')).status).toBe(200)
+    expect(existsSync(join(dataDir, 'runner', 'runner.log'))).toBe(false)
+  })
+
+  test('저장하지 못한 결과가 있으면 shutdown을 거절하고, 다시 저장한 뒤에 끝난다', async () => {
+    servers.push(await startServer({ dataDir, jobs: new Jobs({ dataDir }) }))
+    // 폴더가 있으면 그 이름으로 결과를 저장할 수 없다.
+    const blocker = join(jobDir(dataDir, 'kept'), 'result.json')
+    await client().start(spec('kept', `require('node:fs').mkdirSync(${JSON.stringify(blocker)}); process.exit(3)`))
+    await until(async () => (await client().query('kept')).state === 'exited')
+    expect(await raw('POST', '/v1/shutdown')).toEqual({
+      status: 409, body: { error: '저장하지 못한 작업 결과가 1개 있습니다. 데이터 폴더에 쓸 수 있는지 확인하세요' },
+    })
+    expect(await client().query('kept')).toMatchObject({ state: 'exited', exitCode: 3 })
+
+    rmdirSync(blocker)
+    expect((await raw('POST', '/v1/shutdown')).status).toBe(200)
+    expect(JSON.parse(readFileSync(blocker, 'utf8'))).toMatchObject({ state: 'exited', exitCode: 3 })
   })
 
   test('예상하지 못한 오류의 메시지는 값이 들어갈 수 있어 옮기지 않는다', async () => {

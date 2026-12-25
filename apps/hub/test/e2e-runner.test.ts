@@ -8,7 +8,12 @@ import { type Db, openDb, RunnerClient, type WorkFiles } from '../src/index.ts'
 import type { Requests } from './hub-process.ts'
 
 // 실제 Runner, Hub, 스크립트 프로세스를 띄운다. Hub는 Runner 패키지에 의존하지 않으므로 경로로 띄운다.
-vi.setConfig({ testTimeout: 40_000, hookTimeout: 40_000 })
+vi.setConfig({ testTimeout: 40_000, hookTimeout: 60_000 })
+
+/** 다시 뜬 Runner는 준비되기 전에 남은 프로그램을 최대 30초 동안 조회한다. */
+const RUNNER_READY_MS = 35_000
+/** 이 시험 안에서 차례로 기다리는 시간을 모두 더한 것보다 길다. 먼저 끝나면 정리가 시험 밖에서 돈다. */
+const RUNNER_CRASH_MS = 300_000
 
 const RUNNER = join(import.meta.dirname, '../../runner/src/main.ts')
 const HUB = join(import.meta.dirname, 'hub-process.ts')
@@ -52,11 +57,11 @@ class Proc {
     this.child.on('close', () => (this.ended = true))
   }
 
-  async wait<T>(what: string, look: () => T): Promise<Seen<T>> {
+  async wait<T>(what: string, look: () => T, ms?: number): Promise<Seen<T>> {
     return until(what, () => {
       if (this.ended) throw new Error(`프로세스가 끝났다 (${what}): ${this.stderr}`)
       return look()
-    })
+    }, ms)
   }
 
   hubReady = () => this.wait('Hub 준비', () => this.messages.some((m) => m.ready))
@@ -93,7 +98,7 @@ function setupRunner() {
     root, dataDir, client: new RunnerClient({ dataDir }),
     async startRunner(): Promise<Proc> {
       const runner = launch([RUNNER, dataDir])
-      await runner.wait('Runner 준비', () => runner.stdout.includes('\n'))
+      await runner.wait('Runner 준비', () => runner.stdout.includes('\n'), RUNNER_READY_MS)
       return runner
     },
     /** 저장소가 따로인 Hub. boot를 다시 부르면 새 프로세스가 같은 저장소를 이어받는다. */
@@ -294,7 +299,7 @@ Write-Output '숫자가 맞습니다'
     await expectFinished(await hub.boot(), hub, runId, gate)
   })
 
-  test.concurrent('Runner를 강제 종료하면 되풀이할 수 있는 스크립트만 한 번 더 실행한다', async () => {
+  test.concurrent('Runner를 강제 종료하면 되풀이할 수 있는 스크립트만 한 번 더 실행한다', { timeout: RUNNER_CRASH_MS }, async () => {
     const env = setupRunner()
     try {
       const hub = env.hub('Runner 종료')

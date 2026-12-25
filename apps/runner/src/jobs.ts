@@ -119,6 +119,19 @@ export class Jobs {
     return this.#active.size + this.#recovery.size
   }
 
+  /** 저장하지 못한 결과를 다시 저장하고, 그래도 남은 수를 돌려준다. 남은 채로 Runner가 끝나면 결과를 잃는다. */
+  saveUnsaved(): number {
+    for (const [jobId, report] of this.#unsaved) {
+      try {
+        writeResult(jobDir(this.#dataDir, jobId), report)
+        this.#unsaved.delete(jobId)
+      } catch {
+        // 이유는 처음 실패했을 때 남겼다.
+      }
+    }
+    return this.#unsaved.size
+  }
+
   #watch(job: Active): void {
     const { child } = job
     child.on('error', (error) => {

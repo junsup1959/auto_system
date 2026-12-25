@@ -122,7 +122,7 @@ export class Recovery {
     }
   }
 
-  /** 방금 조회한 프로세스만 하나씩 끝낸다. taskkill /T는 pid만 보고 후손을 따라가 다른 프로그램을 끝낼 수 있다. */
+  /** 방금 조회한 프로세스만 하나씩 끝낸다. taskkill /T가 pid를 재사용한 다른 프로그램을 끝내지 않는다는 보장은 공식 문서에 없다. */
   #kill(job: Leftover): void {
     let failure: unknown
     for (const { pid } of job.processes) {

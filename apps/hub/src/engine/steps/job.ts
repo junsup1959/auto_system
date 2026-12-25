@@ -176,6 +176,11 @@ export async function confirmProblem({ ctx, runner }: Deps, stepId: string): Pro
   return undefined
 }
 
+/** Runner가 모른다고 답한 작업이 도는 중으로 적혀 있으면 닫는다. writeTx 안에서 부른다. */
+export function closeUnknownJob(ctx: Ctx, run: JobRun, jobId: string): void {
+  if (jobState(ctx, jobId) === 'running') closeJob(ctx, run, jobId, { state: 'unknown' })
+}
+
 /**
  * 끝나는 실행에서 결과를 모른다고 닫은 작업을 다시 지켜본다. 스크립트가 실제로는 돌고 있으면 tick이 끝낸다.
  * 실행의 상태를 바꾸는 writeTx 안에서 부른다.

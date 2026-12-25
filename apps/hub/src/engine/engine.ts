@@ -15,7 +15,7 @@ import {
 import { actionHandler } from './steps/action.ts'
 import { acceptReport, ackMessage, agentHandler, hasMessage, resendMessage, syncSession } from './steps/agent.ts'
 import { approvalHandler } from './steps/approval.ts'
-import { confirmProblem, DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob, reopenJobs } from './steps/job.ts'
+import { closeUnknownJob, confirmProblem, DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob, reopenJobs } from './steps/job.ts'
 import { ENDED_SQL, isEnded, isKnownStatus, transition } from './transition.ts'
 
 export interface Limits {
@@ -125,6 +125,8 @@ export class Engine {
       const why = { reason: '사용자가 확정' }
       const resolved = HANDLERS[kind]?.resolve?.(this.deps, { run, row }, task, outcome) ?? {}
       refuse('problem' in resolved ? resolved.problem : task && outcome === 'succeeded' ? storeOutput(this.deps, task) : undefined)
+      // 위에서 Runner도 모른다고 답했다. 도는 중이라고 남겨 두지 않는다.
+      if (outcome === 'succeeded') closeUnknownJob(ctx, run, stepId)
       const record = 'record' in resolved ? resolved.record : undefined
       const result = JSON.stringify({ confirmedBy: 'user', outcome, ...record })
       ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(result, stepId)

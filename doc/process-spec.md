@@ -1,7 +1,7 @@
 # 프로세스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Runner가 죽었다가 다시 떴을 때 남은 프로그램을 찾고 기다리는 절차와 그 설정의 근거를 더했다. Runner 프로세스가 그 절차를 부르는 것과 띄우는 세션의 조건을 더했다. `unknown`으로 닫은 작업을 다시 지켜보는 때(취소, 실패 확정, 이어서 진행), 성공으로 확정하기 전에 Runner에 묻는 것, 영구 삭제가 작업 폴더를 지우는 것을 더했다. 실제 프로세스를 강제 종료하는 시험을 더했다.
+변경 요약: Runner가 죽었다가 다시 떴을 때 남은 프로그램을 찾고 기다리는 절차와 그 설정의 근거를 더했다. Runner 프로세스가 그 절차를 부르는 것과 띄우는 세션의 조건을 더했다. `unknown`으로 닫은 작업을 다시 지켜보는 때(취소, 실패 확정, 이어서 진행), 성공으로 확정하기 전에 Runner에 묻는 것, 영구 삭제가 작업 폴더를 지우는 것을 더했다. 실제 프로세스를 강제 종료하는 시험을 더했다. 성공으로 확정할 때 작업 기록을 닫는 것을 더하고, `taskkill /T`를 쓰지 않는 근거를 바로잡았다.
 
 지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진이다. 다른 `action`, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 Runner 프로세스가 있다. 이를 자동으로 띄우고 감시하는 프로세스는 아직 없다.
 
@@ -335,7 +335,7 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 
 | Runner의 답 | 처리 |
 |---|---|
-| `unknown` | 확정한다 |
+| `unknown` | 확정한다. 작업 기록이 아직 `running`이면 같은 트랜잭션에서 `unknown`으로 닫고 `jobs.status`를 남긴다 |
 | `running` | 아직 실행 중이라고 알리고 거부한다 |
 | `exited` | 결과가 확인됐으니 이어서 진행(`resumeRun`)하라고 알리고 거부한다 |
 | 연결 오류 | 끝났는지 확인할 수 없다고 알리고 거부한다 |
@@ -398,5 +398,5 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 | `<SystemRoot>\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -Command <글>`, 제한 30초(자체 결정) | 절대 경로라 `PATH`의 다른 프로그램이 실행되지 않고, 사용자의 프로필에 영향을 받지 않으며, 입력을 기다리며 멈추지 않는다. 시각은 지역 설정과 관계없게 숫자(ms)로 받는다. 마지막 줄이 `end`가 아니면 잘린 것으로 보고 실패로 다룬다 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe?view=powershell-5.1#parameters | `-NoProfile`은 프로필을 읽지 않는다. `-NonInteractive`면 입력을 요구하는 기능이 멈추지 않고 오류가 된다. 스크립트를 끝내는 오류가 나면 종료 코드가 1이다. |
 | 위의 PowerShell에 `PSModulePath`를 넘기지 않음 | PowerShell 7에서 띄운 Runner가 그 값을 물려주면 Windows PowerShell이 맞지 않는 모듈을 읽어 조회가 실패할 수 있다. 이 프로세스에만 적용된다 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_psmodulepath?view=powershell-5.1#windows-powershell-startup | 값이 없으면 Windows PowerShell이 기본 경로로 만든다. PowerShell 7이 중간 프로세스를 거쳐 Windows PowerShell을 띄우면 PowerShell 7의 모듈 경로가 남아 모듈을 읽지 못할 수 있다. |
 | 같은 `SessionId`인 `winlogon.exe`의 `CreationDate`를 로그인 세션의 시작으로 봄. 없으면 이 확인을 건너뜀 | 로그아웃하면 프로그램이 모두 끝나므로 그 전의 pid를 찾지 않는다. 빠른 시작은 커널을 이어 쓰므로 PC가 켜진 시각으로는 알 수 없다 | https://learn.microsoft.com/en-us/windows/win32/shutdown/logging-off , https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/distinguishing-fast-startup-from-wake-from-hibernation#preparing-for-fast-startup (`winlogon.exe`가 세션마다 새로 뜬다는 것은 확인한 공식 문서에 없음) | 로그아웃하면 그 로그온 세션의 모든 프로세스가 끝난다. 빠른 시작을 준비할 때도 앱을 닫고 모든 사용자 세션을 로그아웃한 뒤 커널만 저장한다. 직접 시험(Windows 11): 관리자 권한 없이 읽히고, 시각이 로그인 직전이다. 로그아웃한 뒤 바뀌는지는 시험하지 않았다 |
-| 남은 프로그램은 `process.kill(pid, 'SIGKILL')`로 하나씩 끝냄 (자체 결정) | 방금 시작 시각을 확인한 프로세스만 끝낸다. `taskkill /T`는 스스로 후손을 다시 찾으므로 확인하지 않은 프로세스를 끝낼 수 있다. 부작용은 저장할 틈 없이 끝나는 것이다. 되돌릴 수 없다 | https://nodejs.org/docs/latest-v24.x/api/process.html#signal-events | Windows에서 `SIGINT`, `SIGTERM`, `SIGKILL`을 보내면 대상 프로세스가 무조건 끝난다. 신호 0은 프로세스가 있는지 시험하는 데 쓸 수 있다. |
+| 남은 프로그램은 `process.kill(pid, 'SIGKILL')`로 하나씩 끝냄 (자체 결정) | 방금 시작 시각을 확인한 프로세스만 끝낸다. `taskkill /T`가 pid를 재사용한 다른 프로그램을 끝내지 않는다는 보장은 공식 문서에 없다. 직접 시험(2026-12-26)에서 pid를 억지로 재사용하게 한 한 번은, 관계없는 더 오래된 프로그램이 끝나지 않았다. 부작용은 저장할 틈 없이 끝나는 것이다. 되돌릴 수 없다 | https://nodejs.org/docs/latest-v24.x/api/process.html#signal-events , https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill | Windows에서 `SIGINT`, `SIGTERM`, `SIGKILL`을 보내면 대상 프로세스가 무조건 끝난다. 신호 0은 프로세스가 있는지 시험하는 데 쓸 수 있다. `taskkill`의 `/t`는 지정한 프로세스와 그것이 띄운 자식을 끝낸다고만 적혀 있고, 자식을 가리는 방법은 없다. |
 | 확인 1초(`POLL_MS`), 다시 조회 60초(`RECHECK_MS`), 시작 시각의 차이 2초(`START_SLACK_MS`), 제한 시간 뒤의 여유 1분(`END_SLACK_MS`) (자체 결정) | 평소에는 가벼운 pid 확인만 하고, 그 pid를 다른 프로그램이 쓰게 된 것은 60초 안에 알아챈다. 2초는 기록한 시각과 Windows가 아는 시각의 차이를 받아들인다. 띄우는 데 오래 걸린 때는 `launchedAt`이 따로 덮는다. 1분은 듣지 않는 본체를 되풀이해 끝내는 시간이며, 그 뒤에 생긴 프로그램을 우리 것으로 보고 끝내지 않게 한다. 부작용은 본체가 1분 넘게 끝나지 않고 버티며 띄운 자식을 찾지 못하는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |

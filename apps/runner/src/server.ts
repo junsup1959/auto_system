@@ -13,6 +13,10 @@ const MAX_BODY_BYTES = 1024 * 1024
 const STOPPING = 'Runner가 끝나는 중입니다'
 /** 규격과 다른 항목을 이유에 적는 수 */
 const MAX_ISSUES = 5
+/** 같은 오류를 다시 기록에 남기기까지의 시간 */
+export const SAME_FAILURE_MS = 10 * 60 * 1000
+/** 언제 남겼는지 기억하는 오류의 수 */
+const MAX_FAILURES = 100
 
 type Handler = (body: unknown) => object
 type Schema<T> = {
@@ -37,7 +41,8 @@ export async function startServer({ dataDir, jobs }: { dataDir: string; jobs: Jo
   let token: Buffer | undefined
   /** 있으면 모든 요청을 거절하는 이유 */
   let closed: string | undefined = 'Runner가 아직 준비되지 않았습니다'
-  let lastLogged = ''
+  /** 오류와 마지막으로 남긴 시각. 오래전에 남긴 것이 앞에 있다. */
+  const logged = new Map<string, number>()
 
   const routes = new Map<string, Handler>([
     ['GET /v1/health', () => ({ protocol: RUNNER_PROTOCOL, pid: process.pid, running: jobs.running() })],
@@ -53,6 +58,8 @@ export async function startServer({ dataDir, jobs }: { dataDir: string; jobs: Jo
     ['POST /v1/shutdown', () => {
       const running = jobs.running()
       if (running > 0) throw new Refusal(409, `도는 작업이 ${running}개 있습니다`)
+      const unsaved = jobs.saveUnsaved()
+      if (unsaved > 0) throw new Refusal(409, `저장하지 못한 작업 결과가 ${unsaved}개 있습니다. 데이터 폴더에 쓸 수 있는지 확인하세요`)
       closed = STOPPING
       return {}
     }],
@@ -72,10 +79,14 @@ export async function startServer({ dataDir, jobs }: { dataDir: string; jobs: Jo
     return handler(body)
   }
 
-  /** Hub가 되풀이해 물을 때 기록이 커지지 않게, 같은 오류가 이어지면 한 번만 남긴다. */
+  /** Hub가 되풀이해 물을 때 기록이 커지지 않게, 같은 오류는 SAME_FAILURE_MS에 한 번만 남긴다. */
   function logFailure(message: string): void {
-    if (message === lastLogged) return
-    lastLogged = message
+    const now = Date.now()
+    const last = logged.get(message)
+    if (last !== undefined && Math.abs(now - last) < SAME_FAILURE_MS) return
+    logged.delete(message)
+    logged.set(message, now)
+    if (logged.size > MAX_FAILURES) logged.delete(logged.keys().next().value!)
     appendRunnerLog(dataDir, message)
   }
 
@@ -87,6 +98,8 @@ export async function startServer({ dataDir, jobs }: { dataDir: string; jobs: Jo
       if (closed === STOPPING) res.closed ? void close() : res.once('close', () => void close())
     } catch (error) {
       if (error instanceof Refusal) return send(req, res, error.status, { error: error.message })
+      // 본문을 다 받기 전에 요청한 쪽이 끊었다. Runner의 문제가 아니고 답을 받을 곳도 없다.
+      if (!req.complete) return
       logFailure(`요청 ${req.method} ${req.url}을(를) 처리하지 못했습니다: ${reasonOf(error)}`)
       send(req, res, 500, { error: reasonOf(error) })
     }

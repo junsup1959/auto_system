@@ -207,8 +207,14 @@ test('정의를 읽을 수 없어도 실패로는 확정하고, 성공은 이유
   await h.tick()
   const again = await unreadable()
   again()
-  h.runner.forget(h.stepRow('a').id)
-  await h.engine.resolveStep(h.stepRow('a').id, 'succeeded')
+  const { id: confirmed } = h.stepRow('a')
+  h.runner.forget(confirmed)
+  await h.engine.resolveStep(confirmed, 'succeeded')
+  // Runner도 모른다고 했으므로 도는 중인 작업으로 남지 않는다.
+  expect(h.db.prepare('SELECT state, ended_at IS NOT NULL AS ended FROM jobs WHERE id = ?').get(confirmed)).toEqual({ state: 'unknown', ended: 1 })
+  expect(h.events('jobs.status').filter((e: { id: string }) => e.id === confirmed)).toEqual([
+    { id: confirmed, state: 'running' }, { id: confirmed, state: 'unknown', exitCode: null },
+  ])
   await h.tick()
   expect(both()).toEqual(['succeeded', 'succeeded'])
 })
@@ -339,6 +345,16 @@ test.each<[string, (id: string) => void, RegExp]>([
   const before = events()
   await expect(h.engine.resolveStep(id, 'succeeded')).rejects.toThrow(message)
   expect([...both(), job().state, events()]).toEqual(['needs_check', 'needs_check', 'unknown', before])
+})
+
+test('결과가 확인돼 확정을 거절한 단계는, 이어 가면 다시 실행하지 않고 그 결과로 끝난다', async () => {
+  const { id } = await lost()
+  h.runner.recall(id)
+  h.runner.finish(0)
+  await expect(h.engine.resolveStep(id, 'succeeded')).rejects.toThrow('결과가 확인됐습니다')
+  resume()
+  await h.tick()
+  expect([...both(), job().state, h.runner.started.length]).toEqual(['succeeded', 'succeeded', 'exited', 1])
 })
 
 test('성공으로 확정하려고 묻는 사이에 취소되면 확정하지 않는다', async () => {
