@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다.
+변경 요약: 새 문서. 업무 정의(`work.yaml`) 형식과 검증, `@hub/protocol`의 내부 인터페이스, DB 테이블과 마이그레이션, 이벤트, DB 설정의 근거, lease와 상태 전이 함수를 적었다. 업무 관리와 산출물 사본 함수를 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리다. API, WebSocket, bridge 도구, hook, IPC는 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -102,10 +102,29 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 |---|---|
 | `acquireLease(db, holder, ttlMs, now)` | `Lease`, 다른 holder의 lease가 유효하면 `null` |
 | `renewLease(db, lease, ttlMs, now)` | 잃었으면 `LeaseLostError` |
-| `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`, `fn`이 promise를 돌려주면 `TypeError` |
+| `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`. `fn`이 async 함수면 부르지 않고 `TypeError`, promise를 돌려주면 되돌리고 `TypeError` |
 | `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`. 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
 
 `transition`은 `<kind>.status` 이벤트(`payload`: `{ id, from, to, reason, data }`)를 남긴다.
+
+### 업무 관리와 산출물 사본
+
+기능 설명은 [functional-spec.md](functional-spec.md)에 있다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `new Works(ctx, { works, versions, workspaces }, artifacts)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더 |
+| `create(yaml, files)` | `{ workId, version: 1 }`. `InvalidDefinition`(`problems`), 쓴 적 있는 ID면 `Error` |
+| `update(workId, baseVersion, yaml, files)` | 새 버전 번호. `VersionConflict`, `InvalidDefinition` |
+| `revert(workId, version, baseVersion)` | 새 버전 번호. 없는 버전이거나 버전 폴더가 바뀌었으면 `Error` |
+| `activate(workId)` | `Problem[]`. 비어 있으면 `active`로 바꿨다 |
+| `setStatus(workId, to)` | `to`는 `active`, `paused`, `archived`, `trashed`. `active`의 검사 실패는 `InvalidDefinition` |
+| `restore(workId)`, `purge(workId)` | `purge`는 지우지 못한 파일이 있으면 `Error` |
+| `versionDir(workId, version)` | 버전 폴더의 절대 경로 |
+| `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`, `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)` |
+| `resolveInside(base, rel)` | `base` 안의 절대 경로. 밖, 특수 이름, 밖을 가리키는 링크면 `Error` |
+
+`purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`)다.
 
 ### 마이그레이션
 

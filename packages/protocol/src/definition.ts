@@ -18,12 +18,15 @@ const DEVICE_NAME = /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])$/i
 const FORBIDDEN_CHAR = /[\p{Cc}:*?<>|"]/u
 
 // Windows는 조각 끝의 점과 공백을 지우므로 '..'과 함께 막는다.
-const insidePath = text.refine(
-  (p) =>
+/** base 안에 그대로 저장되는 상대 경로인지 확인한다. 링크는 보지 않는다. */
+export function isInsidePath(p: string): boolean {
+  return (
     !FORBIDDEN_CHAR.test(p) &&
-    p.split(/[\\/]/).every((part) => part !== '' && !/[. ]$/.test(part) && !DEVICE_NAME.test(part.split('.')[0]!.trimEnd())),
-  '업무 폴더 안의 상대 경로만 쓸 수 있고, Windows에서 못 쓰는 이름과 문자는 뺍니다',
-)
+    p.split(/[\\/]/).every((part) => part !== '' && !/[. ]$/.test(part) && !DEVICE_NAME.test(part.split('.')[0]!.trimEnd()))
+  )
+}
+
+const insidePath = text.refine(isInsidePath, '업무 폴더 안의 상대 경로만 쓸 수 있고, Windows에서 못 쓰는 이름과 문자는 뺍니다')
 // '/x'처럼 드라이브가 없는 경로는 현재 드라이브에 따라 달라지므로 받지 않는다.
 const absolutePath = z.string().regex(/^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/, '드라이브나 공유 이름이 있는 절대 경로를 적어야 합니다')
 

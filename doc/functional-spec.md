@@ -1,0 +1,71 @@
+# 기능 정의서
+
+최종 수정일: 2026-12-25
+변경 요약: 새 문서. 업무 관리와 산출물 사본을 적었다.
+
+지금은 `apps/hub`의 라이브러리 함수만 있고 이를 부르는 화면과 API는 없다. 호출하는 쪽이 사용자인지 확인하는 권한 검사도 아직 없다.
+
+## 업무 관리
+
+원본은 `apps/hub/src/works/`다.
+
+### 저장 (만들기, 고치기, 되돌리기)
+
+| 항목 | 내용 |
+|---|---|
+| 목적 | 업무 정의를 버전으로 남긴다. 저장한 버전은 고치지 않는다 |
+| 입력 | `work.yaml` 본문, 파일 목록(`instructions.md`, `scripts/**`, `templates/**`, UTF-8 글자). 고치기와 되돌리기는 바탕 버전도 받는다 |
+| 처리 | 정의를 검증하고 버전 폴더 `data/versions/<workId>/<version>/`, DB, `works/<workId>/`(git 커밋) 순서로 저장한다. 되돌리기는 옛 버전의 내용을 새 버전으로 저장한다 |
+| 출력 | 버전 번호. 새 업무는 `draft`다 |
+
+거부하는 경우(아무것도 저장하지 않는다):
+
+- 해석하거나 검증할 수 없는 정의, 위 목록 밖의 파일, `.git`이 들어간 경로, 대소문자만 다른 파일 이름, Windows 폴더 이름으로 쓸 수 없는 ID: `InvalidDefinition`
+- 만들 때 이미 쓴 적 있는 ID(영구 삭제한 업무 포함)
+- 고칠 때 업무 ID를 바꾼 경우, 보관하거나 휴지통에 있는 업무
+- 바탕 버전이 현재 버전이 아닌 경우: `VersionConflict`
+- 되돌릴 버전 폴더의 내용이 저장한 뒤 바뀐 경우
+
+저장할 때 함께 바뀌는 값:
+
+- 단계(승인 규칙 포함), 대상, `scripts/`의 내용이 바뀌면 `automation_level`을 `L2`로 되돌린다. 이름, 트리거, 지침, 양식만 바꾸면 그대로다.
+- `type`이나 `dataPolicy`가 바뀌면 `restart_required`를 켠다. 이 값을 끄는 기능은 아직 없다.
+- 이미 `active`, `paused`인 업무를 고칠 때는 활성화 검사를 하지 않는다. 다시 `active`로 바꿀 때 검사한다.
+
+### 상태 변경
+
+| 기능 | 조건과 처리 |
+|---|---|
+| 활성화(`activate`, `active`로 변경) | 현재 버전이 아직 실행할 수 없는 기능을 쓰거나, `script`, `check` 단계의 `run` 파일이 그 버전의 `scripts/`에 없으면(`steps.N.run`) 상태를 바꾸지 않는다. 초안, 일시정지, 보관에서 켤 때 모두 같다 |
+| 일시정지 | `active`에서만 |
+| 보관 | `succeeded`, `failed`, `cancelled`가 아닌 실행이 있으면 거부한다 |
+| 휴지통 | 초안이나 보관에서만. 같은 트랜잭션에서 업무 토큰을 모두 폐기한다 |
+| 복원 | 지우기 전 상태(`draft` 또는 `archived`)로 돌아간다. 검증 없이 활성화되지 않는다 |
+| 영구 삭제 | 휴지통에서만. 순서는 [process-spec.md](process-spec.md) 참고 |
+
+영구 삭제한 업무는 다시 영구 삭제(남은 파일 정리) 말고는 모든 기능이 거부한다.
+
+아직 없는 것: 삭제 전 영향 표시, 병합되지 않은 커밋과 연결된 업무의 확인, 30일 뒤 자동 영구 삭제, 업무 복제.
+
+## 산출물 사본
+
+`ArtifactStore`는 파일을 내용의 sha256 이름으로 복사해 둔다. 임시 이름으로 쓰고 해시를 계산한 뒤 이름을 바꾸므로 원본이 바뀌어도 사본은 그대로고, 같은 내용은 하나만 남는다. `verify`는 사본을 다시 읽어 해시를 비교한다. 한글과 공백이 든 경로를 받는다.
+
+`resolveInside(base, rel)`는 `rel`이 상대 경로이고 `base` 안에 있을 때만 절대 경로를 돌려준다. `..`, 드라이브, `:`(대체 데이터 스트림), Windows 장치 이름, 끝의 점과 공백, `base` 밖을 가리키는 링크와 junction, 끊어진 링크를 거부한다. 확인한 뒤에 링크가 바뀌는 것은 막지 못한다.
+
+## 설정과 스크립트의 근거
+
+확인 날짜는 2026-12-25다. 만드는 파일은 `works/` 저장소(`.git` 포함), 버전 폴더, 산출물 사본이다. 레지스트리, 작업 스케줄러, 권한, PC의 git 설정은 바꾸지 않는다. git 설정은 모두 `apps/hub/src/works/git.ts`가 명령마다 `-c`로만 넘기며, 되돌리려면 해당 줄을 지운다. `works` 저장소는 폴더를 지우면 되돌아간다(이력도 사라진다).
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `git -c <이름>=<값>` | PC마다 다른 git 설정에 기대지 않고, 전역 설정을 고치지 않는다 | https://git-scm.com/docs/git#Documentation/git.txt--cltnamegtltvaluegt | `-c`로 넘긴 값은 설정 파일의 값을 덮어쓴다 |
+| `user.name=hub`, `user.email=hub@localhost` (자체 결정) | 전역 작성자 설정이 없어도 커밋하고, 개인 정보를 넣지 않는다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-username | 두 값이 커밋의 작성자와 커미터가 된다. `GIT_AUTHOR_NAME` 같은 환경 변수가 있으면 그 값이 우선한다 |
+| `core.hooksPath=/dev/null` | PC에 설정한 hook이 Hub의 커밋에서 실행되지 않게 한다. 직접 시험: Git for Windows 2.54.0에서 저장소의 `pre-commit`이 실행되지 않았다(`apps/hub/test/works.test.ts`) | https://git-scm.com/docs/git-config#Documentation/git-config.txt-corehooksPath | hook을 `$GIT_DIR/hooks` 대신 지정한 경로에서 찾는다 |
+| `core.excludesFile=/dev/null` | 전역 무시 목록(`*.log` 등) 때문에 업무 파일이 커밋에서 빠지지 않게 한다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreexcludesFile | 추적하지 않을 경로 패턴 파일을 정하며, 기본값은 사용자 폴더의 `git/ignore`다 |
+| `core.autocrlf=false` | 저장한 줄 끝을 바꾸지 않는다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-coreautocrlf | `true`면 작업 폴더는 CRLF, 저장소는 LF가 된다 |
+| `core.longpaths=true` | 260자를 넘는 경로의 파일도 커밋한다. Git for Windows에만 있는 설정이다 | https://github.com/git-for-windows/git/blob/main/Documentation/config/core.adoc | Git for Windows의 내장 명령에서 긴 경로를 켠다. 기본값은 꺼짐이며 다른 도구는 긴 경로를 못 다룰 수 있다 |
+| `commit.gpgsign=false` | 전역에서 서명을 켠 PC에서 암호 입력을 기다리거나 실패하지 않게 한다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-commitgpgSign | 모든 커밋에 GPG 서명을 할지 정한다 |
+| `--git-dir=.git --work-tree=.`, `GIT_`로 시작하는 환경 변수 제거 (자체 결정) | `.git`이 망가졌거나 `GIT_DIR`이 있을 때 다른 저장소에 커밋하지 않는다 | https://git-scm.com/docs/git#Documentation/git.txt---git-dirltpathgt | `--git-dir`(또는 `GIT_DIR`)을 주면 상위 폴더에서 저장소를 찾는 동작이 꺼진다 |
+| git 명령 제한 시간 30초, `windowsHide` (자체 결정) | 멈춘 git 때문에 Hub가 계속 기다리지 않고, 콘솔 창을 띄우지 않는다. 넘으면 `works.git_failed`다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processexecfilesyncfile-args-options | `timeout`은 자식 프로세스의 최대 실행 시간이고 `windowsHide`는 Windows의 콘솔 창을 숨긴다 |
+| 영구 삭제의 `rmSync(recursive, force)`가 junction을 따라가지 않음 | 작업 공간에 만든 junction으로 다른 폴더가 지워지면 안 된다 | 공식 문서에 없음 (https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrmsyncpath-options 에는 링크 처리 설명이 없다) | 직접 시험: Windows 11, Node 24에서 안쪽 junction과 대상 자체가 junction인 경우 모두 링크만 지워졌다. `apps/hub/test/works.test.ts`가 검사한다 |

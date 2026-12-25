@@ -100,16 +100,32 @@ test('writeTx는 값을 돌려주고, 시작부터 다른 연결의 쓰기를 �
   expect(result).toBe(42)
 })
 
-test('writeTx는 promise를 돌려주는 함수를 거부하고 되돌린다', () => {
+test('writeTx는 async 함수를 부르기 전에 거부한다', () => {
   const ctx = ctxFor('a')
+  const called = vi.fn()
   expect(() =>
+    // @ts-expect-error async 함수는 타입에서도 거부한다
     writeTx(ctx, async () => {
+      called()
       appendEvent(db, { type: 'x' }, 0)
     }),
-  ).toThrow(/promise/i)
+  ).toThrow(/async/)
+  expect(called).not.toHaveBeenCalled()
   expect(eventCount()).toBe(0)
   write(ctx)
   expect(eventCount()).toBe(1)
+})
+
+test('writeTx는 promise를 돌려주는 함수를 거부하고 되돌린다', () => {
+  const ctx = ctxFor('a')
+  expect(() =>
+    // @ts-expect-error promise를 돌려주는 함수는 타입에서 거부한다
+    writeTx(ctx, () => {
+      appendEvent(db, { type: 'x' }, 0)
+      return Promise.resolve()
+    }),
+  ).toThrow(/promise/i)
+  expect(eventCount()).toBe(0)
 })
 
 test('writeTx는 겹쳐 쓸 수 없고 바깥 쓰기도 취소된다', () => {

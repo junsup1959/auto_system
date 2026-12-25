@@ -1,3 +1,4 @@
+import { types } from 'node:util'
 import type { Clock } from '@hub/protocol'
 import type { Db } from './open.ts'
 
@@ -54,8 +55,15 @@ export function renewLease(db: Db, lease: Lease, ttlMs: number, now: number): vo
   })
 }
 
+/** promise를 돌려주는 함수는 타입에서 거부한다. */
+// 항상 던지는 함수(never)는 받는다.
+type Sync<F extends () => unknown> = F &
+  ([ReturnType<F>] extends [never] ? unknown : ReturnType<F> extends PromiseLike<unknown> ? never : unknown)
+
 /** 모든 쓰기의 통로. 만료 시각은 보지 않고 holder와 번호만 확인한다. fn은 동기 함수여야 한다. */
-export function writeTx<T>(ctx: Ctx, fn: () => T): T {
+export function writeTx<F extends () => unknown>(ctx: Ctx, fn: Sync<F>): ReturnType<F> {
+  // await 뒤의 쓰기는 lease 확인 없이 커밋되므로 부르기 전에 거부한다.
+  if (types.isAsyncFunction(fn)) throw new TypeError('writeTx에는 async 함수를 넘길 수 없습니다')
   const { db, lease } = ctx
   return immediate(db, () => {
     const held = db
@@ -65,7 +73,7 @@ export function writeTx<T>(ctx: Ctx, fn: () => T): T {
     writing.add(db)
     try {
       // promise를 돌려주면 better-sqlite3가 TypeError를 던지고 되돌린다.
-      return fn()
+      return fn() as ReturnType<F>
     } finally {
       writing.delete(db)
     }

@@ -1,0 +1,35 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+
+// PC의 git 설정(작성자, hook, 서명, 줄 끝, 전역 무시 목록)에 기대지 않는다.
+const CONFIG = [
+  'user.name=hub',
+  'user.email=hub@localhost',
+  'core.hooksPath=/dev/null',
+  'core.excludesFile=/dev/null',
+  'core.autocrlf=false',
+  'core.longpaths=true',
+  'commit.gpgsign=false',
+].flatMap((value) => ['-c', value])
+
+/** dir의 모든 변경을 커밋한다. 저장소가 아니면 만든다. */
+export function commitAll(dir: string, message: string): void {
+  mkdirSync(dir, { recursive: true })
+  // GIT_DIR 같은 환경 변수가 있으면 다른 저장소에 커밋할 수 있다.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith('GIT_')))
+  const git = (...args: string[]) =>
+    execFileSync('git', [...CONFIG, ...args], {
+      cwd: dir,
+      env,
+      encoding: 'utf8',
+      stdio: 'pipe',
+      windowsHide: true,
+      timeout: 30_000,
+    })
+  if (!existsSync(join(dir, '.git'))) git('init', '--quiet')
+  // 위치를 지정해야 .git이 망가졌을 때 상위 저장소를 건드리지 않는다.
+  const inRepo = (...args: string[]) => git('--git-dir=.git', '--work-tree=.', ...args)
+  inRepo('add', '--all')
+  if (inRepo('status', '--porcelain') !== '') inRepo('commit', '--quiet', '-m', message)
+}
