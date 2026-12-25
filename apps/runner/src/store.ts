@@ -1,0 +1,141 @@
+// 작업 폴더의 기록, 출력, 결과를 읽고 쓴다.
+import {
+  appendFileSync, closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync,
+} from 'node:fs'
+import { join } from 'node:path'
+import { type JobReport, jobReportSchema, OUTPUT_TAIL_CHARS } from '@hub/protocol'
+
+export type ExitedReport = Extract<JobReport, { state: 'exited' }>
+
+export interface JobRecord {
+  command: string[]
+  cwd: string
+  /** 이름만. 값은 남기지 않는다. */
+  env: string[]
+  timeoutSec: number
+  /** 프로그램을 띄운 뒤에 생긴다. */
+  pid?: number
+  startedAt?: number
+}
+
+export const logPath = (dir: string) => join(dir, 'output.log')
+const recordPath = (dir: string) => join(dir, 'job.json')
+const resultPath = (dir: string) => join(dir, 'result.json')
+
+/** 오류 메시지에는 환경 변수의 값이 들어갈 수 있어 코드만 쓴다. */
+export const errorCode = (error: unknown): string => String((error as { code?: unknown }).code ?? 'UNKNOWN')
+
+/** 이전 시도의 결과와 출력을 지우고 새 기록을 남긴다. 실패하면 예외이고, 그때는 아무것도 실행하면 안 된다. */
+export function prepareJob(dir: string, record: JobRecord): void {
+  try {
+    mkdirSync(dir, { recursive: true })
+    rmSync(resultPath(dir), { force: true })
+    rmSync(logPath(dir), { force: true })
+    writeRecord(dir, record)
+  } catch (error) {
+    throw new Error(`작업 폴더에 기록할 수 없습니다 [${errorCode(error)}]: ${dir}`)
+  }
+}
+
+export function writeRecord(dir: string, record: JobRecord): void {
+  writeJson(recordPath(dir), record)
+}
+
+export function writeResult(dir: string, report: ExitedReport): void {
+  writeJson(resultPath(dir), report)
+}
+
+/** 없거나 믿을 수 없는 결과면 undefined */
+export function readResult(dir: string): ExitedReport | undefined {
+  try {
+    const report = jobReportSchema.parse(JSON.parse(readFileSync(resultPath(dir), 'utf8')))
+    return report.state === 'exited' ? report : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** 도중에 꺼져도 일부만 써진 파일이 보이지 않게, 임시 이름에 쓰고 디스크에 내린 뒤 이름을 바꾼다. */
+function writeJson(path: string, value: unknown): void {
+  const temp = `${path}.tmp`
+  try {
+    const fd = openSync(temp, 'w')
+    try {
+      writeFileSync(fd, JSON.stringify(value))
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    renameWithRetry(temp, path)
+  } catch (error) {
+    try {
+      rmSync(temp, { force: true })
+    } catch {}
+    throw error
+  }
+}
+
+/** Windows에서는 백신이나 색인 프로그램이 파일을 잠깐 열고 있으면 이름을 바꿀 수 없다. */
+function renameWithRetry(from: string, to: string): void {
+  for (let left = 5; ; left--) {
+    try {
+      return renameSync(from, to)
+    } catch (error) {
+      if (left === 0 || !['EPERM', 'EACCES', 'EBUSY'].includes(errorCode(error))) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+    }
+  }
+}
+
+/** 출력을 모아 두지 않고 바로 쓴다. 느린 디스크에서는 프로그램이 pipe에서 기다린다. */
+export function writeLog(fd: number, bytes: Uint8Array): void {
+  for (let done = 0; done < bytes.length; ) done += writeSync(fd, bytes, done)
+}
+
+/** 출력의 마지막 OUTPUT_TAIL_CHARS자 */
+export function readTail(dir: string): string {
+  const fd = openSync(logPath(dir), 'r')
+  try {
+    // UTF-8은 글자 하나가 3바이트까지다(4바이트 글자는 두 자로 센다). 3은 잘린 첫 글자의 몫이다.
+    const { size } = fstatSync(fd)
+    const start = Math.max(0, size - (OUTPUT_TAIL_CHARS * 3 + 3))
+    const bytes = Buffer.alloc(size - start)
+    const read = readSync(fd, bytes, 0, bytes.length, start)
+    return lastChars(decodeTail(bytes.subarray(0, read), start > 0), OUTPUT_TAIL_CHARS)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+/** 서로게이트 쌍의 뒤쪽 반만 남기지 않는다. */
+export function lastChars(text: string, count: number): string {
+  return text.slice(Math.max(0, text.length - count)).replace(/^[\uDC00-\uDFFF]/, '')
+}
+
+// stream: true면 끝에서 잘린 글자를 오류로 보지 않고 뺀다.
+const decode = (encoding: string, bytes: Uint8Array, fatal = false) =>
+  new TextDecoder(encoding, { fatal }).decode(bytes, { stream: true })
+
+/** UTF-8이 아니면 PowerShell 5.1 등이 쓰는 CP949로 읽는다. */
+function decodeTail(bytes: Uint8Array, cutStart: boolean): string {
+  let skip = 0
+  if (cutStart) while (skip < 3 && (bytes[skip]! & 0xc0) === 0x80) skip++
+  try {
+    return decode('utf-8', bytes.subarray(skip), true)
+  } catch {
+    const text = decode('euc-kr', bytes)
+    if (!cutStart) return text
+    // CP949는 앞뒤 바이트의 범위가 겹쳐 글자의 시작을 알 수 없다. 한글이 많이 나오는 쪽을 고른다.
+    const shifted = decode('euc-kr', bytes.subarray(1))
+    return hangul(shifted) > hangul(text) ? shifted : text
+  }
+}
+
+const hangul = (text: string) => text.match(/[가-힣]/g)?.length ?? 0
+
+/** 사람이 볼 기록. 쓰지 못해도 작업에는 영향을 주지 않는다. */
+export function appendRunnerLog(dataDir: string, message: string): void {
+  try {
+    appendFileSync(join(dataDir, 'runner', 'runner.log'), `${new Date().toISOString()} ${message}\n`)
+  } catch {}
+}

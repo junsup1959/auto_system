@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다.
+변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다. `apps/runner`의 모듈과 작업 폴더를 더했다.
 
 지금은 라이브러리만 있다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -35,6 +35,15 @@ flowchart TB
     store["artifacts/store.ts<br/>ArtifactStore, resolveInside"]
     client["runner/client.ts<br/>RunnerClient"]
   end
+
+  subgraph runnerPkg["apps/runner (@hub/runner)"]
+    jobs["jobs.ts<br/>Jobs: 실행, 제한 시간, 출력 한도, 종료"]
+    command["command.ts<br/>프로그램 찾기, 명령줄, 환경 변수"]
+    jobStore["store.ts<br/>기록, 출력, 결과 파일"]
+    processes["processes.ts<br/>taskkill"]
+  end
+  script["스크립트 프로세스"]
+  jobFiles[("runner/jobs/작업<br/>job.json, output.log, result.json<br/>runner/runner.log")]
 
   sqlite[("SQLite 파일<br/>상태와 이벤트")]
   copies[("산출물 사본<br/>이름이 sha256")]
@@ -84,6 +93,12 @@ flowchart TB
   runnerPort --> client
   client --> wire
   client -. "named pipe 위의 HTTP" .-> runner
+  runner -.-> jobs
+  jobs --> command & jobStore & processes
+  jobs & jobStore --> wire
+  jobs --> script
+  processes --> script
+  jobStore --> jobFiles
   transportPort -.-> bridge
   runnerPort --> fakeRunner
   transportPort --> fakeTransport

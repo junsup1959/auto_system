@@ -1,7 +1,7 @@
 # 사용 매뉴얼
 
 최종 수정일: 2026-12-26
-변경 요약: `apps/runner` 패키지의 설정(`type: module`, `typecheck`, `tsconfig.json`)을 더했다.
+변경 요약: `apps/runner` 패키지의 설정(`type: module`, `typecheck`, `tsconfig.json`)을 더했다. `private: true`를 적은 파일의 수를 바로잡았다.
 
 아직 실행할 수 있는 프로그램은 없다. 여기에는 개발 환경만 적는다.
 
@@ -42,7 +42,7 @@ pnpm install     # 저장소 루트에서
 | 내용 (파일, 키와 값) | 되돌리는 방법 | 이유, 없을 때, 부작용 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|---|
 | package.json `type: module` (루트, `packages/protocol`, `apps/hub`, `apps/runner`) | 줄을 지운다 | `.js` 파일과 `.ts` 원본을 ESM으로 다룸. 지우면 `import` 문이 CommonJS로 해석되어 타입 검사와 실행이 달라진다. 부작용: `require`를 쓸 수 없다 | https://nodejs.org/api/packages.html | 가장 가까운 `package.json`의 `type`이 `module`이면 `.js` 파일을 ES 모듈로 읽는다 |
-| package.json `private: true` (위 세 파일) | 줄을 지운다 | 실수로 npm에 게시하지 않게 함. 지우면 게시할 수 있게 된다. 부작용: 게시할 수 없다 | https://docs.npmjs.com/cli/v11/configuring-npm/package-json | `private: true`는 실수로 게시되는 것을 막는다 |
+| package.json `private: true` (위 네 파일) | 줄을 지운다 | 실수로 npm에 게시하지 않게 함. 지우면 게시할 수 있게 된다. 부작용: 게시할 수 없다 | https://docs.npmjs.com/cli/v11/configuring-npm/package-json | `private: true`는 실수로 게시되는 것을 막는다 |
 | package.json `packageManager: pnpm@12.30.1` (루트) | 줄을 지운다 | 설치 결과가 PC마다 달라지지 않게 함. 지우면 각 PC의 pnpm 버전을 그대로 쓴다. 부작용: 버전이 다르면 pnpm이 적힌 버전을 내려받아 실행한다 | https://pnpm.io/package_json | 정확한 버전을 적으면 다른 버전의 pnpm으로 실행할 때 적힌 버전으로 바꿔 실행한다 |
 | package.json `engines.node: >=24` (루트) | 줄을 지운다 | Node.js 24 LTS를 기준으로 함(자체 결정). 없으면 낮은 버전에서 설치해도 알려 주지 않는다. 부작용: `engineStrict`를 켜지 않았으므로 낮은 버전에서는 설치를 막지 않고 경고만 한다 | https://pnpm.io/package_json | `engineStrict`가 꺼져 있으면 프로젝트의 `engines.node`가 맞지 않을 때 경고를 출력하고, 켜져 있으면 설치가 실패한다 |
 | `packages/protocol`과 `apps/hub`의 package.json `exports: ./src/index.ts` | 줄을 지운다 | 빌드 없이 원본을 다른 패키지가 가져다 쓰게 함. 지우면 `@hub/protocol`, `@hub/hub`를 이름으로 가져올 수 없다. 부작용: `exports`에 없는 파일은 가져올 수 없고, TypeScript를 해석하는 도구(Vitest 등)가 필요하다 | https://nodejs.org/api/packages.html | `exports`는 패키지의 진입점을 정하며 `main`보다 우선한다 |

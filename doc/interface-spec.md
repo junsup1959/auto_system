@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다.
+변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다. Runner의 작업 실행(`Jobs`), 작업 폴더의 파일과 그 근거를 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수만 있고, Runner 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수와 작업을 실행하는 `Jobs`가 있고, 요청을 받는 Runner 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -126,7 +126,7 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 
 ## Runner의 명령 만들기 (`@hub/runner`)
 
-원본은 `apps/runner/src/command.ts`다. 프로세스를 띄우지 않는 함수이며, 이를 부르는 Runner 프로세스는 아직 없다.
+원본은 `apps/runner/src/command.ts`다. 프로세스를 띄우지 않는 함수이며 `Jobs`(아래)가 부른다.
 
 | 함수 | 결과 |
 |---|---|
@@ -145,6 +145,33 @@ Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번
 
 - `cmd.exe`의 명령줄은 약 8191자까지다. 넘어도 `buildLaunch`는 거부하지 않으며, 실행하면 배치 파일이 돌지 않고 0이 아닌 코드로 끝난다.
 - 위의 인용은 배치 파일이 인자를 받는 데까지만 지킨다. 배치 파일이 `%1`, `%~1`을 따옴표 없이 쓰거나 스스로 `setlocal enabledelayedexpansion`을 하면 인자의 글이 명령으로 해석될 수 있다.
+
+## Runner의 작업 실행 (`@hub/runner`)
+
+원본은 `apps/runner/src/jobs.ts`(실행), `store.ts`(파일), `processes.ts`(종료)다. 동작은 [functional-spec.md](functional-spec.md)의 "스크립트 실행"에 있다.
+
+| 함수 | 약속 |
+|---|---|
+| `new Jobs({ dataDir, baseEnv? })` | `baseEnv`(기본값 `process.env`)는 `childEnv`로 걸러 프로그램에 넘긴다 |
+| `start(spec): void` | 도는 중이거나 끝난 작업이면 아무 일도 하지 않는다. `작업 폴더에 기록할 수 없습니다 [코드]: <폴더>`나 규격에 맞지 않는 `jobId`로 예외가 나면 아무것도 실행하지 않은 것이며 다시 부를 수 있다. 이전 `result.json`, `output.log`를 지우지 못한 때도 같다 |
+| `query(jobId): JobReport` | 도는 중이면 `running`. 끝났으면 `result.json`으로 답한다. 폴더나 `result.json`이 없거나, 읽을 수 없거나, 규격에 맞는 `exited`가 아니면 `unknown` |
+| `kill(jobId): void` | 종료를 요청하고 바로 돌아온다. 끝났는지는 `query`로 본다 |
+| `running(): number` | 끝나지 않은 작업의 수 |
+| `killTree(pid): Promise<void>` | `taskkill /PID <pid> /T /F`. 실패하면 거부하며 오류의 `code`가 taskkill의 종료 코드다. 128은 그런 프로세스가 없다는 뜻이다 |
+
+작업 폴더 `<데이터 폴더>/runner/jobs/<jobId>/`의 파일:
+
+| 파일 | 내용 |
+|---|---|
+| `job.json` | `{ command, cwd, env, timeoutSec, pid?, startedAt? }`. `env`는 `JobSpec.env`의 이름만 담은 배열이다. `pid`와 `startedAt`(ms)은 프로그램을 띄운 뒤에 더한다 |
+| `output.log` | stdout과 stderr의 바이트 그대로. `maxOutputBytes`까지만 쓴다. 띄우지 못한 작업이면 비어 있다 |
+| `result.json` | `exited`인 `JobReport`. 끝난 작업에만 있다 |
+
+- `job.json`과 `result.json`은 같은 폴더의 `<이름>.tmp`에 쓰고 디스크에 내린 뒤 이름을 바꾼다.
+- `outputTail`은 `output.log`의 끝 24,003바이트만 읽어 만든다. UTF-8로 읽고, 맞지 않으면 `euc-kr`로 읽는다. 앞뒤에서 잘린 글자는 빼고 서로게이트 쌍을 나누지 않는다. 이유가 있으면(실패, 종료 코드 9009) 마지막 줄에 붙이며 그것까지 8000자 이하다.
+- 종료 코드가 `null`이고 두 표시가 모두 `false`면 `kill`했거나 `outputTail`의 이유로 실패한 것이다.
+- `<데이터 폴더>/runner/runner.log`에는 결과를 저장하지 못한 일과, 작업마다 처음 끝내지 못한 일을 `<시각> <내용>` 한 줄로 더한다. 환경 변수의 값은 적지 않는다.
+- `euc-kr`로 읽을 때의 한계: 완성형 2,350자에 없는 한글(`똠`, `펲` 등)은 깨진다. `output.log`에는 원래 바이트가 있다.
 
 ## DB (`@hub/hub`)
 
@@ -338,7 +365,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `maxActiveSessions: 2` (자체 결정, ARCHITECTURE.md 7장) | 여러 업무가 구독 한도를 한꺼번에 쓰지 않게 한다. 부작용은 나머지 업무의 `agent` 단계가 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | `ackTimeoutSec: 120` (자체 결정, ARCHITECTURE.md 7장) | 채널은 수신 확인을 주지 않으므로 전달되지 않은 지시를 알아낼 시간이 필요하다. 세션이 바빠 늦은 `ack`는 `unconfirmed`가 된 뒤에도 받는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 
-아래는 `script`, `check` 단계의 기본값이다(`packages/protocol/src/definition.ts`). 단계에 값을 적으면 그 값을 쓴다. 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 코드의 기본값이나 단계의 값을 고친다. 지금은 `JobSpec`으로 넘기기만 하며, 실제로 지키는 Runner는 아직 없다.
+아래는 `script`, `check` 단계의 기본값이다(`packages/protocol/src/definition.ts`). 단계에 값을 적으면 그 값을 쓴다. 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 코드의 기본값이나 단계의 값을 고친다. `JobSpec`으로 넘기며, 지키는 것은 Runner의 `Jobs`다. 그 둘을 잇는 Runner 프로세스는 아직 없다.
 
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|
@@ -379,3 +406,18 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | 환경 변수는 정해진 이름만 넘김 (자체 결정) | Runner의 토큰이나 API 키가 스크립트로 새지 않게 한다. 부작용은 다른 변수가 필요한 스크립트가 실패하는 것이며 이름을 더한다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processspawncommand-args-options | Windows의 환경 변수 이름은 대소문자를 구분하지 않고, `env`에 대소문자만 다른 키가 있으면 사전 순서의 첫 항목만 넘어간다. |
 | `NoDefaultCurrentDirectoryInExePath=1`을 스크립트의 환경 변수에 넣음 | 없으면 배치 파일이 이름만 적은 `python`을 `PATH`보다 작업 폴더에서 먼저 찾아, 작업 폴더의 `python.cmd`가 실행된다(직접 시험). 이 프로세스와 그 자식에만 적용되고 PC 설정은 바꾸지 않는다. 부작용은 작업 폴더의 파일을 실행하려면 `.\이름`으로 적어야 하는 것이다 | https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-needcurrentdirectoryforexepathw | `cmd.exe`는 이 함수로 현재 폴더를 검색할지 정한다. 이름에 `\`가 없으면 변수의 값이 아니라 있는지를 보며, 있으면 `PATH`만 검색한다. |
 | 긴 명령줄은 거부하지 않고 실행에 맡김 (자체 결정) | 넘으면 0이 아닌 코드로 끝나 실패로 드러난다(직접 시험: Windows 11, 인자 8000자는 실행되고 8300자는 실행되지 않고 종료 코드 1) | https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation | 명령 프롬프트에서 쓸 수 있는 글은 8191자까지이며 배치 파일 처리에도 적용된다. |
+
+아래는 Runner의 작업 실행(`apps/runner/src/jobs.ts`, `store.ts`, `processes.ts`)이다. `<데이터 폴더>/runner/` 아래에만 파일을 만들고 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. 되돌리려면 해당 값을 고치고, 만든 파일은 작업 폴더나 `runner.log`를 지운다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `spawn`의 `windowsHide: true`, `stdio: ['ignore', 'pipe', 'pipe']`, `detached`는 쓰지 않음 | 콘솔 창을 띄우지 않고, 입력을 기다리며 멈추지 않게 하고, 출력을 한도까지 직접 센다. `detached`면 콘솔 창이 따로 생기고 Runner가 죽어도 프로그램이 남는다. 부작용은 Runner가 죽으면 직접 띄운 프로그램도 끝나는 것이다(직접 시험: 2026-12-25) | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processspawncommand-args-options | `windowsHide`는 Windows의 콘솔 창을 숨긴다. Windows에서 `detached`면 부모가 끝나도 자식이 계속 돌 수 있고 콘솔 창을 따로 가진다. |
+| 출력을 받는 대로 동기로 `output.log`에 씀 (자체 결정) | 메모리에 쌓지 않고, 쓰지 못한 것을 바로 안다. 부작용은 디스크가 느리면 그동안 Runner의 다른 일도 기다리는 것이다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child-process | pipe의 용량은 제한돼 있어, 출력을 읽지 않으면 자식 프로세스는 pipe가 빌 때까지 기다린다. |
+| `exit` 뒤 2초 안에 `close`가 없으면 끝냄 (`CLOSE_WAIT_MS`, 값은 자체 결정) | 본체가 띄운 프로그램이 출력을 물려받아 붙잡고 있으면 `close`가 오지 않아 작업이 영원히 `running`이 된다. 부작용은 그 프로그램의 이후 출력을 잃는 것이다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#event-exit , https://nodejs.org/docs/latest-v24.x/api/child_process.html#event-close | `exit` 때는 stdio가 아직 열려 있을 수 있다. 여러 프로세스가 같은 stdio를 나눠 쓸 수 있어, `close`는 프로세스가 끝나고 stdio도 닫힌 뒤에 온다. |
+| `<SystemRoot>\System32\taskkill.exe /PID <pid> /T /F` | 스크립트가 띄운 프로그램까지 끝낸다. 절대 경로로 불러 `PATH`의 다른 프로그램이 실행되지 않게 한다. 부작용은 저장할 틈 없이 끝나는 것이다. 되돌릴 수 없다 | https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill | `/pid`는 끝낼 프로세스를 정하고, `/f`는 강제로 끝내며, `/t`는 그 프로세스와 그것이 띄운 자식까지 끝낸다. |
+| `taskkill`의 종료 코드가 모두 128일 때만 프로그램의 종료 코드를 믿음 | 강제로 끝난 프로세스의 종료 코드도 1이라, 스스로 1로 끝난 것과 구별해야 한다. 끝내는 중에 스스로 끝나면 255가 나온다 | 공식 문서에 없음 (위 taskkill 문서에는 종료 코드 설명이 없다) | 직접 시험(Windows 11, 2026-12-26): 끝내면 0, 없는 pid면 128, 자식을 끝내는 사이 본체가 스스로 끝나면 255였다. 자식부터 끝내고 본체를 마지막에 끝낸다. `apps/runner/test/jobs.test.ts`가 128을 검사한다 |
+| 종료 재시도 5초(`KILL_RETRY_MS`), `taskkill` 한 번의 제한 10초 (자체 결정) | 한 번 실패했다고 프로그램을 남겨 두지 않고, 멈춘 `taskkill`이 결과를 붙잡지 않게 한다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processexeccommand-options-callback | `timeout`이 0보다 크면, 자식이 그 시간(ms)보다 오래 돌 때 부모가 `killSignal`을 보낸다. `execFile`도 같은 옵션을 받는다. |
+| 타이머는 한 번에 2,147,483,647 ms까지, 더 길면 나눠 기다림 (`MAX_TIMER_MS`) | 넘겨서 부르면 1 ms 뒤에 울려 작업이 곧바로 시간 초과가 된다 | https://nodejs.org/docs/latest-v24.x/api/timers.html#settimeoutcallback-delay-args | `delay`가 2147483647보다 크거나 1보다 작으면 1로 바꾼다. |
+| `job.json`, `result.json`은 임시 파일, `fsync`, 이름 바꾸기 순서로 저장. `EPERM`, `EACCES`, `EBUSY`면 20 ms 간격으로 5번 다시 함(자체 결정) | 도중에 꺼져도 일부만 써진 파일이 보이지 않는다. 다른 프로그램이 파일을 잠깐 열고 있어도 멀쩡한 작업을 실패로 만들지 않는다. 만드는 파일은 작업 폴더 안에만 있으며 폴더를 지우면 되돌아간다. 부작용은 다시 하는 동안 최대 약 0.1초 멈추는 것이다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fsfsyncfd-callback , https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrenameoldpath-newpath-callback | `fsync`는 연 파일의 데이터를 저장 장치에 내리도록 요청한다. `rename`은 이미 있는 파일을 덮어쓰고, 그 자리에 폴더가 있으면 오류다. |
+| 출력은 UTF-8로, 아니면 `euc-kr`로 읽음 | PowerShell 5.1은 한글을 CP949로 출력한다(직접 시험). CP949는 글자의 시작을 바이트만으로 알 수 없어, 중간부터 읽을 때는 두 자리로 읽어 한글이 많은 쪽을 쓴다(자체 결정). 부작용은 다른 인코딩의 출력이 깨져 보이는 것이다 | https://nodejs.org/docs/latest-v24.x/api/util.html#new-textdecoderencoding-options , https://nodejs.org/docs/latest-v24.x/api/util.html#textdecoderdecodeinput-options , https://encoding.spec.whatwg.org/ | `fatal`이면 잘못된 바이트에서 `TypeError`를 던지고, `stream: true`면 끝에서 잘린 글자를 내보내지 않고 보관한다. 표준의 `euc-kr`는 CP949 전체다. 직접 시험(Node 24.15.0): 완성형에 없는 `똠`(8C 63)은 읽지 못했다 |
+| 종료 코드 9009에 설명을 덧붙임 | Microsoft Store 연결용 `python.exe`는 설치 안내를 `Python `까지만 출력해 이유를 알 수 없다. 부작용은 스스로 9009로 끝나는 프로그램에도 설명이 붙는 것이다 | 공식 문서에 없음 | 직접 시험(Windows 11, 2026-12-26): Python이 없는 연결용 `python.exe`는 stderr에 `Python `만 쓰고 9009로 끝난다 |
