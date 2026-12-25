@@ -128,12 +128,15 @@ export class Engine {
         throw new Error(`승인 단계는 성공으로 확정할 수 없습니다: ${stepId}`)
       }
       const handler = HANDLERS[found.kind]
+      let record: object | undefined
       if (outcome === 'succeeded' || handler?.resolve) {
         const task = this.task(runId, row)
-        const problem = handler?.resolve?.(this.deps, task, outcome) ?? (outcome === 'succeeded' ? storeOutput(this.deps, task) : undefined)
+        const resolved = handler?.resolve?.(this.deps, task, outcome) ?? {}
+        const problem = 'problem' in resolved ? resolved.problem : outcome === 'succeeded' ? storeOutput(this.deps, task) : undefined
         if (problem !== undefined) throw new Error(`확정할 수 없습니다. ${problem}`)
+        if ('record' in resolved) record = resolved.record
       }
-      const result = JSON.stringify({ confirmedBy: 'user', outcome })
+      const result = JSON.stringify({ confirmedBy: 'user', outcome, ...record })
       ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(result, stepId)
       transition(ctx, 'step', stepId, outcome, why)
       transition(ctx, 'run', runId, outcome === 'succeeded' ? 'running' : 'failed', why)

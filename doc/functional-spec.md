@@ -1,7 +1,7 @@
 # 기능 정의서
 
 최종 수정일: 2026-12-25
-변경 요약: 새 문서. 업무 관리와 산출물 사본을 적었다. 활성 업무 수정 검사, git 업무의 프로젝트 고정, 영구 삭제 범위, 업무 폴더 다시 쓰기를 더했다. 업무 실행을 더했다. Claude에게 맡기는 단계를 더했다. 승인을 더했다. 외부 반영(`file.publish`)을 더했다.
+변경 요약: 새 문서. 업무 관리와 산출물 사본을 적었다. 활성 업무 수정 검사, git 업무의 프로젝트 고정, 영구 삭제 범위, 업무 폴더 다시 쓰기를 더했다. 업무 실행을 더했다. Claude에게 맡기는 단계를 더했다. 승인을 더했다. 외부 반영(`file.publish`)을 더했다. 폴더에 닿을 수 없을 때의 처리, 다른 저장이 정해 둔 이름, 확정할 때 남기는 기록을 더했다.
 
 지금은 `apps/hub`의 라이브러리 함수만 있고 이를 부르는 화면과 API는 없다. 호출하는 쪽이 사용자인지 확인하는 권한 검사도 아직 없다.
 
@@ -92,8 +92,9 @@
 | 입력 | 단계의 `artifact`와 `target`. 내용은 항상 보관한 사본에서 가져오고 `out/`의 파일은 읽지 않는다 |
 | 처리 | 승인과 사본을 확인하고, 저장할 경로를 먼저 기록한 뒤 복사하고, 저장한 파일의 해시를 확인한다. 순서와 도중에 꺼졌을 때의 처리는 [process-spec.md](process-spec.md)의 "`action` 단계" |
 | 출력 | 단계 결과 `{ path, sha256 }`과 `effects` 1건 |
-| 이름 | `artifact`의 파일 이름. 이미 있으면 `report (2).docx`, `report (3).docx`처럼 비어 있는 이름을 쓴다 |
-| 예외 | 승인이 맞지 않거나, 사본이 없거나 바뀌었거나, 폴더가 없거나 쓸 수 없으면 단계의 실패다. 저장했는지 알 수 없으면 `needs_check`로 두고 다시 저장하지 않는다. 이유에는 전체 경로를 적는다 |
+| 이름 | `artifact`의 파일 이름. 이미 있으면 `report (2).docx`, `report (3).docx`처럼 비어 있는 이름을 쓴다. 같은 폴더(링크를 푼 경로로 비교)에서 끝나지 않은 다른 저장(`planned`, `needs_check`)이 정해 둔 이름도 있는 것으로 본다 |
+| 예외 | 승인이 맞지 않거나, 사본이 없거나 바뀌었거나, 폴더가 없거나 쓸 수 없으면 단계의 실패다. 저장했는지 알 수 없으면 `needs_check`로 두고 다시 저장하지 않는다. 복사를 시도한 뒤에는 폴더의 목록을 읽어 파일이 없는 것을 확인해야 실패이고, 폴더에 닿을 수 없으면 `needs_check`다. 이유에는 전체 경로를 적고, 모르는 오류는 `알 수 없는 파일 오류입니다 [코드]`로 적는다 |
+| 확정 | 사용자가 `needs_check`를 확정하면 경로, 승인한 sha256, 저장할 경로에서 본 것(`found`), 본 시각(`foundAt`)을 남긴다. 확정할 때가 아니라 `needs_check`가 될 때 본 것이다 |
 | 권한 | 모든 저장에 승인이 필요하다. 자동 승인 규칙은 아직 없다 |
 
 - 대상 폴더의 파일은 덮어쓰거나 고치지 않는다. 일부만 써진 파일도 Hub의 코드는 지우지 않고 사용자에게 맡긴다. 폴더가 없어도 만들지 않는다.
@@ -122,6 +123,6 @@
 | `commit.gpgsign=false` | 전역에서 서명을 켠 PC에서 암호 입력을 기다리거나 실패하지 않게 한다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-commitgpgSign | 모든 커밋에 GPG 서명을 할지 정한다 |
 | `--git-dir=.git --work-tree=.`, `GIT_`로 시작하는 환경 변수 제거 (자체 결정) | `.git`이 망가졌거나 `GIT_DIR`이 있을 때 다른 저장소에 커밋하지 않는다 | https://git-scm.com/docs/git#Documentation/git.txt---git-dirltpathgt | `--git-dir`(또는 `GIT_DIR`)을 주면 상위 폴더에서 저장소를 찾는 동작이 꺼진다 |
 | git 명령 제한 시간 30초, `windowsHide` (자체 결정) | 멈춘 git 때문에 Hub가 계속 기다리지 않고, 콘솔 창을 띄우지 않는다. 넘으면 `works.git_failed`다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processexecfilesyncfile-args-options | `timeout`은 자식 프로세스의 최대 실행 시간이고 `windowsHide`는 Windows의 콘솔 창을 숨긴다 |
-| `fs/promises`의 `copyFile`에 `COPYFILE_EXCL` (`apps/hub/src/effects/publish.ts`) | 이름을 정한 뒤 다른 프로그램이 같은 이름을 만들어도 덮어쓰지 않는다. `rename`은 기존 파일을 덮어쓰므로 쓰지 않는다. 대상 폴더에 새 파일 1개를 만들며, 되돌리려면 그 파일을 지운다. 부작용: 복사하다 꺼지면 일부만 써진 파일이 남을 수 있어 `needs_check`로 확인받고, 복사하다 오류가 나면 Node가 쓰던 파일을 지우려 할 수 있다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisescopyfilesrc-dest-mode, https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesrenameoldpath-newpath | `COPYFILE_EXCL`이면 대상이 이미 있을 때 실패한다. 복사가 원자적이라는 보장은 없고, 대상을 연 뒤 오류가 나면 대상을 지우려고 시도한다. `fsPromises.rename`의 설명에는 덮어쓰기가 없고, 직접 시험한 결과 Windows 11, Node 24에서 기존 파일을 덮어쓴다 |
+| `fs/promises`의 `copyFile`에 `COPYFILE_EXCL` (`apps/hub/src/effects/publish.ts`) | 이름을 정한 뒤 다른 프로그램이 같은 이름을 만들어도 덮어쓰지 않는다. `rename`은 기존 파일을 덮어쓰므로 쓰지 않는다. 대상 폴더에 새 파일 1개를 만들며, 되돌리려면 그 파일을 지운다. 부작용: 복사하다 꺼지면 일부만 써진 파일이 남을 수 있어 `needs_check`로 확인받고, 복사하다 오류가 나면 Node가 쓰던 파일을 지우려 할 수 있다. 지웠고 폴더의 목록에 없으면 `failed`, 남았으면 `needs_check`라 결과는 사실과 같다. 이미 있던 남의 파일은 열기 전에 실패한다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisescopyfilesrc-dest-mode, https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesrenameoldpath-newpath | `COPYFILE_EXCL`이면 대상이 이미 있을 때 실패한다. 복사가 원자적이라는 보장은 없고, 대상을 연 뒤 오류가 나면 대상을 지우려고 시도한다. `COPYFILE_EXCL`을 예외로 두지 않으므로 이때도 적용된다고 본다. `fsPromises.rename`의 설명에는 덮어쓰기가 없고, 직접 시험한 결과 Windows 11, Node 24에서 기존 파일을 덮어쓴다 |
 | 저장할 이름을 대소문자 구분 없이 비교 (`nextVersionName`) | 대소문자만 다른 이름은 Windows에서 같은 파일이다 | https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file | 이름의 대소문자가 구분된다고 가정하지 말라고 안내한다. `OSCAR`, `Oscar`, `oscar`는 같은 이름으로 본다 |
 | 영구 삭제의 `rmSync(recursive, force)`가 junction을 따라가지 않음 | 작업 공간에 만든 junction으로 다른 폴더가 지워지면 안 된다 | 공식 문서에 없음 (https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrmsyncpath-options 에는 링크 처리 설명이 없다) | 직접 시험: Windows 11, Node 24에서 안쪽 junction과 대상 자체가 junction인 경우 모두 링크만 지워졌다. `apps/hub/test/works.test.ts`가 검사한다 |

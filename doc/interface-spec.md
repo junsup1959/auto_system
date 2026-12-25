@@ -150,7 +150,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Error`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
 | `artifactHash([{ name, sha256 }])` | 이름순으로 정렬한 JSON의 sha256(`approvals/approvals.ts`) |
 | `effectKey({ runId, stepKey, target, sha256 })` | 외부 반영의 고유 키. 네 값의 JSON 배열(`effects/publish.ts`) |
-| `nextVersionName(dir, name, taken?)` | `dir`에서 비어 있는 이름. `name`이 비어 있으면 그대로. `taken`은 더 피할 이름. 폴더를 읽을 수 없으면 파일 시스템 오류 |
+| `nextVersionName(existing, name)` | `existing`에 없는 이름. `name`이 없으면 그대로 |
 | `publishFile(ctx, { runId, stepId, stepKey, target, dir, name, sha256, source })` | `{ state: 'done', path }` 또는 `{ state: 'failed' \| 'needs_check', reason }`. 승인은 확인하지 않는다. 단계와 실행이 `running`일 때만 저장한다. lease를 잃었으면 `LeaseLostError` |
 | `ack(workId, messageId)` | `ToolResult`. 아래 "지시와 보고" |
 | `completeStep(workId, { runId, stepId, outputs, summary })` | `ToolResult` |
@@ -245,7 +245,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | → steps |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | → runs, steps |
 | `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }`(`damaged`는 이유 글) | → works, runs, steps(run_id, step_id는 비울 수 있음) |
-| `effects` | key, run_id, action, target, state, result, planned_path, updated_at | key 고유. 감사 기록이라 외래 키 없음. `state`는 `EffectState`, `target`은 `targets`의 이름, `planned_path`는 저장할(저장한) 전체 경로, `result`는 `{ sha256, path?, reason?, confirmedBy? }` |
+| `effects` | key, run_id, action, target, state, result, planned_path, updated_at | key 고유. 감사 기록이라 외래 키 없음. `state`는 `EffectState`, `target`은 `targets`의 이름, `planned_path`는 저장할(저장한) 전체 경로, `result`는 `{ sha256, path?, found?, foundAt?, reason?, confirmedBy? }`(`found`는 `matched`, `differs`, `missing`, `unreachable`) |
 | `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `leases` | name, holder, epoch, expires_at | 기본키 name(이름당 1행) |
 | `events` | seq(자동 증가), type, work_id, run_id, payload, created_at | 추가만 한다. (run_id, seq) 색인 |

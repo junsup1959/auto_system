@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
-import { createReadStream, readdirSync } from 'node:fs'
-import { constants, copyFile } from 'node:fs/promises'
-import { join, parse } from 'node:path'
+import { createReadStream } from 'node:fs'
+import { constants, copyFile, readdir, realpath } from 'node:fs/promises'
+import { basename, dirname, join, parse, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import type { EffectState } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
@@ -29,10 +29,16 @@ interface EffectRow {
   result: string
 }
 
-/** effects.result에 넣는 JSON */
+/** 저장할 경로에서 본 것. unreachable은 파일이나 폴더를 읽지 못해 있는지도 모르는 것이다. */
+type Found = 'matched' | 'differs' | 'missing' | 'unreachable'
+
+/** effects.result에 넣는 JSON. sha256은 승인한 내용의 해시다. */
 interface Outcome {
   sha256: string
   path?: string
+  found?: Found
+  /** found를 본 시각 */
+  foundAt?: number
   reason?: string
   confirmedBy?: 'user'
 }
@@ -45,10 +51,10 @@ export function effectKey(p: { runId: string; stepKey: string; target: string; s
 // 연도처럼 큰 수는 버전 번호가 아니다.
 const VERSION = /^(.*\S) \(([2-9]|[1-9]\d{1,2})\)$/s
 
-/** dir에서 아직 쓰지 않는 이름. 폴더도 쓰는 이름으로 본다. taken은 목록에 없어도 쓸 수 없는 이름이다. */
-export function nextVersionName(dir: string, name: string, taken: readonly string[] = []): string {
+/** existing에 없는 이름. name이 비어 있으면 그대로다. */
+export function nextVersionName(existing: Iterable<string>, name: string): string {
   // Windows처럼 대소문자를 구분하지 않는다.
-  const used = new Set([...readdirSync(dir), ...taken].map((n) => n.toLowerCase()))
+  const used = new Set([...existing].map((n) => n.toLowerCase()))
   if (!used.has(name.toLowerCase())) return name
 
   let { name: stem, ext } = parse(name)
@@ -71,8 +77,8 @@ const CAUSES: Record<string, string> = {
   ENOSPC: '디스크가 가득 찼습니다',
 }
 
-const codeOf = (error: unknown): string => String((error as NodeJS.ErrnoException).code)
-const cause = (error: unknown): string => CAUSES[codeOf(error)] ?? (error as Error).message
+const codeOf = (error: unknown): string => String((error as NodeJS.ErrnoException).code ?? '코드 없음')
+const cause = (error: unknown): string => CAUSES[codeOf(error)] ?? `알 수 없는 파일 오류입니다 [${codeOf(error)}]`
 
 async function hashOf(path: string): Promise<string> {
   const hash = createHash('sha256')
@@ -80,13 +86,29 @@ async function hashOf(path: string): Promise<string> {
   return hash.digest('hex')
 }
 
-/** 저장하기로 한 경로에 지금 있는 것. 문제가 있으면 확인해야 하는 이유다. */
-async function look(path: string, sha256: string): Promise<'absent' | 'same' | { problem: string }> {
+interface Look {
+  found: Found
+  problem: string
+}
+
+/** 경로에 지금 있는 것. 폴더의 목록에도 없을 때만 missing이다. 드라이브가 빠진 것을 저장하지 않은 것으로 보면 두 번 저장한다. */
+async function look(path: string, sha256: string): Promise<Look> {
   try {
-    return (await hashOf(path)) === sha256 ? 'same' : { problem: '내용이 다른 파일이 있습니다' }
+    const same = (await hashOf(path)) === sha256
+    return same ? { found: 'matched', problem: '' } : { found: 'differs', problem: '내용이 다른 파일이 있습니다' }
   } catch (error) {
-    if (['ENOENT', 'ENOTDIR'].includes(codeOf(error))) return 'absent'
-    return { problem: `파일을 확인할 수 없습니다. ${cause(error)}` }
+    if (!['ENOENT', 'ENOTDIR'].includes(codeOf(error))) {
+      return { found: 'unreachable', problem: `파일을 확인할 수 없습니다. ${cause(error)}` }
+    }
+  }
+  try {
+    const name = basename(path).toLowerCase()
+    const listed = (await readdir(dirname(path))).some((n) => n.toLowerCase() === name)
+    return listed
+      ? { found: 'unreachable', problem: '목록에는 있지만 파일을 열 수 없습니다' }
+      : { found: 'missing', problem: '파일이 없습니다' }
+  } catch (error) {
+    return { found: 'unreachable', problem: `폴더를 확인할 수 없습니다. ${cause(error)}` }
   }
 }
 
@@ -97,6 +119,19 @@ const isRunning = ({ db }: Ctx, stepId: string): boolean =>
   db
     .prepare(`SELECT 1 FROM steps s JOIN runs r ON r.id = s.run_id WHERE s.id = ? AND s.status = 'running' AND r.status = 'running'`)
     .get(stepId) !== undefined
+
+/** 끝나지 않은 다른 저장이 정해 둔 경로. 파일이 아직 없어도 곧 생기거나 이미 저장됐을 수 있다. */
+const reserved = ({ db }: Ctx, key: string): string[] =>
+  db.prepare(`SELECT planned_path FROM effects WHERE key <> ? AND state NOT IN ('done', 'failed')`).pluck().all(key) as string[]
+
+/** 링크를 푼 폴더 경로. 풀 수 없으면 적힌 경로다. */
+async function realFolder(dir: string): Promise<string> {
+  try {
+    return (await realpath(dir)).toLowerCase()
+  } catch {
+    return resolve(dir).toLowerCase()
+  }
+}
 
 /** 저장할 경로를 정해 planned로 적는다. writeTx 안에서 부른다. */
 function plan(ctx: Ctx, key: string, p: Publish, path: string): void {
@@ -119,6 +154,8 @@ function settle(ctx: Ctx, key: string, to: Exclude<EffectState, 'planned'>, more
   transition(ctx, 'effect', key, to, { reason: more.reason })
 }
 
+const needsLook = (path: string, problem: string): string => `저장 결과를 확인해야 합니다: ${path} (${problem})`
+
 /**
  * 승인된 사본을 지정 폴더에 한 번만 저장한다. 저장할 경로를 먼저 적으므로 도중에 꺼져도 그 경로를 보고 이어 간다.
  * 대상 폴더의 파일은 고치거나 지우지 않고, 폴더를 만들지도 않는다. 승인은 부르는 쪽이 확인한다.
@@ -126,58 +163,69 @@ function settle(ctx: Ctx, key: string, to: Exclude<EffectState, 'planned'>, more
 export async function publishFile(ctx: Ctx, p: Publish): Promise<PublishResult> {
   const key = effectKey(p)
   const done = (path: string): PublishResult => {
-    writeTx(ctx, () => settle(ctx, key, 'done', { path }))
+    writeTx(ctx, () => settle(ctx, key, 'done', { path, found: 'matched', foundAt: ctx.clock.now() }))
     return { state: 'done', path }
   }
-  const stop = (state: 'failed' | 'needs_check', reason: string): PublishResult => {
-    writeTx(ctx, () => settle(ctx, key, state, { reason }))
-    return { state, reason }
+  const failed = (reason: string): PublishResult => {
+    writeTx(ctx, () => settle(ctx, key, 'failed', { reason }))
+    return { state: 'failed', reason }
   }
-  const doubtful = (path: string, problem: string) => stop('needs_check', `저장 결과를 확인해야 합니다: ${path} (${problem})`)
+  const doubtful = (path: string, { found, problem }: Look): PublishResult => {
+    const reason = needsLook(path, problem)
+    writeTx(ctx, () => settle(ctx, key, 'needs_check', { path, found, foundAt: ctx.clock.now(), reason }))
+    return { state: 'needs_check', reason }
+  }
 
-  const row = find(ctx, key)
+  let row = find(ctx, key)
   if (row?.state === 'done') return { state: 'done', path: row.planned_path }
   if (row?.state === 'needs_check') {
     const { reason } = JSON.parse(row.result) as Outcome
     return { state: 'needs_check', reason: reason ?? `저장 결과를 확인해야 합니다: ${row.planned_path}` }
   }
-  if (row && !isKnownStatus('effect', row.state)) return doubtful(row.planned_path, '이 버전이 모르는 상태입니다')
+  if (row && !isKnownStatus('effect', row.state)) {
+    const { found } = await look(row.planned_path, p.sha256)
+    return doubtful(row.planned_path, { found, problem: '이 버전이 모르는 상태입니다' })
+  }
 
   // 계획만 남았으면 꺼지기 전에 복사했을 수 있다.
   const resumed = row?.state === 'planned' ? row.planned_path : undefined
   if (resumed !== undefined) {
     const now = await look(resumed, p.sha256)
-    if (now === 'same') return done(resumed)
-    if (now !== 'absent') return doubtful(resumed, now.problem)
+    if (now.found === 'matched') return done(resumed)
+    if (now.found !== 'missing') return doubtful(resumed, now)
   }
 
-  const refuse = (reason: string): PublishResult => (resumed === undefined ? { state: 'failed', reason } : stop('failed', reason))
   const source = await look(p.source, p.sha256)
-  if (source !== 'same') {
-    return refuse(`보관한 사본을 쓸 수 없습니다: ${p.source} (${source === 'absent' ? '파일이 없습니다' : source.problem})`)
+  if (source.found !== 'matched') {
+    const reason = `보관한 사본을 쓸 수 없습니다: ${p.source} (${source.problem})`
+    return resumed === undefined ? { state: 'failed', reason } : failed(reason)
   }
 
   const tried: string[] = []
   for (;;) {
-    const next = writeTx(ctx, (): { path: string } | { refused: string } => {
-      // 사본을 확인하는 사이에 취소됐을 수 있다. 여기서부터 복사를 시작할 때까지 await가 없다.
-      if (!isRunning(ctx, p.stepId)) return { refused: `진행 중인 단계가 아니라 저장하지 않았습니다: ${join(p.dir, p.name)}` }
-      if (resumed !== undefined) return { path: resumed }
-      let path: string
-      try {
-        path = join(p.dir, nextVersionName(p.dir, p.name, tried))
-      } catch (error) {
-        const reason = `저장할 폴더를 쓸 수 없습니다: ${p.dir} (${cause(error)})`
-        plan(ctx, key, p, join(p.dir, p.name))
-        settle(ctx, key, 'failed', { reason })
-        return { refused: reason }
+    // 느린 폴더가 DB를 막지 않게 트랜잭션 밖에서 읽는다. 그사이 생긴 이름은 COPYFILE_EXCL이 막는다.
+    const names = resumed === undefined ? await listFolder(ctx, key, p.dir) : undefined
+    const next = writeTx(ctx, (): { path: string } | { refused: string } | 'changed' => {
+      const now = find(ctx, key)
+      if (now?.state !== row?.state || now?.planned_path !== row?.planned_path) return 'changed'
+      // 읽는 사이에 취소됐을 수 있다. 여기서부터 복사를 시작할 때까지 await가 없다.
+      if (!isRunning(ctx, p.stepId)) {
+        const refused = `진행 중인 단계가 아니라 저장하지 않았습니다: ${join(p.dir, p.name)}`
+        if (now?.state === 'planned') settle(ctx, key, 'failed', { reason: refused })
+        return { refused }
       }
+      if (names === undefined) return { path: resumed! }
+      if (typeof names === 'string') {
+        plan(ctx, key, p, join(p.dir, p.name))
+        settle(ctx, key, 'failed', { reason: names })
+        return { refused: names }
+      }
+      const path = join(p.dir, nextVersionName([...names, ...tried], p.name))
       plan(ctx, key, p, path)
       return { path }
     })
-    if ('refused' in next) {
-      return find(ctx, key)?.state === 'planned' ? stop('failed', next.refused) : { state: 'failed', reason: next.refused }
-    }
+    if (next === 'changed') return publishFile(ctx, p)
+    if ('refused' in next) return { state: 'failed', reason: next.refused }
 
     const { path } = next
     let failure: unknown
@@ -188,39 +236,68 @@ export async function publishFile(ctx: Ctx, p: Publish): Promise<PublishResult> 
     }
     if (failure !== undefined && codeOf(failure) === 'EEXIST' && resumed === undefined) {
       // 계획한 뒤 다른 프로그램이 같은 이름을 만들었다. 이어받은 계획이면 우리 것일 수 있어 아래에서 확인한다.
-      tried.push(parse(path).base)
+      tried.push(basename(path))
+      row = find(ctx, key)
       continue
     }
 
     const now = await look(path, p.sha256)
-    if (now === 'same') return done(path)
-    if (now !== 'absent') return doubtful(path, now.problem)
+    if (now.found === 'matched') return done(path)
     // 복사했는데 없으면 누군가 옮겼을 수 있으므로 다시 저장하지 않는다.
-    if (failure === undefined || codeOf(failure) === 'EEXIST') return doubtful(path, '저장한 파일이 없습니다')
-    return stop('failed', `저장하지 못했습니다: ${path} (${cause(failure)})`)
+    if (now.found !== 'missing' || failure === undefined || codeOf(failure) === 'EEXIST') return doubtful(path, now)
+    return failed(`저장하지 못했습니다: ${path} (${cause(failure)})`)
   }
+}
+
+/** 폴더에서 쓸 수 없는 이름. 다른 저장이 정해 둔 이름도 넣는다. 읽을 수 없으면 이유다. */
+async function listFolder(ctx: Ctx, key: string, dir: string): Promise<string[] | string> {
+  let names: string[]
+  try {
+    names = await readdir(dir)
+  } catch (error) {
+    return `저장할 폴더를 쓸 수 없습니다: ${dir} (${cause(error)})`
+  }
+  const here = await realFolder(dir)
+  for (const path of reserved(ctx, key)) if ((await realFolder(dirname(path))) === here) names.push(basename(path))
+  return names
 }
 
 /** 끝난 실행에 남은 계획을 실제 파일에 맞춘다. 새로 복사하지 않는다. */
 export async function settleLeftover(ctx: Ctx, key: string): Promise<void> {
   const { planned_path: path, result } = find(ctx, key)!
-  const now = await look(path, (JSON.parse(result) as Outcome).sha256)
+  const { found, problem } = await look(path, (JSON.parse(result) as Outcome).sha256)
   writeTx(ctx, () => {
-    if (now === 'same') settle(ctx, key, 'done', { path })
-    else if (now === 'absent') settle(ctx, key, 'failed', { reason: `저장하기 전에 실행이 끝났습니다: ${path}` })
-    else settle(ctx, key, 'needs_check', { reason: `저장 결과를 확인해야 합니다: ${path} (${now.problem})` })
+    const seen = { path, found, foundAt: ctx.clock.now() }
+    if (found === 'matched') settle(ctx, key, 'done', seen)
+    else if (found === 'missing') settle(ctx, key, 'failed', { reason: `저장하기 전에 실행이 끝났습니다: ${path}` })
+    else settle(ctx, key, 'needs_check', { ...seen, reason: needsLook(path, problem) })
   })
 }
 
-/** 사용자가 단계를 확정한 대로 반영 기록을 맞춘다. 성공으로 확정할 수 없으면 이유를 돌려준다. writeTx 안에서 부른다. */
-export function confirmEffect(ctx: Ctx, key: string | undefined, outcome: 'succeeded' | 'failed'): string | undefined {
+/** 확정한 단계의 결과에 남기는 것. found는 지금이 아니라 foundAt에 본 것이고, not_checked면 본 적이 없다. */
+export interface Confirmed {
+  path: string
+  sha256: string
+  found: Found | 'not_checked'
+  foundAt?: number
+}
+
+/** 사용자가 단계를 확정한 대로 반영 기록을 맞춘다. 성공으로 확정할 수 없으면 이유다. writeTx 안에서 부른다. */
+export function confirmEffect(
+  ctx: Ctx,
+  key: string | undefined,
+  outcome: 'succeeded' | 'failed',
+): { problem: string } | { record?: Confirmed } {
   const row = key === undefined ? undefined : find(ctx, key)
-  if (!row || row.state === 'failed') return outcome === 'succeeded' ? '저장을 시도한 기록이 없거나 저장하지 못했습니다' : undefined
-  if (row.state === 'done') return undefined
+  if (!row || row.state === 'failed') {
+    return outcome === 'succeeded' ? { problem: '저장을 시도한 기록이 없거나 저장하지 못했습니다' } : {}
+  }
+  const { sha256, found = 'not_checked', foundAt } = JSON.parse(row.result) as Outcome
+  const record: Confirmed = { path: row.planned_path, sha256, found, foundAt }
+  if (row.state === 'done') return { record }
   const reason = '사용자가 확정'
   if (!isKnownStatus('effect', row.state)) transition(ctx, 'effect', key!, 'needs_check', { reason })
-  const more = { reason, confirmedBy: 'user' } as const
-  if (outcome === 'succeeded') settle(ctx, key!, 'done', { ...more, path: row.planned_path })
-  else settle(ctx, key!, 'failed', more)
-  return undefined
+  const seen = found === 'not_checked' ? {} : { found, foundAt }
+  settle(ctx, key!, outcome === 'succeeded' ? 'done' : 'failed', { path: row.planned_path, ...seen, reason, confirmedBy: 'user' })
+  return { record }
 }
