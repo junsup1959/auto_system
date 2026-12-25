@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { ROOT, run, setupHub } from './helpers.mjs'
@@ -45,6 +45,17 @@ async function buildFake(h) {
 
 const json = file => JSON.parse(readFileSync(file, 'utf8'))
 const skip = process.platform !== 'win32' && 'Windows 전용'
+
+test('-RunDir 없이 실행해도 스크립트 폴더를 찾는다', { skip }, async t => {
+  const { h } = await setup(t)
+  const copy = join(h.runDir, 'start-session.ps1')
+  copyFileSync(SCRIPT, copy)
+  const env = { ...process.env }
+  for (const k of STOP_VARS) delete env[k]
+  const r = await run('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', copy, '-DryRun', '-Workspace', join(h.runDir, 'w')], { env })
+  assert.doesNotMatch(r.stdout + r.stderr, /ParameterArgumentValidationError/)
+  assert.ok(r.stdout.includes(h.runDir) && r.stdout.includes('npm ci'), r.stdout)
+})
 
 test('DryRun은 설정을 만들고 명령을 출력하지만 실제 세션 파일은 건드리지 않는다', { skip }, async t => {
   const { h, workspace, start, session } = await setup(t)

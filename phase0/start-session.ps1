@@ -9,12 +9,14 @@ param(
     [switch]$InlineAgents,
     [switch]$DryRun,
     [ValidateRange(1, 65535)][int]$Port = 47800,
-    [string]$RunDir = (Join-Path $PSScriptRoot '.run'),
+    [string]$RunDir,
     [string]$ClaudePath
 )
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
+# 5.1은 -File로 실행하면 param 기본값 안에서 $PSScriptRoot가 비어 있다.
+if (-not $RunDir) { $RunDir = Join-Path $PSScriptRoot '.run' }
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Stop-WithMessage([string]$Message) {
