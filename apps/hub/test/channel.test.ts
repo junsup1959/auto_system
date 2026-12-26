@@ -235,6 +235,26 @@ describe('확인 메시지', () => {
     expect(channel.detail('w')).toBe('connected')
   })
 
+  test('채널 미등록인 동안 5분마다 같은 확인 메시지를 다시 보내, 다시 연결하지 않아도 풀린다', async () => {
+    const bridge = await joined()
+    const probe = await bridge.message('probe')
+    h.clock.advance(ACK_SEC * 1000)
+    await settled(bridge)
+    // 처음 보낸 때부터 5분이다.
+    h.clock.advance(300_000 - ACK_SEC * 1000 - 1)
+    await settled(bridge)
+    expect(bridge.kinds()).toEqual(['probe'])
+    for (let count = 2; count <= 3; count++) {
+      h.clock.advance(count === 2 ? 1 : 300_000)
+      await settled(bridge)
+      await settled(bridge)
+      expect(bridge.messages).toEqual(Array(count).fill(probe))
+    }
+    expect([channel.detail('w'), h.events('sessions.channel_missing').length, states()]).toEqual(['no_channel', 1, ['checking', 'no_channel']])
+    await bridge.ack(probe)
+    expect(channel.detail('w')).toBe('connected')
+  })
+
   test('같은 bridge가 다시 연결하면 확인을 되풀이하지 않는다. Hub를 다시 켜도 같다', async () => {
     await leave(await ready())
     expect(channel.sessionKey('w')).toBeUndefined()
@@ -370,6 +390,19 @@ describe('연결의 수명', () => {
     await settled(again)
     // 세션을 새로 연 것이 아니다.
     expect(again.kinds()).toEqual([])
+  })
+
+  test('상대가 닫기를 보냈으면 소켓이 아직 남아 있어도 지시를 보내지 않는다', async () => {
+    const bridge = await ready()
+    // 읽지 않으므로 Hub의 닫기에 답하지 않는다.
+    bridge.ws.pause()
+    bridge.ws.close()
+    await until('닫는 중', () => channel.detail('w') === 'offline', 5000)
+    expect([channel.openCount(), channel.status('w')]).toEqual([1, 'offline'])
+    await expect(channel.send('w', { messageId: 'x', kind: 'note', body: 'b' })).rejects.toThrow('연결되어 있지')
+    await startRun()
+    expect(h.run()).toBe('waiting_session')
+    expect(h.db.prepare("SELECT COUNT(*) FROM messages WHERE kind = 'instruction'").pluck().get()).toBe(0)
   })
 
   test('hello를 보내지 않는 연결은 닫는다', async () => {
@@ -640,14 +673,37 @@ describe('세션의 시작과 끝', () => {
     await bridge.message('continue')
   })
 
-  test('확인을 기다리는 동안 /clear를 해도 같은 bridge의 ack면 연결된다', async () => {
+  test.each(['clear', 'resume'])('ack하기 전에 세션이 바뀌면(%s) 새 세션에 같은 확인 메시지를 다시 보내고 기한을 다시 센다', async (source) => {
     const bridge = await joined()
     const probe = await bridge.message('probe')
+    h.clock.advance(ACK_SEC * 1000 - 1)
     channel.sessionEnded('w', 's1')
-    channel.sessionStarted('w', 's2', 'clear')
+    channel.sessionStarted('w', 's2', source)
     expect(channel.detail('w')).toBe('checking')
-    await bridge.ack(probe)
+    await until('두 번째 확인 메시지', () => bridge.kinds().length === 2, 5000)
+    expect(bridge.messages[1]).toEqual(probe)
+    expect(probes()).toEqual([{ id: probe.meta.message_id, state: 'sent', session_key: 'i1:s2' }])
+    h.clock.advance(ACK_SEC * 1000 - 1)
+    await settled(bridge)
+    expect(channel.detail('w')).toBe('checking')
+    await bridge.ack(bridge.messages[1]!)
     expect([channel.detail('w'), channel.sessionKey('w')]).toEqual(['connected', 'i1:s2'])
+    // 확인을 마친 뒤의 /clear에는 보내지 않는다.
+    channel.sessionStarted('w', 's3', source)
+    await settled(bridge)
+    expect(bridge.kinds()).toEqual(['probe', 'probe'])
+  })
+
+  test('채널 미등록인 동안 /clear를 해도 새 세션에 다시 묻고, 알림은 되풀이하지 않는다', async () => {
+    const bridge = await joined()
+    await bridge.message('probe')
+    h.clock.advance(ACK_SEC * 1000)
+    await settled(bridge)
+    channel.sessionStarted('w', 's2', 'clear')
+    await until('두 번째 확인 메시지', () => bridge.kinds().length === 2, 5000)
+    expect([channel.detail('w'), h.events('sessions.channel_missing').length]).toEqual(['no_channel', 1])
+    await bridge.ack(bridge.messages[1]!)
+    expect(channel.detail('w')).toBe('connected')
   })
 
   test('끝났다고 알린 세션이 계속 답하면 다시 연결된 것으로 본다', async () => {
@@ -655,11 +711,23 @@ describe('세션의 시작과 끝', () => {
     channel.sessionEnded('w', 's1')
     expect(channel.detail('w')).toBe('offline')
     await expect(channel.send('w', { messageId: 'x', kind: 'note', body: 'b' })).rejects.toThrow()
-    ping()
+    // 다음 10초를 기다리지 않고 바로 묻는다.
     await until('다시 연결', () => channel.detail('w') === 'connected', 5000)
     channel.sessionEnded('w', 's1')
     await bridge.call('ack', { message_id: '없음' })
     expect(channel.detail('w')).toBe('connected')
+  })
+
+  test('새로 연 세션의 시작은 hello보다 먼저 와도 앞 bridge의 세션을 바꾸지 않고, hello가 바꾼다', async () => {
+    await leave(await ready())
+    channel.sessionStarted('w', 's9', 'startup')
+    expect(row()).toMatchObject({ session_id: 's1', instance_id: 'i1' })
+    // 그 창이 붙지 못하고 앞의 bridge가 돌아왔다.
+    await leave(await joined())
+    expect(row().session_id).toBe('s1')
+    channel.sessionStarted('w', 's9', 'startup')
+    await ready('i2', 's9')
+    expect([row().session_id, channel.sessionKey('w')]).toEqual(['s9', 'i2:s9'])
   })
 
   test('연결보다 먼저 온 시작도 저장하고, 모르는 업무의 것은 버린다', async () => {

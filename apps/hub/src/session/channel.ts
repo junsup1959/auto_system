@@ -19,6 +19,8 @@ const PING_MS = 10_000
 const MAX_MISSED = 2
 /** SessionTransport의 5초보다 짧게 둔다. */
 const SEND_MS = 4000
+/** 채널 미등록인 동안 확인 메시지를 다시 보내는 간격. 확인을 받은 턴이 끊겼거나 창의 물음에 뒤늦게 답했을 수 있다. (자체 결정) */
+const REPROBE_MS = 5 * 60_000
 /** last_seen_at을 쓰는 가장 짧은 간격 */
 const SEEN_MS = 10_000
 /** 업무마다 기억하는 답의 수와 답 하나, 요청 id의 글자 수. 업무 하나에 2 MB쯤이 상한이다. bridge는 요청을 60초까지만 다시 보낸다. */
@@ -54,10 +56,10 @@ interface Conn {
     instanceId: string
     sessionId: string
     state: Exclude<SessionState, 'offline'>
-    /** ack를 기다리는 확인 메시지 */
+    /** ack를 기다리는 확인 메시지. sentAt은 마지막으로 보낸 때다. */
     probe?: { id: string; sentAt: number }
-    /** SessionEnd가 왔다. 곧 끊기거나 새 세션이 시작된다. pinged면 그 뒤에 ping을 보냈다. */
-    ended?: { pinged: boolean }
+    /** SessionEnd가 왔다. 곧 끊기거나 새 세션이 시작된다. */
+    ended?: boolean
   }
 }
 
@@ -136,8 +138,10 @@ export class ChannelTransport implements SessionTransport {
   }
 
   detail(workId: string): SessionState {
-    const session = this.links.get(workId)?.session
-    return !session || session.ended ? 'offline' : session.state
+    const conn = this.links.get(workId)
+    // 닫는 중인 소켓은 상대가 멈춰 있으면 2초쯤 남는다. 그동안 보낸 것은 나가지 않는다.
+    if (!conn?.session || conn.session.ended || conn.ws.readyState !== WebSocket.OPEN) return 'offline'
+    return conn.session.state
   }
 
   /** 상태와 관계없이 열려 있는 연결의 수 */
@@ -149,14 +153,14 @@ export class ChannelTransport implements SessionTransport {
 
   /** allowed는 연결할 때 확인한 토큰이 아직 이 업무의 것인지 답한다. 메시지마다 묻는다. */
   attach(workId: string, socket: WebSocket, allowed: () => boolean = () => true): void {
+    // 너무 큰 메시지(1009)나 끊긴 연결이다. ws가 연결을 닫는다. 받는 곳이 없으면 Hub가 꺼지므로 먼저 건다.
+    socket.on('error', () => {})
     if (this.isClosed) return socket.close(1001)
     const conn: Conn = { workId, ws: socket, allowed, open: true, missed: 0, waited: 0 }
     this.conns.add(conn)
     socket.on('message', (data, isBinary) => this.guard(conn, () => this.receive(conn, isBinary ? undefined : String(data))))
     socket.on('pong', () => this.guard(conn, () => this.ponged(conn)))
     socket.on('close', () => this.drop(conn))
-    // 너무 큰 메시지(1009)나 끊긴 연결이다. ws가 연결을 닫는다.
-    socket.on('error', () => {})
   }
 
   /** 커밋한 뒤에 부른다. 토큰이 통하지 않게 된 연결을 곧 닫는다. */
@@ -221,22 +225,21 @@ export class ChannelTransport implements SessionTransport {
         if (conn.missed >= MAX_MISSED) return this.drop(conn, 'cut')
         if (!conn.session && ++conn.waited >= MAX_MISSED) return this.drop(conn, SESSION_CLOSE.noHello)
         conn.missed++
-        if (conn.session?.ended) conn.session.ended.pinged = true
         conn.ws.ping()
-        this.expireProbe(conn)
+        this.checkProbe(conn)
       })
     }
   }
 
   private ponged(conn: Conn): void {
     conn.missed = 0
-    if (conn.session?.ended?.pinged) this.alive(conn)
+    this.alive(conn)
   }
 
   /** SessionEnd 뒤에도 답한다. 끝난 것은 같은 id를 쓴 다른 창이거나, 새 세션의 시작을 놓친 것이다. */
   private alive(conn: Conn): void {
     if (!conn.session?.ended) return
-    conn.session.ended = undefined
+    conn.session.ended = false
     this.settle(conn.workId)
   }
 
@@ -298,17 +301,40 @@ export class ChannelTransport implements SessionTransport {
     conn.session = session
     this.links.set(workId, conn)
     if (other) this.drop(other, SESSION_CLOSE.replaced)
-    if (session.probe) {
-      // 보내지 못하면 연결도 끊긴다. 같은 bridge가 다시 연결하면 다시 보낸다.
-      this.post(conn, { type: 'message', content: PROBE, meta: { message_id: session.probe.id, kind: 'probe' } }).catch(() => {})
-    }
+    this.postProbe(conn)
     this.announce(workId)
   }
 
-  private expireProbe({ workId, session }: Conn): void {
-    if (session?.state !== 'checking' || !session.probe) return
+  private postProbe(conn: Conn): void {
+    const probe = conn.session?.probe
+    if (!probe) return
+    // 보내지 못하면 연결도 끊긴다. 같은 bridge가 다시 연결하면 다시 보낸다.
+    this.post(conn, { type: 'message', content: PROBE, meta: { message_id: probe.id, kind: 'probe' } }).catch(() => {})
+  }
+
+  /** 앞서 보낸 확인을 세션이 보지 못했을 수 있어 같은 메시지를 지금 세션에 다시 보낸다. 기한도 지금부터 센다. */
+  private repeatProbe(conn: Conn): void {
+    const { workId, session } = conn
+    if (!session?.probe) return
+    const now = this.ctx.clock.now()
+    const { id } = session.probe
+    writeTx(this.ctx, () => {
+      this.ctx.db.prepare('UPDATE messages SET sent_at = ?, session_key = ? WHERE id = ?').run(now, this.sessionKey(workId), id)
+    })
+    session.probe.sentAt = now
+    this.postProbe(conn)
+  }
+
+  /** 기한이 지난 확인은 채널 미등록으로 알리고, 그 뒤에도 가끔 다시 묻는다. */
+  private checkProbe(conn: Conn): void {
+    const { workId, session, ws } = conn
+    if (!session?.probe || ws.readyState !== WebSocket.OPEN) return
     const { id, sentAt } = session.probe
     const now = this.ctx.clock.now()
+    if (session.state === 'no_channel') {
+      if (!session.ended && now - sentAt >= REPROBE_MS) this.repeatProbe(conn)
+      return
+    }
     if (now - sentAt < this.opts.ackTimeoutSec * 1000) return
     writeTx(this.ctx, () => {
       transition(this.ctx, 'message', id, 'unconfirmed', { reason: `${this.opts.ackTimeoutSec}초 안에 ack가 없습니다` })
@@ -402,9 +428,10 @@ export class ChannelTransport implements SessionTransport {
   /** source는 SessionStart의 startup, resume, clear, compact다. */
   sessionStarted(workId: string, sessionId: string, source: string): void {
     const { db } = this.ctx
-    const session = this.links.get(workId)?.session
-    // 연결된 bridge의 세션은 /clear나 /resume으로만 바뀐다. startup은 곧 거절될 다른 창의 것이다. 맡게 되면 hello가 알린다.
-    if (session && source === 'startup' && session.sessionId !== sessionId) return
+    const conn = this.links.get(workId)
+    const row = this.row(workId)
+    // bridge의 세션은 /clear나 /resume으로만 바뀐다. startup은 다른 창의 것이고, 그 창이 업무를 맡으면 뒤에 오는 hello가 알린다.
+    if (source === 'startup' && row?.instance_id && row.session_id !== sessionId) return
     if (db.prepare('SELECT 1 FROM works WHERE id = ?').get(workId) === undefined) return
     writeTx(this.ctx, () => {
       db.prepare(
@@ -413,17 +440,22 @@ export class ChannelTransport implements SessionTransport {
       ).run(workId, sessionId)
     })
     this.seen(workId)
-    if (!session) return
-    session.sessionId = sessionId
-    session.ended = undefined
+    if (!conn?.session) return
+    const changed = conn.session.sessionId !== sessionId
+    conn.session.sessionId = sessionId
+    conn.session.ended = false
+    // 앞 세션이 받은 확인은 새 세션의 대화에 없다.
+    if (changed) this.repeatProbe(conn)
     this.settle(workId)
   }
 
   /** 지금 세션의 끝이면 연결이 끊기거나 새 세션이 시작될 때까지 보내지 않는다. */
   sessionEnded(workId: string, sessionId: string): void {
-    const session = this.links.get(workId)?.session
-    if (!session || session.sessionId !== sessionId) return
-    session.ended = { pinged: false }
+    const conn = this.links.get(workId)
+    if (conn?.session?.sessionId !== sessionId) return
+    conn.session.ended = true
+    // 같은 id를 쓴 다른 창의 끝이면 곧 답이 와서 풀린다.
+    conn.ws.ping()
     this.settle(workId)
   }
 
