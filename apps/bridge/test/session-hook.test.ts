@@ -41,13 +41,17 @@ async function listen(status?: number): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 }
 
-/** 바쁜 PC처럼 스크립트가 2.5초 늦게 시작하고, 끝날 때 프로세스가 산 시간(ms)을 적는다. */
-const SLOW_START = `data:text/javascript,${encodeURIComponent(`import { writeSync } from 'node:fs'
-Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2500)
-process.on('exit', () => writeSync(2, 'lived ' + performance.now()))`)}`
+/** Node가 뜨는 데 걸린 시간을 정한다. 실제 시간을 쓰면 PC가 바쁠 때 결과가 달라진다. */
+const startedAfter = (ms: number, more = ''): string[] =>
+  ['--import', `data:text/javascript,${encodeURIComponent(`performance.now = () => ${ms}\n${more}`)}`]
+/** 늦게 뜬 것으로 하고, 스크립트가 정한 기한(ms)을 stderr에 적는다. */
+const SLOW_MS = 2500
+const SLOW_START = startedAfter(SLOW_MS, `import { writeSync } from 'node:fs'
+const real = setTimeout
+globalThis.setTimeout = (work, ms) => { writeSync(2, 'limit ' + ms); return real(work, ms) }`)
 
 /** endInput이 false면 stdin을 닫지 않는다. */
-async function run(args: string[], { token = TOKEN, windowId = 'v1', endInput = true, node = [] }: { token?: string; windowId?: string; endInput?: boolean; node?: string[] } = {}) {
+async function run(args: string[], { token = TOKEN, windowId = 'v1', endInput = true, node = startedAfter(0) }: { token?: string; windowId?: string; endInput?: boolean; node?: string[] } = {}) {
   const child = spawn(process.execPath, [...node, HOOK, ...args], { env: { ...process.env, HUB_HOOK_TOKEN: token, HUB_WINDOW_ID: windowId }, windowsHide: true })
   let [stdout, stderr] = ['', '']
   child.stdout.on('data', (text) => (stdout += text))
@@ -78,9 +82,9 @@ test('Hub가 없거나 거절하거나 답하지 않아도, 늦게 떴어도 5�
   await run(['SessionStart', url, dir])
   expect(log()).toContain('ECONNREFUSED')
   const silent = await listen()
-  const slow = { node: ['--import', SLOW_START] }
+  const slow = { node: SLOW_START }
   const said = await Promise.all([run(['SessionEnd', silent, dir], slow), run(['SessionStart', url, dir], { ...slow, endInput: false })])
-  for (const text of said) expect(Number(/lived (.+)/.exec(text)?.[1])).toBeLessThan(5000)
+  for (const text of said) expect(SLOW_MS + Number(/limit (\d+)/.exec(text)?.[1])).toBeLessThan(5000)
   expect(log().match(/timeout/g)).toHaveLength(2)
   expect(log()).not.toMatch(new RegExp(`${TOKEN}|비밀|답의 내용`))
 }, 20_000)
