@@ -17,11 +17,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 1. 엔진, 수동 실행. Supervisor, Runner, Caddy, lease, 추가 전용 마이그레이션도 이때 만든다.
 2. 개발 업무(bare 저장소, 병합)
 3. 자동 실행(트리거, 자동화 수준)
-4. 휴대폰 웹, Discord
+4. 휴대폰 웹, 알림(웹 화면, 웹훅)
 5. 자기 수정, 무중단 배포
 6. 업무 간 협업
 7. 업무 설계, 안정화
-8. 파트장 Discord 봇
+
+추가 개발 영역(선택): Discord와 카카오톡 봇. 사용자가 요청할 때만 만든다.
 
 4단계까지는 직접 배포하고, 5단계부터는 시스템 안의 '시스템 개선' 업무로 옮긴다. 확인 창처럼 사용자가 PC에서 해야 하는 일은 멈추고 요청한다.
 
@@ -54,7 +55,7 @@ TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). �
 프로세스는 서로 수명이 다르게 나뉜다(3장, 16장).
 
 - **Supervisor** (`apps/supervisor`, `hubctl` 포함): Caddy, Hub, Runner의 시작과 감시, Hub 버전 전환과 되돌리기. 자동 배포 대상이 아니다.
-- **Hub** (`apps/hub`): API, 트리거, 실행 엔진, 승인, 외부 반영, Discord, SQLite. 버전을 바꿔 끼울 수 있어야 한다.
+- **Hub** (`apps/hub`): API, 트리거, 실행 엔진, 승인, 외부 반영, 알림, SQLite. 버전을 바꿔 끼울 수 있어야 한다.
 - **Runner** (`apps/runner`): 스크립트와 테스트 프로세스. Hub가 죽거나 바뀌어도 작업이 유지된다.
 - **Claude 세션**: 업무 1개 = 세션 1개. 사용자가 PC에서 띄우며, **bridge** (`apps/bridge`, stdio MCP + Channels)가 Hub로 WebSocket을 맺는다. 작업을 직접 할지 `work-*` 서브에이전트에 맡길지는 세션이 정한다.
 - `packages/protocol`: 위 프로세스들과 웹이 공유하는 zod 스키마와 타입.
