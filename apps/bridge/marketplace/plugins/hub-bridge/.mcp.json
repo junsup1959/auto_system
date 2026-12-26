@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "bridge": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/boot.mjs"],
+      "alwaysLoad": true,
+      "env": {
+        "HUB_BRIDGE_ENTRY": "${HUB_BRIDGE_ENTRY}",
+        "HUB_URL": "${HUB_URL}",
+        "HUB_SESSION_ID": "${HUB_SESSION_ID}",
+        "HUB_WINDOW_ID": "${HUB_WINDOW_ID}",
+        "HUB_HOOK_TOKEN": "${HUB_HOOK_TOKEN}",
+        "WORK_ID": "${WORK_ID}",
+        "WORK_TOKEN_FILE": "${WORK_TOKEN_FILE}"
+      }
+    }
+  }
+}

@@ -1,7 +1,8 @@
-import type { ApprovalState, EffectState, MessageState, RunStatus, StepStatus, WorkStatus } from '@hub/protocol'
+import type { ApprovalState, EffectState, MessageState, RunStatus, SessionState, StepStatus, WorkStatus } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, inWriteTx } from '../db/lease.ts'
 import { Refused } from '../errors.ts'
+import { deliveredInstruction, queueCancel } from './queue.ts'
 
 export class ForbiddenTransition extends Refused {
   constructor(kind: string, id: string, from: string, to: string) {
@@ -17,6 +18,8 @@ interface Statuses {
   message: MessageState
   approval: ApprovalState
   effect: EffectState
+  /** id는 업무 id다. */
+  session: SessionState
 }
 type Kind = keyof Statuses
 
@@ -77,6 +80,13 @@ const TABLE: { [K in Kind]: Record<Statuses[K], readonly Statuses[K][]> } = {
     needs_check: ['done', 'failed'],
     done: [],
   },
+  session: {
+    offline: ['checking', 'no_channel', 'connected'],
+    checking: ['no_channel', 'connected', 'offline'],
+    // 앞의 연결이 닫히는 중에 새 세션이 붙으면 offline을 거치지 않는다.
+    no_channel: ['checking', 'connected', 'offline'],
+    connected: ['checking', 'offline'],
+  },
 }
 
 const SELECT: Record<Kind, string> = {
@@ -86,6 +96,7 @@ const SELECT: Record<Kind, string> = {
   message: 'SELECT state AS status, work_id, run_id FROM messages WHERE id = ?',
   approval: 'SELECT state AS status, work_id, run_id FROM approvals WHERE id = ?',
   effect: 'SELECT e.state AS status, r.work_id, e.run_id FROM effects e JOIN runs r ON r.id = e.run_id WHERE e.key = ?',
+  session: 'SELECT status, work_id, NULL AS run_id FROM sessions WHERE work_id = ?',
 }
 
 interface Row {
@@ -105,6 +116,8 @@ export const isEnded = (status: string): boolean => (ENDED as readonly string[])
 function isAllowed(kind: Kind, row: Row, to: string): boolean {
   const table: Record<string, readonly string[]> = TABLE[kind]
   // 새 버전이 쓴 모르는 상태(16.4). 실행, 단계, 외부 반영만 사용자 확인으로 넘긴다.
+  // 세션의 상태는 지금 연결을 적은 것이라 덮어쓴다.
+  if (kind === 'session' && !Object.hasOwn(table, row.status)) return Object.hasOwn(table, to)
   if (!Object.hasOwn(table, row.status)) return (kind === 'run' || kind === 'step' || kind === 'effect') && to === 'needs_check'
   if (kind === 'work' && row.status === 'trashed' && to !== row.trashed_from) return false
   return table[row.status]!.includes(to)
@@ -115,7 +128,12 @@ export function isKnownStatus(kind: Kind, status: string): boolean {
   return Object.hasOwn(TABLE[kind], status)
 }
 
-/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 실패나 취소로 끝나면 끝나지 않은 단계와 메시지를 취소한다. 기다리던 승인은 그때와 needs_check가 될 때 무효로 한다. */
+/**
+ * 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 바뀌면 딸린 것도 함께 바꾼다.
+ * - 실패나 취소로 끝나면 끝나지 않은 단계와 메시지를 취소한다. 취소면 일하던 세션에 알릴 메시지를 넣는다.
+ * - 성공으로 끝나면 보내지 않은 메모, 답, 묻기를 취소한다. 사용자의 메모는 engine.ts가 그 전에 다음 실행으로 넘긴다.
+ * - 실패, 취소, needs_check가 되면 기다리던 승인을 무효로 한다. 도구 승인은 두고, 업무를 보관하거나 버릴 때 무효로 한다.
+ */
 export function transition(
   ctx: Ctx,
   kind: Kind,
@@ -147,6 +165,8 @@ export function transition(
       db.prepare('UPDATE approvals SET state = ? WHERE id = ?').run(to, id)
     } else if (kind === 'effect') {
       db.prepare('UPDATE effects SET state = ?, updated_at = ? WHERE key = ?').run(to, now, id)
+    } else if (kind === 'session') {
+      db.prepare('UPDATE sessions SET status = ? WHERE work_id = ?').run(to, id)
     } else {
       db.prepare('UPDATE messages SET state = ? WHERE id = ?').run(to, id)
       if (to === 'sent') db.prepare('UPDATE messages SET sent_at = ? WHERE id = ?').run(now, id)
@@ -163,6 +183,11 @@ export function transition(
       now,
     )
 
+    if (kind === 'work' && (to === 'archived' || to === 'trashed')) {
+      // 세션의 토큰이 폐기되어 판정을 전할 수 없다.
+      const asked = db.prepare(`SELECT id FROM approvals WHERE work_id = ? AND kind = 'tool' AND state = 'pending' ORDER BY rowid`).pluck().all(id)
+      for (const approval of asked as string[]) transition(ctx, 'approval', approval, 'invalidated', { reason: '업무를 더 하지 않습니다' })
+    }
     if (kind !== 'run') return
     const ended = `실행이 끝났습니다 (${to})`
     if (to === 'failed' || to === 'cancelled') {
@@ -176,15 +201,30 @@ export function transition(
         transition(ctx, 'step', step.id, 'cancelled', { reason })
       }
       const open = db
-        .prepare(`SELECT id FROM messages WHERE run_id = ? AND state IN ('queued', 'sent', 'unconfirmed', 'acked') ORDER BY rowid`)
+        .prepare(
+          `SELECT id, kind = 'note' AND state = 'queued' AS unsentNote FROM messages
+           WHERE run_id = ? AND kind <> 'cancel' AND state IN ('queued', 'sent', 'unconfirmed', 'acked') ORDER BY rowid`,
+        )
+        .all(id) as { id: string; unsentNote: number }[]
+      for (const { id: message, unsentNote } of open) {
+        transition(ctx, 'message', message, 'cancelled', { reason: unsentNote ? `${ended}. 세션에 전하지 못했습니다` : ended })
+      }
+      // 끝나지 않았던 단계의 일을 세션이 아직 하고 있을 수 있다.
+      const instructed = steps.find((step) => deliveredInstruction(ctx, step.id))
+      if (to === 'cancelled' && instructed) queueCancel(ctx, { workId: row.work_id, runId: id, stepId: instructed.id })
+    } else if (to === 'succeeded') {
+      // 보내지 않은 메모와 답은 받을 일이 없어졌다.
+      const unsent = db
+        .prepare(`SELECT id FROM messages WHERE run_id = ? AND state = 'queued' AND kind IN ('note', 'answer', 'nudge') ORDER BY rowid`)
         .pluck()
         .all(id) as string[]
-      for (const message of open) transition(ctx, 'message', message, 'cancelled', { reason: ended })
+      for (const message of unsent) transition(ctx, 'message', message, 'cancelled', { reason: ended })
     }
     // 상태를 알 수 없는 동안에는 승인할 수 없다.
     if (to === 'failed' || to === 'cancelled' || to === 'needs_check') {
       const reason = to === 'needs_check' ? '실행을 확인해야 합니다' : ended
-      const pending = db.prepare(`SELECT id FROM approvals WHERE run_id = ? AND state = 'pending' ORDER BY rowid`).pluck().all(id)
+      // 도구 승인의 확인 창은 실행이 끝나도 터미널에 떠 있다. 사용자가 거절해 세션을 풀 수 있게 둔다.
+      const pending = db.prepare(`SELECT id FROM approvals WHERE run_id = ? AND kind <> 'tool' AND state = 'pending' ORDER BY rowid`).pluck().all(id)
       for (const approval of pending as string[]) transition(ctx, 'approval', approval, 'invalidated', { reason })
     }
   })()

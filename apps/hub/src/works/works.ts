@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -8,11 +8,13 @@ import {
   activationProblems, isInsidePath, jobIdSchema, MAX_ID, parseDefinition, type Problem, type Project, renameDefinition,
   usesGitWorkspace, type Validation, waitsFor, type Work, type WorkDefinition, type WorkStatus,
 } from '@hub/protocol'
-import { type ArtifactStore, resolveInside } from '../artifacts/store.ts'
+import { type ArtifactStore, assertNotLink, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { ENDED_SQL, transition } from '../engine/transition.ts'
 import { NotFound, Refused } from '../errors.ts'
+import { renameWaiting } from '../locked.ts'
+import type { WorkTokens } from '../session/tokens.ts'
 import { commitAll } from './git.ts'
 
 export interface WorkFiles {
@@ -147,19 +149,15 @@ function runProblems({ def, files }: Pick<Content, 'def' | 'files'>): Problem[] 
   return problems
 }
 
-function assertNotLink(path: string): void {
-  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new Refused(`링크인 폴더에는 저장할 수 없습니다: ${path}`)
-  }
-}
-
 type Commit = typeof commitAll
 
 /** 영구 삭제하지 않은 업무의 요약 */
 const SUMMARY = `SELECT id, project_id AS projectId, type, lifetime, name, status, priority, current_version AS version,
   restart_required AS restartRequired, automation_level AS automationLevel, data_policy AS dataPolicy, trashed_at AS trashedAt
   FROM works WHERE purged_at IS NULL`
-const toWork = (row: Omit<Work, 'restartRequired'> & { restartRequired: number }): Work => ({
+/** 세션의 상태는 연결을 아는 API가 붙인다. */
+export type Summary = Omit<Work, 'session'>
+const toWork = (row: Omit<Summary, 'restartRequired'> & { restartRequired: number }): Summary => ({
   ...row,
   restartRequired: row.restartRequired !== 0,
 })
@@ -186,6 +184,7 @@ export class Works {
   private readonly ctx: Ctx
   private readonly dirs: WorkDirs
   private readonly artifacts: ArtifactStore
+  private readonly tokens: WorkTokens
   private readonly commitStep: Commit
   /** works/ 폴더를 만지는 일의 줄. 한 번에 하나만 한다. 거부되지 않는다. */
   private tail: Promise<void> = Promise.resolve()
@@ -198,6 +197,7 @@ export class Works {
     ctx: Ctx,
     dirs: WorkDirs,
     artifacts: ArtifactStore,
+    tokens: WorkTokens,
     commit: Commit = commitAll,
   ) {
     this.ctx = ctx
@@ -205,6 +205,7 @@ export class Works {
       works: resolve(dirs.works), versions: resolve(dirs.versions), workspaces: resolve(dirs.workspaces), jobs: resolve(dirs.jobs),
     }
     this.artifacts = artifacts
+    this.tokens = tokens
     this.commitStep = commit
   }
 
@@ -221,12 +222,12 @@ export class Works {
   }
 
   /** 휴지통의 것을 포함한 업무 목록 */
-  list(): Work[] {
+  list(): Summary[] {
     return (this.ctx.db.prepare(`${SUMMARY} ORDER BY priority DESC, id`).all() as Parameters<typeof toWork>[0][]).map(toWork)
   }
 
   /** 없거나 영구 삭제했으면 NotFound */
-  summary(workId: string): Work {
+  summary(workId: string): Summary {
     this.work(workId)
     return toWork(this.ctx.db.prepare(`${SUMMARY} AND id = ?`).get(workId) as Parameters<typeof toWork>[0])
   }
@@ -412,7 +413,7 @@ export class Works {
 
   activate(workId: string): Problem[] {
     const problems = this.problems(workId)
-    if (problems.length === 0) writeTx(this.ctx, () => transition(this.ctx, 'work', workId, 'active'))
+    if (problems.length === 0) this.tokens.during(workId, () => transition(this.ctx, 'work', workId, 'active'))
     return problems
   }
 
@@ -423,8 +424,8 @@ export class Works {
       if (problems.length > 0) throw new InvalidDefinition(problems)
       return
     }
-    const { db, clock } = this.ctx
-    writeTx(this.ctx, () => {
+    const { db } = this.ctx
+    const write = () => {
       if (to === 'archived') {
         // 모르는 상태도 진행 중으로 본다.
         const open = db
@@ -437,10 +438,10 @@ export class Works {
         if (waiting.length > 0) throw new Refused(`이 업무를 기다리는 업무가 있어 삭제할 수 없습니다: ${waiting.join(', ')}`)
       }
       transition(this.ctx, 'work', workId, to)
-      if (to === 'trashed') {
-        db.prepare('UPDATE work_tokens SET revoked_at = ? WHERE work_id = ? AND revoked_at IS NULL').run(clock.now(), workId)
-      }
-    })
+    }
+    // 토큰을 그대로 두는 일시정지는 토큰 파일 때문에 거절되면 안 된다.
+    if (to === 'paused') writeTx(this.ctx, write)
+    else this.tokens.during(workId, write)
   }
 
   /** 휴지통의 업무는 지우기 전 상태로, 보관한 업무는 검사를 거쳐 활성으로 되돌린다. */
@@ -527,6 +528,12 @@ export class Works {
         db.prepare('UPDATE works SET purged_at = ? WHERE id = ?').run(clock.now(), workId)
         db.prepare(`UPDATE work_versions SET definition = '' WHERE work_id = ?`).run(workId)
         db.prepare(`UPDATE messages SET body = '' WHERE work_id = ?`).run(workId)
+        // 질문과 답은 대화이고 도구 승인에는 명령이 있다. 누가 언제 정했는지는 남긴다.
+        db.prepare(`UPDATE approvals SET payload = NULL, reason = NULL WHERE work_id = ? AND kind IN ('decision', 'tool')`).run(workId)
+        db.prepare('DELETE FROM work_tokens WHERE work_id = ?').run(workId)
+        // 사용량은 내용이 없는 숫자라 남긴다.
+        db.prepare('DELETE FROM tool_calls WHERE work_id = ?').run(workId)
+        db.prepare('DELETE FROM subagent_runs WHERE work_id = ?').run(workId)
         db.prepare('UPDATE runs SET request = NULL WHERE work_id = ?').run(workId)
         db.prepare('UPDATE steps SET result = NULL, feedback = NULL WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)').run(workId)
         db.prepare(`UPDATE artifacts SET path = '' WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)`).run(workId)
@@ -555,6 +562,7 @@ export class Works {
     await this.inTurn(() => removeDir(join(this.dirs.works, workId)))
     this.publish(workId, `work: ${workId} 삭제`)
     await removeDir(join(this.dirs.workspaces, workId))
+    await removeDir(this.tokens.folder(workId))
     for (const { id } of jobs) {
       const path = join(this.dirs.jobs, id)
       await attempt(path, () => {
@@ -647,12 +655,13 @@ export class Works {
     assertNotLink(parent)
     try {
       writeFolder(temp, content)
-      writeTx(this.ctx, () => {
+      // agent 단계가 생겼을 수 있다.
+      this.tokens.during(workId, () => {
         verify()
         assertNotLink(parent)
         const final = join(parent, String(version))
         rmSync(final, { recursive: true, force: true })
-        renameSync(temp, final)
+        renameWaiting(temp, final)
         save()
         this.ctx.db
           .prepare('INSERT INTO work_versions (work_id, version, definition, files_hash) VALUES (?, ?, ?, ?)')

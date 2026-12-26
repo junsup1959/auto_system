@@ -10,7 +10,8 @@ const DEFAULTS = {
   hub: { port: 47801 },
   web: { origins: ['http://localhost:47801'] },
   workspaceRoot: 'C:/work/hub-workspaces',
-  limits: { maxActiveSessions: 2, ackTimeoutSec: 120 },
+  limits: { maxOpenSessions: 6, maxActiveSessions: 2, maxSubagentsPerWork: 2, ackTimeoutSec: 120 },
+  sessions: { model: 'opus' },
 }
 
 let tmp: string
@@ -32,7 +33,7 @@ function load(yaml: string) {
 test('적지 않은 값은 기본값이다', () => {
   expect(load('')).toEqual(DEFAULTS)
   expect(load('# 설명만 있다\n')).toEqual(DEFAULTS)
-  expect(load('hub: {}\nweb: {}\nlimits: { ackTimeoutSec: 5 }\n')).toEqual({ ...DEFAULTS, limits: { maxActiveSessions: 2, ackTimeoutSec: 5 } })
+  expect(load('hub: {}\nweb: {}\nlimits: { ackTimeoutSec: 5 }\n')).toEqual({ ...DEFAULTS, limits: { ...DEFAULTS.limits, ackTimeoutSec: 5 } })
 })
 
 test('적은 값을 쓴다. 포트 0은 빈 포트다', () => {
@@ -41,13 +42,15 @@ test('적은 값을 쓴다. 포트 0은 빈 포트다', () => {
 hub: { port: 0 }
 web: { origins: ['https://203.0.113.7:8443', 'https://[2001:db8::1]', 'http://localhost:5173'] }
 workspaceRoot: '${workspaceRoot}'
-limits: { maxActiveSessions: 1, ackTimeoutSec: 30 }
+limits: { maxOpenSessions: 3, maxActiveSessions: 1, maxSubagentsPerWork: 4, ackTimeoutSec: 30 }
+sessions: { model: sonnet }
 `)
   expect(settings).toEqual({
     hub: { port: 0 },
     web: { origins: ['https://203.0.113.7:8443', 'https://[2001:db8::1]', 'http://localhost:5173'] },
     workspaceRoot,
-    limits: { maxActiveSessions: 1, ackTimeoutSec: 30 },
+    limits: { maxOpenSessions: 3, maxActiveSessions: 1, maxSubagentsPerWork: 4, ackTimeoutSec: 30 },
+    sessions: { model: 'sonnet' },
   })
 })
 
@@ -74,6 +77,10 @@ test.each([
   ['상대 경로', 'workspaceRoot: workspaces', 'workspaceRoot'],
   ['드라이브 없는 경로', 'workspaceRoot: /work', 'workspaceRoot'],
   ['0인 한도', 'limits: { maxActiveSessions: 0 }', 'limits.maxActiveSessions'],
+  ['0인 세션 수', 'limits: { maxOpenSessions: 0 }', 'limits.maxOpenSessions'],
+  ['0인 서브에이전트 수', 'limits: { maxSubagentsPerWork: 0 }', 'limits.maxSubagentsPerWork'],
+  ['빈 모델', "sessions: { model: '' }", 'sessions.model'],
+  ['빈칸뿐인 모델', "sessions: { model: ' ' }", 'sessions.model'],
 ])('어느 키가 틀렸는지 알리고 거절한다: %s', (_name, yaml, key) => {
   expect(() => load(yaml)).toThrow(Refused)
   expect(() => load(yaml)).toThrow(`\n  ${key}: `)
@@ -106,6 +113,7 @@ test('작업 공간은 hubPaths에 없고, 나머지는 운영 폴더 아래다'
     artifacts: join(root, 'data', 'artifacts'),
     versions: join(root, 'data', 'versions'),
     works: join(root, 'works'),
+    run: join(root, '.run'),
     dataDir: join(root, 'data'),
     jobs: join(root, 'data', 'runner', 'jobs'),
   })

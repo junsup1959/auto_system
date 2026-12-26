@@ -6,6 +6,7 @@ import { ArtifactStore } from '../src/artifacts/store.ts'
 import { acquireLease, type Ctx } from '../src/db/lease.ts'
 import { migrate } from '../src/db/migrate.ts'
 import { openDb } from '../src/db/open.ts'
+import { WorkTokens } from '../src/session/tokens.ts'
 import { type WorkFiles, Works } from '../src/works/works.ts'
 import { FakeClock } from './fakes.ts'
 
@@ -46,7 +47,7 @@ export const files: WorkFiles = {
   'templates/양식 1.md': '# 양식',
 }
 
-export function setup(commit?: ConstructorParameters<typeof Works>[3]) {
+export function setup(commit?: ConstructorParameters<typeof Works>[4]) {
   const tmp = mkdtempSync(join(tmpdir(), 'hub 업무 '))
   const db = openDb(join(tmp, 'hub.db'))
   // 디스크 동기화를 기다리지 않는다. 정전은 시험하지 않는다.
@@ -57,12 +58,13 @@ export function setup(commit?: ConstructorParameters<typeof Works>[3]) {
   const ctx: Ctx = { db, clock, lease: acquireLease(db, 'a', 60_000, 0)! }
   const dirs = { works: join(tmp, 'works'), versions: join(tmp, 'versions'), workspaces: join(tmp, 'workspaces'), jobs: join(tmp, 'runner', 'jobs') }
   const store = new ArtifactStore(join(tmp, 'artifacts'))
-  const works = new Works(ctx, dirs, store, commit)
+  const tokens = new WorkTokens(ctx, join(tmp, '.run'))
+  const works = new Works(ctx, dirs, store, tokens, commit)
   const close = () => {
     db.close()
     rmSync(tmp, { recursive: true, force: true })
   }
-  return { tmp, db, ctx, clock, dirs, store, works, close }
+  return { tmp, db, ctx, clock, dirs, store, tokens, works, close }
 }
 
 /**

@@ -217,6 +217,17 @@ describe('취소, 이어 가기, 확정, 재전송', () => {
     refused(await api.post('/api/runs/none/resume'), 404)
   })
 
+  test('한도에 걸린 실행도 resume으로 이어 간다', async () => {
+    api.h.register(agent)
+    const runId = await api.run('ag', 'k')
+    await api.h.tick()
+    api.h.engine.turnFailed('ag', 'rate_limit')
+    expect(api.h.run(runId)).toBe('waiting_limit')
+    expect((await api.post(`/api/runs/${runId}/resume`)).statusCode).toBe(204)
+    await api.h.tick()
+    expect([api.h.run(runId), api.h.transport.sent.map((s) => s.msg.kind)]).toEqual(['running', ['instruction', 'continue']])
+  })
+
   test('resolve는 Runner가 답한 거절 이유를 그대로 보여 준다', async () => {
     const { stepId } = await unknownJob()
     api.h.runner.recall(stepId)
@@ -240,7 +251,7 @@ describe('취소, 이어 가기, 확정, 재전송', () => {
     await api.h.tick()
     const detail = shaped(runDetailSchema, await api.get(`/api/runs/${runId}`))
     expect(detail.messages).toEqual([expect.objectContaining({ id, state: 'unconfirmed' })])
-    expect(JSON.stringify(detail.messages)).not.toContain('비밀 목표')
+    expect(detail.messages[0]!.body).toContain('비밀 목표')
     expect((await api.post(`/api/messages/${id}/resend`)).statusCode).toBe(204)
     expect(api.kick).toHaveBeenCalledTimes(1)
     refused(await api.post('/api/messages/none/resend'), 404)

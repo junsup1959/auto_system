@@ -1,0 +1,15 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "hub",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "scripts/dev.mjs",
+        "C:/hub-test"
+      ],
+      "port": 47801,
+      "autoPort": false
+    }
+  ]
+}

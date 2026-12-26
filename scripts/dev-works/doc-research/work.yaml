@@ -1,0 +1,22 @@
+# 시험용 견본 업무(자료를 많이 읽는 조사). node scripts/dev-api.mjs <시험용 운영 폴더> register scripts/dev-works/doc-research
+# {{ }}로 적은 경로는 register가 채운다.
+id: doc-research
+name: 회의실 예약 서비스 비교 (견본)
+project: dev
+type: document
+lifetime: recurring
+dataPolicy: external_ok
+triggers: []
+inputs:
+  - { id: materials, kind: folder, path: "{{업무 폴더}}/자료", mode: read }
+steps:
+  - id: draft
+    kind: agent
+    output: compare.md
+    goal: >-
+      입력 폴더 materials의 서비스 소개 10개를 모두 읽고 우리 조건에 맞는 것을 고르는 비교 문서를 쓴다.
+  - { id: verify, kind: check, needs: [draft], run: 검사.mjs, timeoutSec: 60 }
+  - { id: confirm, kind: approval, needs: [verify], show: [compare.md, verify], onReject: { retryStep: draft } }
+  - { id: publish, kind: action, needs: [confirm], action: file.publish, artifact: compare.md, target: results }
+targets:
+  results: { kind: folder, path: "{{저장 폴더}}" }

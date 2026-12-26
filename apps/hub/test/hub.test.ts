@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { dirname, join } from 'node:path'
 import { runnerPipe, runnerTokenPath } from '@hub/protocol'
@@ -69,6 +69,20 @@ function read<T>(look: (db: Db) => T): T {
     db.close()
   }
 }
+
+test('토큰 폴더의 권한을 바꾸지 못해도 뜨고, 이유를 남긴다', async () => {
+  const dirs: string[] = []
+  hubs.push(await startHub({
+    root: place.root, log: { write: (line) => void (log += line) },
+    async protect(dir) {
+      dirs.push(dir)
+      throw new Error('icacls 실패')
+    },
+  }))
+  expect(dirs).toEqual([hubPaths(place.root).run])
+  expect(log).toMatch(/다른 계정이 토큰을 읽을 수 있습니다.*icacls 실패/)
+  expect(log).toContain(JSON.stringify(hubPaths(place.root).run).slice(1, -1))
+})
 
 test('닫으면 lease를 바로 넘기고, 두 번 닫아도 한 번만 한다', async () => {
   const first = await start()
@@ -191,6 +205,18 @@ test('끝난 로그인을 지우지 못해도 휴지통은 비우고, 이유를 
   expect(log).toContain('no such table: auth_sessions')
 })
 
+test('뜰 때 취소한 실행이 남긴 임시 폴더를 지운다', async () => {
+  read((db) => {
+    db.prepare(`INSERT INTO works (id, project_id, type, lifetime, name, status, data_policy, current_version)
+                VALUES ('w', 'p', 'document', 'recurring', 'w', 'archived', 'external_ok', 1)`).run()
+    db.prepare("INSERT INTO runs (id, work_id, version, trigger_kind, status, created_at) VALUES ('r', 'w', 1, 'manual', 'cancelled', 0)").run()
+  })
+  const left = join(place.workspaces, 'w', 'runs', '.tmp-r-0')
+  mkdirSync(left, { recursive: true })
+  await start()
+  await until('임시 폴더 삭제', () => !existsSync(left))
+})
+
 test('업무 폴더의 오류는 stderr가 아니라 로그에 남는다', async () => {
   const printed = vi.spyOn(console, 'error').mockImplementation(() => {})
   try {
@@ -210,4 +236,24 @@ test('닫을 때 끝나지 않은 일이 있으면 무엇이었는지 로그에 
   vi.spyOn(engine, 'stop').mockResolvedValue([{ runId: 'r1', doing: 'script' }])
   await close()
   expect(log).toContain('끝나기를 기다리다 그만뒀습니다: r1 script')
+})
+
+test('뜰 때 활성 업무의 토큰을 맞추고, 다시 떠도 같은 토큰을 쓴다', async () => {
+  const first = await start()
+  read((db) => db.prepare("INSERT INTO projects (id, name) VALUES ('p', 'p')").run())
+  first.works.create('id: w\nname: n\nproject: p\ntype: document\nlifetime: recurring\ndataPolicy: external_ok\nsteps:\n  - { id: a, kind: agent, goal: g }\n', {})
+  first.works.setStatus('w', 'active')
+  const file = (kind: string) => join(place.root, '.run', 'w', `${kind}.token`)
+  const [bridge, hook] = [readFileSync(file('bridge'), 'utf8'), readFileSync(file('hook'), 'utf8')]
+  await first.close()
+  rmSync(file('hook'))
+
+  const { port } = await start()
+  const session = (token: string) => call(port, 'GET', '/session', { host: `127.0.0.1:${port}`, authorization: `Bearer ${token}` })
+  const post = (token: string) => call(port, 'POST', '/hooks/Stop', { host: `127.0.0.1:${port}`, authorization: `Bearer ${token}` }, {})
+  // 404(WebSocket이 아님)와 400(hook의 입력이 아님)이면 토큰은 통한 것이다.
+  expect((await session(bridge)).status).toBe(404)
+  expect((await post(hook)).status).toBe(401)
+  expect((await post(readFileSync(file('hook'), 'utf8'))).status).toBe(400)
+  for (const token of [bridge, hook, readFileSync(file('hook'), 'utf8')]) expect(log).not.toContain(token)
 })

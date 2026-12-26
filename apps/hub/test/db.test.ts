@@ -53,7 +53,7 @@ test('1단계 테이블을 모두 만든다', () => {
   expect(tables()).toEqual(expect.arrayContaining([
     'projects', 'works', 'work_versions', 'work_tokens', 'sessions', 'runs', 'steps', 'jobs',
     'artifacts', 'approvals', 'effects', 'messages', 'leases', 'events', 'users',
-    'auth_sessions', 'schema_migrations',
+    'auth_sessions', 'schema_migrations', 'subagent_runs', 'tool_calls', 'usage', 'usage_windows',
   ]))
 })
 
@@ -257,12 +257,32 @@ test('로그인과 실행 요청, 영구 삭제에 쓸 컬럼이 있다', () => 
   expect(db.prepare("SELECT name FROM pragma_index_info('runs_by_work')").pluck().all()).toEqual(['work_id', 'created_at'])
 })
 
+test('메시지에는 종류와 만든 시각이 있어야 하고, 메시지와 사용량의 요청 id는 고유하다', () => {
+  migrate(db)
+  insertRun()
+  const message = (id: string, more: string, values: string) =>
+    db.exec(`INSERT INTO messages (id, work_id, direction, body, state${more}) VALUES ('${id}', 'w', 'out', 'b', 'queued'${values})`)
+  expect(() => message('a', ', created_at', ', 1')).toThrow(/NOT NULL.*kind/)
+  expect(() => message('a', ', kind', ", 'note'")).toThrow(/NOT NULL.*created_at/)
+  message('a', ', kind, created_at, request_id', ", 'note', 1, 'q'")
+  expect(() => message('b', ', kind, created_at, request_id', ", 'note', 1, 'q'")).toThrow(/UNIQUE/)
+  expect(db.prepare('SELECT session_key, nudged_at FROM messages').get()).toEqual({ session_key: null, nudged_at: null })
+  const usage = (id: string) =>
+    db.exec(`INSERT INTO usage (id, work_id, source, input, output, cache_read, cache_creation, request_id, at) VALUES ('${id}', 'w', 'main', 1, 1, 1, 1, 'q', 1)`)
+  usage('a')
+  expect(() => usage('b')).toThrow(/UNIQUE/)
+  db.exec("INSERT INTO sessions (work_id, status) VALUES ('w', 'offline')")
+  expect(db.prepare('SELECT instance_id, ready_at FROM sessions').get()).toEqual({ instance_id: null, ready_at: null })
+})
+
 test.each([
   ['1초마다 찾는 남은 작업', "SELECT j.id FROM jobs j JOIN steps s ON s.id = j.step_id JOIN runs r ON r.id = s.run_id WHERE j.state = 'running' AND r.status = 'failed'"],
   ['실행의 작업', "SELECT j.id FROM jobs j JOIN steps s ON s.id = j.step_id WHERE s.run_id = 'x' ORDER BY j.rowid"],
   ['단계의 산출물', "SELECT path FROM artifacts WHERE step_id = 'x' ORDER BY rowid DESC LIMIT 1"],
   ['단계의 승인', "SELECT state FROM approvals WHERE step_id = 'x'"],
   ['실행의 메시지', "SELECT id FROM messages WHERE run_id = 'x' ORDER BY rowid"],
+  ['1초마다 찾는 보낼 메시지', "SELECT id FROM messages WHERE state = 'queued' ORDER BY rowid"],
+  ['단계의 지시', "SELECT id FROM messages WHERE step_id = 'x' ORDER BY rowid DESC LIMIT 1"],
   ['업무의 삭제 실패', "SELECT 1 FROM events WHERE work_id = 'x' AND type = 'works.purge_failed'"],
 ])('쌓여도 느려지지 않게 색인으로 찾는다: %s', (_, sql) => {
   migrate(db)

@@ -3,15 +3,18 @@ import { createHash } from 'node:crypto'
 import { type FileHandle, open } from 'node:fs/promises'
 import { basename } from 'node:path'
 import {
-  decisionBodySchema, emptyBodySchema, MAX_IDEMPOTENCY_KEY, parseDefinition, resolveBodySchema, type RunDetail,
-  type Snapshot, startRunBodySchema,
+  answerBodySchema, decisionBodySchema, emptyBodySchema, MAX_IDEMPOTENCY_KEY, messageBodySchema, parseDefinition, resolveBodySchema, type RunDetail,
+  type Snapshot, startRunBodySchema, toolDecisionBodySchema,
 } from '@hub/protocol'
-import type { FastifyInstance, FastifyReply } from 'fastify'
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { lastSeq } from '../db/events.ts'
 import { ENDED_SQL } from '../engine/transition.ts'
 import { NotFound, Refused } from '../errors.ts'
+import type { ToolPayload } from '../session/permissions.ts'
+import { runUsage } from '../session/usage.ts'
 import { BadRequest, onStored, parseBody } from './parse.ts'
 import type { ServerDeps } from './server.ts'
+import { withSession } from './works.ts'
 
 /** 한 번에 주는 양. 더 있으면 있다고 알린다. */
 const MAX_SNAPSHOT_ROWS = 500
@@ -31,9 +34,25 @@ const OWNERS = {
 const RUN = `SELECT r.id, r.work_id AS workId, r.version, r.status, r.trigger_kind AS trigger, r.created_at AS createdAt,
   r.started_at AS startedAt, r.ended_at AS endedAt`
 const APPROVAL = `a.id, a.work_id AS workId, a.run_id AS runId, a.step_id AS stepId, a.kind, a.state,
-  a.artifact_hash AS artifactHash, a.created_at AS createdAt`
+  a.artifact_hash AS artifactHash, a.created_at AS createdAt, a.payload, a.sent_at AS sentAt`
+type ApprovalRow = Omit<Snapshot['approvals'][number], 'tool'> & { payload: string | null; sentAt: number | null }
 
 const json = (text: string | null): unknown => (text === null ? null : JSON.parse(text))
+
+/** 승인의 종류마다 다른 payload에서 보여 줄 것만 꺼낸다. */
+function withTool<T extends ApprovalRow>({ payload, sentAt, ...approval }: T) {
+  const p = approval.kind === 'tool' && payload !== null ? (JSON.parse(payload) as ToolPayload) : undefined
+  const tool = p === undefined ? null : {
+    name: p.toolName, description: p.description, input: p.input, truncated: p.truncated, source: p.source, agent: p.agentType ?? null, sent: sentAt !== null,
+  }
+  return { ...approval, tool }
+}
+
+function idempotencyKey(request: FastifyRequest): string {
+  const key = request.headers['idempotency-key']
+  if (typeof key === 'string' && key.length >= 1 && key.length <= MAX_IDEMPOTENCY_KEY) return key
+  throw new BadRequest([{ path: 'Idempotency-Key', message: `Idempotency-Key 헤더(1~${MAX_IDEMPOTENCY_KEY}자)가 필요합니다` }])
+}
 
 /** 단계의 산출물 파일 이름. 정의를 읽을 수 없으면 단계 이름이다. */
 function outputNames(definition: string): (stepKey: string) => string {
@@ -78,8 +97,10 @@ async function openVerified(path: string, sha256: string): Promise<{ handle: Fil
   }
 }
 
-export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works, kick }: ServerDeps): void {
+export function runRoutes(app: FastifyInstance, deps: ServerDeps): void {
+  const { ctx, engine, artifacts, works, permissions, kick } = deps
   const { db } = ctx
+  const present = withSession(deps)
   const visible = (kind: keyof typeof OWNERS, id: string) => {
     const [from, name] = OWNERS[kind]
     if (!db.prepare(`SELECT 1 FROM ${from} WHERE x.id = ? AND w.purged_at IS NULL`).get(id)) throw new NotFound(`${name}이(가) 없습니다`)
@@ -107,12 +128,12 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
           `SELECT ${APPROVAL} FROM approvals a JOIN works w ON w.id = a.work_id
            WHERE w.purged_at IS NULL AND a.state = 'pending' ORDER BY a.created_at DESC, a.rowid DESC LIMIT ?`,
         )
-        .all(MAX_SNAPSHOT_ROWS + 1) as Snapshot['approvals']
+        .all(MAX_SNAPSHOT_ROWS + 1) as ApprovalRow[]
       return {
         projects: works.projects(),
-        works: works.list(),
+        works: works.list().map(present),
         runs: runs.slice(0, MAX_SNAPSHOT_ROWS),
-        approvals: approvals.slice(0, MAX_SNAPSHOT_ROWS),
+        approvals: approvals.slice(0, MAX_SNAPSHOT_ROWS).map(withTool),
         moreRuns: runs.length > MAX_SNAPSHOT_ROWS,
         moreApprovals: approvals.length > MAX_SNAPSHOT_ROWS,
         seq: lastSeq(db),
@@ -120,13 +141,16 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
     }))
 
   app.post<ById>('/api/works/:id/runs', async (request, reply) => {
-    const requestId = request.headers['idempotency-key']
-    if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > MAX_IDEMPOTENCY_KEY) {
-      throw new BadRequest([{ path: 'Idempotency-Key', message: `Idempotency-Key 헤더(1~${MAX_IDEMPOTENCY_KEY}자)가 필요합니다` }])
-    }
+    const requestId = idempotencyKey(request)
     const { request: text } = parseBody(startRunBodySchema, request.body ?? {})
     const runId = onStored(() => engine.startRun(request.params.id, { request: text, requestId }))
     return changed(reply, 201, { runId })
+  })
+  app.post<ById>('/api/works/:id/messages', async (request, reply) => {
+    const requestId = idempotencyKey(request)
+    const { text } = parseBody(messageBodySchema, request.body)
+    const made = onStored(() => engine.instruct(request.params.id, { text, requestId }))
+    return changed(reply, 'messageId' in made ? 202 : 201, made)
   })
 
   app.get<ById>('/api/runs/:id', async (request): Promise<RunDetail> => {
@@ -160,13 +184,17 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
         .all(id) as { id: string; stepId: string; stepKey: string; sha256: string; version: number }[]
       const approvals = db
         .prepare(
-          `SELECT ${APPROVAL}, a.reason, a.decided_by AS decidedBy, a.decided_at AS decidedAt, a.payload
+          `SELECT ${APPROVAL}, a.reason, a.decided_by AS decidedBy, a.decided_at AS decidedAt
            FROM approvals a WHERE a.run_id = ? ORDER BY a.rowid`,
         )
-        .all(id) as (Omit<RunDetail['approvals'][number], 'shown'> & { payload: string | null })[]
+        .all(id) as (ApprovalRow & Pick<RunDetail['approvals'][number], 'reason' | 'decidedBy' | 'decidedAt'>)[]
       const messages = db
-        .prepare('SELECT id, step_id AS stepId, direction, state, sent_at AS sentAt FROM messages WHERE run_id = ? ORDER BY rowid')
-        .all(id) as RunDetail['messages']
+        .prepare(
+          `SELECT id, step_id AS stepId, kind, direction, state, sent_at AS sentAt, body, next_run_id AS nextRunId,
+             kind = 'note' AND state = 'cancelled' AND sent_at IS NULL AND next_run_id IS NULL AS undelivered
+           FROM messages WHERE run_id = ? ORDER BY rowid`,
+        )
+        .all(id) as (Omit<RunDetail['messages'][number], 'undelivered'> & { undelivered: number })[]
       const events = db
         .prepare('SELECT seq, type, payload, created_at AS createdAt FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT ?')
         .all(id, MAX_EVENTS + 1) as (RunDetail['events'][number] & { payload: string | null })[]
@@ -175,11 +203,16 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
         steps: steps.map((s) => ({ ...s, result: json(s.result as string | null) })),
         jobs,
         artifacts: made.map(({ stepKey, ...a }) => ({ ...a, name: name(stepKey) })),
-        approvals: approvals.map(({ payload, ...a }) => {
-          const { shown = [] } = (json(payload) ?? {}) as { shown?: RunDetail['approvals'][number]['shown'] }
-          return { ...a, shown: shown.map(({ name, sha256, damaged }) => ({ name, sha256, damaged })) }
+        approvals: approvals.map((a) => {
+          const payload = json(a.payload) as { shown?: RunDetail['approvals'][number]['shown'] } & { question: string; options: string[] } | null
+          return {
+            ...withTool(a),
+            shown: (payload?.shown ?? []).map(({ name, sha256, damaged }) => ({ name, sha256, damaged })),
+            question: a.kind === 'decision' && payload ? { question: payload.question, options: payload.options } : null,
+          }
         }),
-        messages,
+        messages: messages.map((m) => ({ ...m, undelivered: m.undelivered === 1 })),
+        usage: runUsage(db, id),
         events: events.slice(0, MAX_EVENTS).reverse().map((e) => ({ ...e, payload: json(e.payload as string | null) })),
         moreEvents: events.length > MAX_EVENTS,
       }
@@ -205,9 +238,18 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
     return changed(reply, 204)
   })
   app.post<ById>('/api/approvals/:id/decision', async (request, reply) => {
-    const body = parseBody(decisionBodySchema, request.body)
-    visible('approval', request.params.id)
-    const result = onStored(() => engine.decide(request.params.id, { ...body, by: request.session!.name, via: 'web' }))
+    const { id } = request.params
+    visible('approval', id)
+    const kind = db.prepare('SELECT kind FROM approvals WHERE id = ?').pluck().get(id) as string
+    const user = request.session!.name
+    const decide = async () => {
+      if (kind === 'tool') return permissions.decide(id, parseBody(toolDecisionBodySchema, request.body).behavior, { user })
+      if (kind === 'decision') return engine.answerDecision(id, parseBody(answerBodySchema, request.body).answer, { user })
+      if (kind !== 'step') throw new Refused(`이 버전이 처리할 수 없는 승인입니다: ${id}`)
+      const body = parseBody(decisionBodySchema, request.body)
+      return onStored(() => engine.decide(id, { ...body, by: user, via: 'web' }))
+    }
+    const result = await decide()
     // 반영하지 않았으면 이어 갈 일이 없다.
     if (result.applied) kick()
     return reply.send(result)

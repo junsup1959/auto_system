@@ -1,5 +1,6 @@
 export * from './api.ts'
 export * from './definition.ts'
 export * from './runner.ts'
+export * from './session.ts'
 export type * from './ports.ts'
 export type * from './states.ts'

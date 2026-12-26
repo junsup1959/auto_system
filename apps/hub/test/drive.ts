@@ -15,6 +15,8 @@ export interface Scenario {
   wrongDraft?: 'check' | 'changes'
   /** 첫 지시의 전송이 실패해 사용자가 다시 보낸다. */
   firstSendFails?: boolean
+  /** 첫 지시에 ack한 직후 세션이 닫히고 새 세션이 열린다. 새 세션은 앞의 지시를 모른다. */
+  sessionReopens?: boolean
   /** false면 스크립트를 다시 실행할 수 없다. */
   idempotent?: false
   /** Hub가 꺼질 때 Runner도 함께 꺼져 작업과 결과를 잊는다. */
@@ -67,8 +69,9 @@ export function weeklyReport(scenario: Scenario = {}) {
     }
   }
 
-  /** 세션이 받은 지시. 메시지마다 답을 받은 데까지 적는다. */
-  const received = new Map<string, { content: string; step: 'received' | 'acked' | 'written' | 'done' }>()
+  /** 세션이 받은 지시. 메시지마다 답을 받은 데까지 적는다. dropped는 그 지시를 받은 세션이 닫힌 것이다. */
+  const received = new Map<string, { content: string; step: 'received' | 'acked' | 'written' | 'done' | 'dropped' }>()
+  const kept = () => [...received.values()].filter((r) => r.step !== 'dropped')
   /** 사용자가 고른 판정과 받은 답. 답을 받지 못했으면 같은 판정을 다시 보낸다. */
   const decisions = new Map<string, { decision: Decision; answered: boolean }>()
   /** 사용자가 메시지마다 다시 보내기를 누른 횟수 */
@@ -110,26 +113,31 @@ export function weeklyReport(scenario: Scenario = {}) {
     let worked = false
     for (const { msg } of [...h.transport.sent]) {
       if (!received.has(msg.messageId)) {
-        const content = drafts[received.size]!
+        const content = drafts[kept().length]!
         received.set(msg.messageId, { content, step: 'received' })
         // 사용자의 요청은 그 뒤에 검사가 실패해도 남는다.
         expect(msg.body.includes('숫자를 고쳐 주세요')).toBe(scenario.wrongDraft === 'changes' && content !== WRONG)
         expect(msg.body.includes('숫자가 맞지 않습니다')).toBe(scenario.wrongDraft !== undefined && content === FIXED)
       }
       const mine = received.get(msg.messageId)!
-      if (mine.step === 'done') continue
+      if (mine.step === 'done' || mine.step === 'dropped') continue
       worked = true
       if (mine.step === 'received') {
         const reply = await call(() => h.engine.ack(workId, msg.messageId))
         if (!reply) return true
         expect(reply.answer).toEqual({ ok: true })
         mine.step = 'acked'
+        if (scenario.sessionReopens && received.size === 1) {
+          h.transport.keys.set(workId, 'i2:s2')
+          mine.step = 'dropped'
+          continue
+        }
       }
       if (mine.step === 'acked') {
         writeFileSync(outFile('report.md'), mine.content)
         mine.step = 'written'
       }
-      const report = { runId: msg.runId, stepId: msg.stepId, outputs: ['report.md'], summary: '다 썼습니다' }
+      const report = { runId: msg.runId!, stepId: msg.stepId!, outputs: ['report.md'], summary: '다 썼습니다' }
       const reply = await call(() => h.engine.completeStep(workId, report))
       if (!reply) return true
       expect(reply.answer).toEqual({ ok: true })
@@ -291,7 +299,8 @@ export function weeklyReport(scenario: Scenario = {}) {
       expect(saved.toString('utf8')).toBe(`문서: ${FIXED}`)
       expect(rows('SELECT key FROM effects')).toHaveLength(1)
 
-      expect([...received.values()].map((r) => r.step)).toEqual(drafts.map(() => 'done'))
+      expect(kept().map((r) => r.step)).toEqual(drafts.map(() => 'done'))
+      expect(rows(`SELECT id FROM messages WHERE kind = 'continue'`), '이어서 진행').toHaveLength(scenario.sessionReopens ? 1 : 0)
       const attempts = (key: string) => steps.filter((s) => s.step_key === key).length
       expect(['collect', 'draft', 'verify', 'render', 'confirm', 'publish'].map(attempts)).toEqual(
         // 검사가 실패하면 뒤 단계는 아직 시작하지 않아 새 시도를 만들지 않는다.

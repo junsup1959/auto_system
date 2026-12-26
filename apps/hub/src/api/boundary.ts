@@ -4,6 +4,7 @@ import { isIP } from 'node:net'
 import type { Duplex } from 'node:stream'
 import type { Auth, Session } from '../auth/auth.ts'
 import type { Settings } from '../config.ts'
+import type { TokenKind, WorkTokens } from '../session/tokens.ts'
 
 /** http.IncomingMessage에서 보는 것. 같은 헤더가 여러 번 온 것은 rawHeaders에서만 알 수 있다. */
 export interface RequestHead {
@@ -13,7 +14,8 @@ export interface RequestHead {
   socket: { localPort?: number | undefined; remoteAddress?: string | undefined }
 }
 
-export type Verdict = { ok: true; session?: Session } | { ok: false; status: 401 | 403 | 404; error: string }
+/** session은 로그인한 사용자, work는 토큰으로 확인한 업무 id다. */
+export type Verdict = { ok: true; session?: Session; work?: string } | { ok: false; status: 401 | 403 | 404; error: string }
 
 /** 모든 답에 붙인다. */
 export const HEADERS = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' }
@@ -37,7 +39,7 @@ const COOKIE = '__Host-hub'
 export const sessionCookie = (value: string, maxAgeSec: number): string =>
   `${COOKIE}=${value}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`
 
-function headerValues(req: RequestHead, name: string): string[] {
+function headerValues(req: Pick<RequestHead, 'rawHeaders'>, name: string): string[] {
   return req.rawHeaders.filter((_, i) => i % 2 === 1 && req.rawHeaders[i - 1]!.toLowerCase() === name)
 }
 
@@ -75,24 +77,43 @@ export function clientIp(req: RequestHead): string {
   return isIP(last) ? last : peer
 }
 
+/** 질의를 뺀 경로 */
+export const pathOf = (url: string | undefined): string => (url ?? '').split('?', 1)[0]!
+
+/** 업무 세션의 bridge나 hook이 부르는 경로면 그 토큰의 종류 */
+export function tokenKindOf(url: string | undefined): TokenKind | undefined {
+  const path = pathOf(url)
+  return path === '/session' ? 'bridge' : path.startsWith('/hooks/') ? 'hook' : undefined
+}
+
+/** 업무 토큰을 확인한다. */
+export function workOf(req: Pick<RequestHead, 'rawHeaders'>, kind: TokenKind, tokens: WorkTokens): string | undefined {
+  const [, token] = /^Bearer (\S+)$/.exec(only(headerValues(req, 'authorization')) ?? '') ?? []
+  return token === undefined ? undefined : tokens.check(token, kind)
+}
+
 /**
  * 경로는 적힌 글자 그대로 본다. 다르게 적은 경로(%61pi, //api, 주소 전체)는 어느 칸에도 들지 않아 닫힌다.
  * /api/와 /internal/ 뒤쪽을 다르게 적어도 그 칸의 검사를 받는다.
  */
-export function checkRequest(req: RequestHead, { settings, auth }: { settings: Settings; auth: Auth }): Verdict {
+export function checkRequest(req: RequestHead, { settings, auth, tokens }: { settings: Settings; auth: Auth; tokens: WorkTokens }): Verdict {
   const method = req.method ?? ''
-  const path = (req.url ?? '').split('?', 1)[0]!
+  const path = pathOf(req.url)
+  const tokenKind = tokenKindOf(req.url)
   const refuse = (status: 401 | 403 | 404, error: string): Verdict => ({ ok: false, status, error })
   const badHost = () => refuse(403, '받지 않는 Host입니다')
   const badOrigin = () => refuse(403, '받지 않는 Origin입니다')
 
-  if (path.startsWith('/internal/')) {
+  if (path.startsWith('/internal/') || tokenKind) {
     // 시험의 inject에는 연결이 없어 설정의 포트를 쓴다.
     if (!hostAllowed(req, [`127.0.0.1:${req.socket.localPort ?? settings.hub.port}`])) return badHost()
     // Caddy가 잘못 넘겨도 열리지 않는다. Host는 그대로 넘기므로 Host만으로는 알 수 없다.
     if (req.rawHeaders.some((name, i) => i % 2 === 0 && RELAYED.test(name))) return refuse(403, '이 PC에서 직접 부른 요청만 받습니다')
     // 브라우저가 부르는 주소가 아니다.
-    return originAllowed(req, [], false) ? { ok: true } : badOrigin()
+    if (!originAllowed(req, [], false)) return badOrigin()
+    if (!tokenKind) return { ok: true }
+    const work = workOf(req, tokenKind, tokens)
+    return work === undefined ? refuse(401, '업무 토큰이 필요합니다') : { ok: true, work }
   }
   const socket = path === '/ws'
   if (!socket && path !== '/api' && !path.startsWith('/api/')) return refuse(404, '없는 주소입니다')

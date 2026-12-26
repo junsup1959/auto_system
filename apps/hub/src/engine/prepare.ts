@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
 import type { WorkDefinition } from '@hub/protocol'
 import { contains, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
-import { assertLease, type Ctx, writeTx } from '../db/lease.ts'
+import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
+import { isLockedRename, LOCK_RETRIES, LOCK_RETRY_MS } from '../locked.ts'
 import type { Deps, RunRow } from './steps/handler.ts'
-import { transition } from './transition.ts'
+import { ENDED_SQL, transition } from './transition.ts'
 
 interface CopiedFile {
   /** '/'로 구분한 상대 경로 */
@@ -118,6 +120,61 @@ export function runDir(deps: Deps, run: Pick<RunRow, 'id' | 'work_id'>): string 
   return resolveInside(deps.workspaceRoot, `${run.work_id}/runs/${run.id}`)
 }
 
+const tempPrefix = (runId: string): string => `.tmp-${runId}-`
+
+/** 링크와 junction이 아닌 실제 폴더인가 */
+async function isRealDir(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isDirectory()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
+/**
+ * 복사하다 꺼진 뒤에 끝난 실행의 임시 폴더를 지운다. 끝나지 않은 실행의 것은 다시 준비할 때 지운다.
+ * 이 Hub의 lease 번호가 붙은 것은 아직 복사하는 중일 수 있어 두고, 그 복사가 스스로 지운다.
+ * 앞의 Hub가 아직 떠 있어도 lease를 잃어 더 쓰지 않으므로, 앞 번호의 것은 지워도 된다.
+ * 하나를 지우지 못해도 나머지를 지우고, 모두 본 뒤 던진다. stop 뒤에는 다음 폴더로 넘어가지 않는다.
+ */
+export async function removeLeftovers(ctx: Ctx, workspaceRoot: string, stop: AbortSignal): Promise<void> {
+  const works = ctx.db.prepare('SELECT id FROM works WHERE purged_at IS NULL ORDER BY id').pluck().all() as string[]
+  const ended = ctx.db.prepare(`SELECT id FROM runs WHERE work_id = ? AND status IN ${ENDED_SQL}`).pluck()
+  const errors: unknown[] = []
+  for (const workId of works) {
+    if (stop.aborted) break
+    try {
+      const workDir = join(workspaceRoot, workId)
+      const runs = join(workDir, 'runs')
+      if (!(await isRealDir(workDir)) || !(await isRealDir(runs))) continue
+      const names = (await readdir(runs)).filter((name) => name.startsWith('.tmp-'))
+      if (names.length === 0) continue
+      const prefixes = new Set((ended.all(workId) as string[]).map(tempPrefix))
+      for (const name of names) {
+        if (stop.aborted) break
+        const at = name.lastIndexOf('-') + 1
+        const epoch = name.slice(at)
+        if (!prefixes.has(name.slice(0, at)) || !/^\d+$/.test(epoch) || Number(epoch) >= ctx.lease.epoch) continue
+        try {
+          if (!(await isRealDir(join(runs, name)))) continue
+          // 앞의 삭제를 기다리는 사이에 다른 Hub가 이어받았을 수 있다.
+          assertLease(ctx)
+          await rm(join(runs, name), { recursive: true, force: true })
+        } catch (error) {
+          if (error instanceof LeaseLostError) throw error
+          errors.push(error)
+        }
+      }
+    } catch (error) {
+      if (error instanceof LeaseLostError) throw error
+      errors.push(error)
+    }
+  }
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1) throw new AggregateError(errors, `임시 폴더 ${errors.length}건을 지우지 못했습니다`)
+}
+
 /** 실행 폴더를 준비한 적이 있는가 */
 export function isPrepared({ db }: Ctx, runId: string): boolean {
   return db.prepare(`SELECT 1 FROM events WHERE run_id = ? AND type = 'runs.prepared'`).get(runId) !== undefined
@@ -131,12 +188,27 @@ export function isPrepared({ db }: Ctx, runId: string): boolean {
  * stop 뒤에는 DB가 닫혔을 수 있어 읽지도 쓰지도 않는다.
  */
 export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition, stop: AbortSignal): Promise<void> {
+  const { ctx } = deps
+  // lease 번호를 넣어 이전 Hub의 복사와 섞이지 않게 한다.
+  const temp = join(runDir(deps, run), '..', `${tempPrefix(run.id)}${ctx.lease.epoch}`)
+  try {
+    await copyAndStart(deps, run, def, stop, temp)
+  } catch (error) {
+    // 준비하지 못한 이유가 더 중요하다.
+    await removeTemp(temp).catch((left: unknown) => (ctx.log ?? console.error)(`임시 폴더를 지우지 못했습니다: ${temp}`, left))
+    throw error
+  }
+  await removeTemp(temp)
+}
+
+/** 다른 프로그램이 잠깐 열고 있으면 모두 0.3초까지 다시 한다. */
+const removeTemp = (temp: string): Promise<void> => rm(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+
+async function copyAndStart(deps: Deps, run: RunRow, def: WorkDefinition, stop: AbortSignal, temp: string): Promise<void> {
   const { ctx, works } = deps
   const final = runDir(deps, run)
   const parent = join(final, '..')
-  const prefix = `.tmp-${run.id}-`
-  // lease 번호를 넣어 이전 Hub의 복사와 섞이지 않게 한다.
-  const temp = join(parent, `${prefix}${ctx.lease.epoch}`)
+  const prefix = tempPrefix(run.id)
   /** 복사하는 사이에 취소하거나 일시정지했으면 false */
   const waiting = () =>
     ctx.db
@@ -153,7 +225,7 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition, s
   }
 
   try {
-    await rm(temp, { recursive: true, force: true })
+    await removeTemp(temp)
     // 상위 폴더까지 만드는 것은 확인한 바로 뒤에 동기로만 한다. 그래야 영구 삭제한 업무의 폴더를 다시 만들지 않는다.
     guard()
     mkdirSync(parent, { recursive: true })
@@ -178,8 +250,7 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition, s
     if (existsSync(templates)) await copyTree(await listTree(templates, guard), join(temp, 'templates'), guard)
     else await mkdir(join(temp, 'templates'))
 
-    guard()
-    writeTx(ctx, () => {
+    const save = () => writeTx(ctx, () => {
       if (!waiting()) return
       mkdirSync(parent, { recursive: true })
       rmSync(final, { recursive: true, force: true })
@@ -190,6 +261,17 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition, s
       appendEvent(ctx.db, { type: 'runs.prepared', workId: run.work_id, runId: run.id, payload: { inputs } }, ctx.clock.now())
       start()
     })
+    for (let left = LOCK_RETRIES; ; left--) {
+      guard()
+      try {
+        save()
+        break
+      } catch (error) {
+        // 모두 다시 복사하지 않게 잠깐 기다린다. 이름을 바꾸지 못한 트랜잭션은 되돌려져 아무것도 저장하지 않았다.
+        if (left === 0 || !isLockedRename(error)) throw error
+      }
+      await setTimeout(LOCK_RETRY_MS)
+    }
   } catch (error) {
     if (error instanceof Stopped || stop.aborted) return
     if (!(error instanceof InputError)) {
@@ -203,7 +285,5 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition, s
       start()
       transition(ctx, 'run', run.id, 'failed', { reason: error.message })
     })
-  } finally {
-    await rm(temp, { recursive: true, force: true })
   }
 }

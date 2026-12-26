@@ -46,7 +46,7 @@ async function draft(content = '보고서') {
   const file = join(h.runDir('w'), 'out', 'report.md')
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, content)
-  expect(h.engine.completeStep('w', { runId, stepId, outputs: [], summary: '' })).toEqual({ ok: true })
+  expect(h.engine.completeStep('w', { runId: runId!, stepId: stepId!, outputs: [], summary: '' })).toEqual({ ok: true })
   await h.tick()
 }
 async function waiting(yaml = basic) {

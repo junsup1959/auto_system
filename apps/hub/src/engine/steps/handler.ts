@@ -21,6 +21,10 @@ export interface RunRow {
   work_status: WorkStatus
 }
 
+/** RunRow를 읽는 SQL. 뒤에 WHERE를 붙인다. */
+export const RUN_SQL =
+  'SELECT r.id, r.work_id, r.version, r.status, w.status AS work_status FROM runs r JOIN works w ON w.id = r.work_id'
+
 /** 단계 하나를 처리하는 데 필요한 것. DB에서 방금 읽은 값이다. */
 export interface Task {
   run: RunRow
@@ -123,7 +127,7 @@ export function storeOutput({ ctx, artifacts }: Deps, { run, step, row, dir }: T
   return undefined
 }
 
-/** 단계를 실패로 두고 onFail을 따른다. detail은 되돌아간 단계의 의견에만 붙인다. writeTx 안에서 부른다. */
+/** 단계를 실패로 두고 onFail을 따른다. reason은 지울 수 없는 이벤트에 남으므로 세션의 글을 넣지 않는다. detail은 되돌아간 단계의 의견에만 붙인다. writeTx 안에서 부른다. */
 export function failStep(ctx: Ctx, { run, def, step, row }: Task, reason: string, detail = ''): void {
   transition(ctx, 'step', row.id, 'failed', { reason })
   const rule = 'onFail' in step ? step.onFail : undefined

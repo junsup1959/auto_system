@@ -427,7 +427,11 @@ test('영구 삭제해도 외부 반영, 승인, 이벤트 기록은 남고 내�
     UPDATE steps SET result = '결과 내용', feedback = '의견 내용';
     INSERT INTO approvals (id, work_id, kind, payload, state, reason, created_at) VALUES ('p', '${id}', 'step', '승인 내용', 'approved', '사유', 1);
     INSERT INTO effects (key, run_id, action, target, state) VALUES ('k', 'r', 'file.publish', 'reports', 'done');
-    INSERT INTO messages (id, work_id, direction, body, state) VALUES ('m', '${id}', 'out', '대화', 'done');
+    INSERT INTO messages (id, work_id, kind, direction, body, state, created_at) VALUES ('m', '${id}', 'note', 'out', '대화', 'done', 1);
+    INSERT INTO tool_calls (id, work_id, run_id, name, input, output, status) VALUES ('t', '${id}', 'r', 'Bash', '도구 입력', '도구 출력', 'done');
+    INSERT INTO subagent_runs (id, work_id, run_id, agent_id, agent_type, status) VALUES ('g', '${id}', 'r', 'a', 'work-writer', 'done'), ('g2', '${id}', NULL, 'b', 'Explore', 'done');
+    INSERT INTO approvals (id, work_id, kind, payload, state, created_at) VALUES ('q', '${id}', 'tool', '명령', 'approved', 1);
+    INSERT INTO usage (id, work_id, run_id, source, input, output, cache_read, cache_creation, at) VALUES ('u', '${id}', 'r', 'main', 1, 2, 3, 4, 1);
   `)
   mkdirSync(join(dirs.workspaces, id), { recursive: true })
   writeFileSync(join(dirs.workspaces, id, '읽기 전용'), 'x')
@@ -442,9 +446,11 @@ test('영구 삭제해도 외부 반영, 승인, 이벤트 기록은 남고 내�
   expect(work()).toMatchObject({ purged_at: 1000, files_removed_at: 1000 })
   expect(db.prepare('SELECT definition FROM work_versions').pluck().all()).toEqual([''])
   expect(db.prepare('SELECT body FROM messages').pluck().all()).toEqual([''])
+  expect([count('SELECT COUNT(*) FROM tool_calls'), count('SELECT COUNT(*) FROM subagent_runs')]).toEqual([0, 0])
+  expect(db.prepare('SELECT input, output FROM usage').all()).toEqual([{ input: 1, output: 2 }])
   expect(db.prepare('SELECT request FROM runs').pluck().all()).toEqual([null])
   expect(db.prepare('SELECT result, feedback FROM steps').all()).toEqual([{ result: null, feedback: null }])
-  expect(db.prepare('SELECT payload, reason FROM approvals').all()).toEqual([{ payload: '승인 내용', reason: '사유' }])
+  expect(db.prepare('SELECT payload, reason FROM approvals').all()).toEqual([{ payload: '승인 내용', reason: '사유' }, { payload: null, reason: null }])
   expect(db.prepare('SELECT path, sha256 FROM artifacts').all()).toEqual([{ path: '', sha256: sha }])
   for (const dir of [dirs.versions, dirs.works, dirs.workspaces]) expect(existsSync(join(dir, id))).toBe(false)
   expect(store.verify(sha)).toBe(false)

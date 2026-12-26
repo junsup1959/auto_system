@@ -1,0 +1,6 @@
+{
+  "name": "hub-bridge",
+  "version": "0.1.0",
+  "description": "업무 세션을 Hub에 연결한다",
+  "channels": [{ "server": "bridge" }]
+}

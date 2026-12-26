@@ -1,8 +1,12 @@
 import { createHash } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { request as httpRequest } from 'node:http'
 import { connect } from 'node:net'
+import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import type { InjectOptions } from 'fastify'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { WebSocket, WebSocketServer } from 'ws'
 import { checkRequest, clientIp, type RequestHead } from '../src/api/boundary.ts'
 import { buildServer, type Ready, type ServerDeps } from '../src/api/server.ts'
 import { Auth } from '../src/auth/auth.ts'
@@ -11,6 +15,8 @@ import { LeaseLostError } from '../src/db/lease.ts'
 import { UnsupportedStep } from '../src/engine/steps/handler.ts'
 import { NotFound, Refused } from '../src/errors.ts'
 import { InvalidDefinition, VersionConflict } from '../src/works/works.ts'
+import { Permissions } from '../src/session/permissions.ts'
+import { Records } from '../src/session/records.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
 const ORIGIN = 'https://hub.example:8443'
@@ -33,11 +39,13 @@ beforeEach(() => {
   ready = { problems: [] }
   log = ''
   deps = {
-    ctx: hub.ctx, auth, works: hub.works, engine: hub.engine, artifacts: hub.artifacts,
+    ctx: hub.ctx, auth, tokens: hub.tokens, works: hub.works, engine: hub.engine, artifacts: hub.artifacts,
     settings: {
       hub: { port: 47801 }, web: { origins: ['http://localhost:47801', ORIGIN] }, workspaceRoot: hub.dirs.workspaces,
-      limits: { maxActiveSessions: 2, ackTimeoutSec: 120 },
+      limits: { maxOpenSessions: 6, maxActiveSessions: 2, maxSubagentsPerWork: 2, ackTimeoutSec: 120 },
+      sessions: { model: 'opus' },
     },
+    permissions: new Permissions({ ctx: hub.ctx, transport: hub.transport, engine: hub.engine, records: new Records(hub.ctx) }),
     kick: () => {}, ready: async () => ready, log: { write: (line) => void (log += line) },
   }
   app = buildServer(deps)
@@ -432,5 +440,178 @@ describe('Expect가 있는 요청', () => {
   test('모르는 Expect는 표를 거친 뒤 같은 모양의 417이다', async () => {
     expect(answer(await exchange(request(ORIGIN, 'something')))).toEqual([417, { error: expect.any(String) }])
     expect(answer(await exchange(request('https://evil.example', 'something')))[0]).toBe(403)
+  })
+})
+
+describe('업무 세션의 경로 (/session, /hooks)', () => {
+  const definition = (id: string) =>
+    `id: ${id}\nname: n\nproject: p\ntype: document\nlifetime: recurring\ndataPolicy: external_ok\nsteps:\n  - { id: a, kind: agent, goal: g }\n`
+  let bridge: string
+  let hook: string
+  const tokenOf = (workId: string, kind: string) => readFileSync(join(hub.tmp, '.run', workId, `${kind}.token`), 'utf8')
+  const bearer = (token: string): Headers => ({ host: LOCAL, authorization: `Bearer ${token}` })
+
+  beforeEach(() => {
+    hub.register(definition('w1'))
+    hub.register(definition('w2'))
+    bridge = tokenOf('w1', 'bridge')
+    hook = tokenOf('w1', 'hook')
+  })
+
+  test('종류가 맞는 토큰만 받고 어느 업무인지 돌려준다', () => {
+    const verdict = (url: string, token: string, method = 'GET') => checkRequest(head(method, url, bearer(token)), deps)
+    expect(verdict('/session', bridge)).toEqual({ ok: true, work: 'w1' })
+    expect(verdict('/session?x=1', tokenOf('w2', 'bridge'))).toEqual({ ok: true, work: 'w2' })
+    expect(verdict('/hooks/Stop', hook, 'POST')).toEqual({ ok: true, work: 'w1' })
+    expect(verdict('/session', hook)).toMatchObject({ ok: false, status: 401 })
+    expect(verdict('/hooks/Stop', bridge, 'POST')).toMatchObject({ ok: false, status: 401 })
+    // 다른 경로를 여는 열쇠가 아니다.
+    expect(checkRequest(head('GET', '/api/me', { ...web, authorization: `Bearer ${bridge}` }), deps)).toMatchObject({ status: 401 })
+    expect(checkRequest(head('GET', '/ws', { ...web, authorization: `Bearer ${bridge}` }), deps)).toMatchObject({ status: 401 })
+  })
+
+  test('토큰이 없거나 모양이 다르면 401이고, 로그인 쿠키로는 열리지 않는다', () => {
+    for (const [url, token] of [['/session', bridge], ['/hooks/Stop', hook]] as const) {
+      const bad: Headers[] = [
+        { host: LOCAL }, { host: LOCAL, cookie }, bearer(''), bearer('0'.repeat(64)), bearer(` ${token}`), bearer(`${token} `),
+        { host: LOCAL, authorization: token }, { host: LOCAL, authorization: `Basic ${token}` },
+        { host: LOCAL, authorization: [`Bearer ${token}`, `Bearer ${token}`] },
+      ]
+      for (const headers of bad) expect(status('POST', url, headers)).toBe(401)
+      expect(status('POST', `${url}?token=${token}`, { host: LOCAL })).toBe(401)
+    }
+  })
+
+  test.each<[string, Headers]>([
+    ['Origin', { origin: `http://${LOCAL}` }], ['Origin null', { origin: 'null' }], ['빈 Origin', { origin: '' }], ['웹 주소의 Origin', { origin: ORIGIN }],
+    ['X-Forwarded-For', { 'X-Forwarded-For': '127.0.0.1' }], ['모르는 X-Forwarded', { 'x-forwarded-any': '' }],
+    ['Forwarded', { forwarded: 'for=127.0.0.1' }], ['Sec-Fetch-Site', { 'sec-fetch-site': 'none' }],
+    ['웹 주소의 Host', { host: HOST }], ['localhost', { host: 'localhost:47801' }], ['다른 포트', { host: '127.0.0.1:1' }], ['Host 두 개', { host: [LOCAL, LOCAL] }],
+  ])('토큰을 보기 전에 403: %s', (_name, extra) => {
+    const check = vi.spyOn(hub.tokens, 'check')
+    expect(status('GET', '/session', { ...bearer(bridge), ...extra })).toBe(403)
+    expect(status('POST', '/hooks/Stop', { ...bearer(hook), ...extra })).toBe(403)
+    expect(status('POST', '/hooks/Stop', { host: LOCAL, ...extra })).toBe(403)
+    expect(check).not.toHaveBeenCalled()
+  })
+
+  test('다르게 적은 경로는 닫혀 있다', () => {
+    for (const url of ['/session/', '/session/x', '/Session', '/%73ession', '/hooks', '/hooksx', '/HOOKS/Stop', '//hooks/Stop', `http://${LOCAL}/session`]) {
+      expect(status('POST', url, bearer(url.toLowerCase().includes('hook') ? hook : bridge))).toBe(404)
+    }
+  })
+
+  test('휴지통으로 옮기면 바로 401이고, 일시정지한 업무는 그대로 받는다', () => {
+    hub.works.setStatus('w1', 'paused')
+    expect(status('GET', '/session', bearer(bridge))).toBe('ok')
+    hub.works.setStatus('w1', 'archived')
+    hub.works.setStatus('w1', 'trashed')
+    expect(status('GET', '/session', bearer(bridge))).toBe(401)
+    expect(status('POST', '/hooks/Stop', bearer(hook))).toBe(401)
+  })
+
+  test('hook 경로의 처리하는 곳은 확인한 업무 id를 받고, 없으면 404다', async () => {
+    app.post<{ Params: { event: string } }>('/hooks/:event', async (request) => ({ work: request.work, event: request.params.event, session: request.session ?? null }))
+    const post = (url: string, headers: Headers) => inject({ method: 'POST', url, headers, payload: { work: 'w2' } })
+    expect((await post('/hooks/Stop', bearer(hook))).json()).toEqual({ work: 'w1', event: 'Stop', session: null })
+    expect((await post('/hooks/Stop', { host: LOCAL })).statusCode).toBe(401)
+    expect((await post('/hooks/a/b', bearer(hook))).statusCode).toBe(404)
+    expect((await get('/session', bearer(bridge))).statusCode).toBe(404)
+  })
+
+  test('활성화하다 토큰 파일을 못 쓰면 이유를 409로 답한다', async () => {
+    hub.works.create(definition('w3'), {})
+    mkdirSync(join(hub.tmp, '.run', 'w3', 'hook.token'), { recursive: true })
+    writeFileSync(join(hub.tmp, '.run', 'w3', 'hook.token', 'x'), '')
+    const res = await inject({ method: 'POST', url: '/api/works/w3/activate', headers: signedIn, payload: {} })
+    expect([res.statusCode, res.json().error]).toEqual([409, expect.stringContaining('토큰')])
+    expect(hub.works.summary('w3').status).toBe('draft')
+  })
+
+  test('거절은 이유마다 한 번만 남고, 헤더와 질의, 경로의 글자는 남지 않는다', async () => {
+    const secret = 'f'.repeat(64)
+    for (let i = 0; i < 20; i++) {
+      await inject({ method: 'POST', url: `/hooks/path-secret${i}?q=query-secret`, headers: { ...bearer(secret), 'x-other': 'header-secret' }, payload: 'x' })
+      await inject({ method: 'POST', url: '/hooks/%zz', headers: bearer(secret) })
+      await inject({ method: 'POST', url: '/hooks/Stop', headers: { ...bearer(hook), origin: 'https://origin-secret' } })
+      await inject({ method: 'POST', url: '/hooks/Stop', headers: { ...bearer(hook), host: 'host-secret' } })
+      await get('/session', bearer(secret))
+    }
+    const lines = log.trim().split('\n').map((line) => JSON.parse(line).msg as string)
+    expect(lines).toHaveLength(4)
+    expect(lines.filter((msg) => msg.includes('/session'))).toHaveLength(1)
+    for (const each of [secret, hook, bridge, '-secret']) expect(log).not.toContain(each)
+  })
+
+  test('받은 요청의 오류는 남지만 토큰은 남지 않는다', async () => {
+    app.post('/hooks/:event', async () => {
+      throw new Error('hook 오류')
+    })
+    expect((await inject({ method: 'POST', url: '/hooks/Stop', headers: bearer(hook), payload: {} })).statusCode).toBe(500)
+    expect(log).toContain('hook 오류')
+    expect(log).not.toContain(hook)
+  })
+
+  describe('연결 요청', () => {
+    const seen: string[] = []
+    const wss = new WebSocketServer({ noServer: true })
+
+    async function listen(session?: ServerDeps['session']): Promise<number> {
+      await app.close()
+      app = buildServer({ ...deps, session })
+      await app.listen({ host: '127.0.0.1', port: 0 })
+      return (app.server.address() as { port: number }).port
+    }
+    /** 연결되면 101, 아니면 답의 상태. 답한 뒤 서버가 연결을 닫을 때까지 기다린다. */
+    const shake = (port: number, path: string, headers: Record<string, string>, method = 'GET') =>
+      new Promise<number>((resolve, reject) => {
+        const req = httpRequest({
+          host: '127.0.0.1', port, path, method, agent: false,
+          headers: { connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-version': '13', 'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==', ...headers },
+        })
+        req.on('upgrade', (res, socket) => {
+          socket.destroy()
+          resolve(res.statusCode!)
+        })
+        req.on('response', (res) => {
+          res.resume()
+          res.socket.on('close', () => resolve(res.statusCode!))
+        })
+        req.on('error', reject)
+        req.end()
+      })
+    const local = (port: number, token: string) => ({ host: `127.0.0.1:${port}`, authorization: `Bearer ${token}` })
+
+    test('/session은 bridge 토큰으로만 처리하는 곳에 확인한 업무 id와 함께 넘어가고, /ws는 그대로다', async () => {
+      const port = await listen((req, socket, first, workId) => {
+        seen.push(workId)
+        wss.handleUpgrade(req, socket, first, (ws) => ws.send(workId))
+      })
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/session`, { headers: local(port, bridge) })
+      expect(await new Promise((resolve, reject) => ws.on('message', (data) => resolve(String(data))).on('error', reject))).toBe('w1')
+      ws.terminate()
+      expect(await shake(port, '/session', local(port, hook))).toBe(401)
+      expect(await shake(port, '/session', { host: `127.0.0.1:${port}`, cookie })).toBe(401)
+      expect(await shake(port, '/session', { ...local(port, bridge), origin: ORIGIN })).toBe(403)
+      expect(await shake(port, '/session', { ...local(port, bridge), 'x-forwarded-for': '127.0.0.1' })).toBe(403)
+      expect(await shake(port, '/session', { ...local(port, bridge), host: HOST })).toBe(403)
+      expect(await shake(port, '/session', local(port, bridge), 'POST')).toBe(405)
+      expect(await shake(port, '/hooks/Stop', local(port, hook), 'POST')).toBe(404)
+      expect(seen).toEqual(['w1'])
+      expect(await shake(port, '/ws', { host: HOST, origin: ORIGIN, cookie })).toBe(101)
+      expect(await shake(port, '/ws', { host: HOST, origin: ORIGIN, authorization: `Bearer ${bridge}` })).toBe(401)
+      expect(seen).toHaveLength(1)
+      for (const token of [bridge, hook]) expect(log).not.toContain(token)
+    })
+
+    test('처리하는 곳이 없으면 404로 닫고, 처리하다 난 오류는 내용 없는 500이다', async () => {
+      let port = await listen()
+      expect(await shake(port, '/session', local(port, bridge))).toBe(404)
+      port = await listen(() => {
+        throw new Error('처리 오류')
+      })
+      expect(await shake(port, '/session', local(port, bridge))).toBe(500)
+      expect(log).toContain('처리 오류')
+    })
   })
 })

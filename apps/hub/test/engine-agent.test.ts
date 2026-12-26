@@ -4,8 +4,24 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { dirname, join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { LeaseLostError } from '../src/db/lease.ts'
+import { LeaseLostError, writeTx } from '../src/db/lease.ts'
+import { currentInstruction } from '../src/engine/messages.ts'
+import { queueMessage } from '../src/engine/queue.ts'
 import { type Hub, setupHub } from './fakes.ts'
+
+/** 이름 바꾸기가 이만큼 잠긴 파일을 만난다. */
+const locked = vi.hoisted(() => ({ times: 0 }))
+vi.mock('node:fs', async (original) => {
+  const real = await original<typeof import('node:fs')>()
+  const renameSync: typeof real.renameSync = (from, to) => {
+    if (locked.times > 0) {
+      locked.times--
+      throw Object.assign(new Error('EBUSY'), { code: 'EBUSY', syscall: 'rename' })
+    }
+    real.renameSync(from, to)
+  }
+  return { ...real, renameSync }
+})
 
 let h: Hub
 beforeEach(() => { h = setupHub() })
@@ -35,7 +51,7 @@ const refused = (part: string) => ({ ok: false, error: expect.stringContaining(p
 const OK = { ok: true }
 
 const messages = () => h.db.prepare('SELECT * FROM messages ORDER BY rowid').all() as
-  { id: string; work_id: string; run_id: string; step_id: string; direction: string; body: string; state: string; sent_at: number }[]
+  { id: string; work_id: string; run_id: string; step_id: string; kind: string; direction: string; body: string; state: string; sent_at: number; session_key: string | null }[]
 const message = () => messages().at(-1)!.state
 const sent = () => h.transport.sent
 const sentTo = () => sent().map((s) => s.workId)
@@ -54,10 +70,11 @@ test('지시를 보내고 완료 보고를 받으면 산출물을 보관한다',
   const step = h.stepRow('draft')
   expect([h.run(), step.status]).toEqual(['running', 'running'])
   expect(messages()).toMatchObject([
-    { work_id: 'w', run_id: run, step_id: step.id, direction: 'out', state: 'sent', sent_at: h.clock.now() },
+    { work_id: 'w', run_id: run, step_id: step.id, kind: 'instruction', direction: 'out', state: 'sent', sent_at: h.clock.now(), created_at: h.clock.now() },
   ])
   const { id, body } = messages()[0]!
-  expect(sent()).toEqual([{ workId: 'w', msg: { messageId: id, runId: run, stepId: step.id, body } }])
+  expect(id).not.toBe(step.id)
+  expect(sent()).toEqual([{ workId: 'w', msg: { messageId: id, kind: 'instruction', runId: run, stepId: step.id, body } }])
 
   expect(h.engine.ack('w', id)).toEqual(OK)
   expect(message()).toBe('acked')
@@ -344,7 +361,7 @@ test('취소한 실행의 보고를 거부한다', async () => {
   await h.tick()
   write('1')
   await h.engine.cancelRun(run, '그만')
-  expect(message()).toBe('cancelled')
+  expect(messages()[0]!.state).toBe('cancelled')
   expect(complete()).toEqual(refused('끝난 실행입니다 (cancelled)'))
   expect(fail()).toEqual(refused('끝난 실행입니다 (cancelled)'))
   expect(h.engine.ack('w', messages()[0]!.id)).toEqual(refused('끝난 실행입니다 (cancelled)'))
@@ -362,11 +379,11 @@ test('ack는 두 번 와도 받고, 취소한 메시지는 거부한다', async 
   expect(eventCount()).toBe(before)
   h.clock.advance(8 * 3600_000)
   await h.tick()
-  expect(message()).toBe('acked')
+  expect(messages()[0]!.state).toBe('acked')
   write('1')
   complete()
   expect(h.engine.ack('w', id)).toEqual(OK)
-  expect(message()).toBe('done')
+  expect(messages()[0]!.state).toBe('done')
   h.db.prepare("UPDATE messages SET state = 'cancelled'").run()
   expect(h.engine.ack('w', id)).toEqual(refused('취소'))
 })
@@ -535,7 +552,7 @@ test('끝난 단계의 지시는 다시 보내지 않는다', async () => {
   await h.tick()
   await h.engine.cancelRun(run, '그만')
   expect(() => h.engine.resend(messages()[0]!.id)).toThrow('cancelled')
-  expect([message(), sent().length]).toEqual(['cancelled', 1])
+  expect([messages()[0]!.state, sent().length]).toEqual(['cancelled', 1])
 })
 
 test('동시에 Claude를 쓰는 업무는 2개까지다', async () => {
@@ -610,12 +627,13 @@ test.each(['queued', 'sent', 'unconfirmed', 'acked'])('실행이 실패로 끝�
   const run = h.start(agentOnly())
   await h.tick()
   h.db.prepare('UPDATE messages SET state = ?').run(state)
-  h.db.prepare("INSERT INTO messages (id, work_id, run_id, direction, body, state) VALUES ('d', 'w', ?, 'out', 'b', 'done')").run(run)
+  h.db.prepare("INSERT INTO messages (id, work_id, run_id, kind, direction, body, state, created_at) VALUES ('d', 'w', ?, 'note', 'out', 'b', 'done', 1)").run(run)
   // 이 버전이 모르는 상태는 needs_check가 되고 사용자가 실패로 확정한다.
   h.db.prepare("UPDATE steps SET status = 'new_state'").run()
   await h.tick()
   await h.engine.resolveStep(h.stepRow('draft').id, 'failed')
-  expect(messages().map((m) => m.state)).toEqual(['cancelled', 'done'])
+  // 사용자가 확정했으므로 세션에 멈추라고 알린다.
+  expect(messages().map((m) => [m.kind, m.state])).toEqual([['instruction', 'cancelled'], ['note', 'done'], ['cancel', 'queued']])
   expect(h.engine.ack('w', messages()[0]!.id)).toEqual(refused('끝난 실행입니다 (failed)'))
   expect(complete()).toEqual(refused('끝난 실행입니다 (failed)'))
   expect(() => h.engine.resend(messages()[0]!.id)).toThrow('끝난 실행입니다 (failed)')
@@ -665,6 +683,17 @@ test('받은 산출물 뒤의 시도가 실패하면 그 파일을, 남긴 것�
   await h.tick()
   expect(readFileSync(previousFile(), 'utf8')).toBe('쓰다 만 글')
   expect(lastBody()).toContain(LEFT)
+})
+
+test('실패한 시도가 남긴 파일이 잠깐 잠겨 있어도 다음 시도를 실패로 만들지 않는다', async () => {
+  h.start(work([`${DRAFT}, onFail: { retryStep: draft, max: 1 }`]))
+  await h.tick()
+  write('쓰다 만 글')
+  fail()
+  locked.times = 2
+  await h.tick()
+  expect([h.run(), h.step('draft'), h.attempts('draft'), locked.times]).toEqual(['running', 'running', 2, 0])
+  expect(readFileSync(previousFile(), 'utf8')).toBe('쓰다 만 글')
 })
 
 test('실패가 이어져도 마지막으로 남긴 파일을 준다', async () => {
@@ -761,7 +790,7 @@ test('긴 보고는 잘라서 저장하고 얼마나 뺐는지 적는다', async
   // 경계에 걸린 이모지를 반으로 자르지 않는다.
   const long = `${'가'.repeat(9_900)}${'😀'.repeat(3_000)}`
   expect(fail({ reason: long })).toEqual(OK)
-  const reason = h.events('step.status').at(-1).reason as string
+  const { reason } = JSON.parse(h.db.prepare("SELECT result FROM steps WHERE step_key = 'draft' AND attempt = 1").pluck().get() as string) as { reason: string }
   expect(reason.length).toBeLessThanOrEqual(10_000)
   const kept = (text: string) => text.replace(/\n\[\d+자 생략\]$/, '')
   expect(reason).toMatch(/\[\d+자 생략\]$/)
@@ -940,4 +969,197 @@ test('실패 글이 아무리 길어도 수정 요청은 줄이지 않는다', a
   expect(asked()).toBe(request)
   expect(failure()!.length).toBeLessThanOrEqual(10_000)
   expect(failure()!.endsWith(' 마지막 오류')).toBe(true)
+})
+
+type Kind = Parameters<typeof queueMessage>[1]['kind']
+const queue = (kind: Kind, more: { workId?: string; runId?: string; stepId?: string; requestId?: string; body?: string } = {}) =>
+  writeTx(h.ctx, () => queueMessage(h.ctx, { workId: 'w', kind, body: kind, ...more }))
+const stateOf = (id: string) => messages().find((m) => m.id === id)!.state
+const SIDE: Kind[] = ['cancel', 'note', 'answer', 'nudge']
+
+test('이 단계의 지시는 마지막 instruction이나 continue다', async () => {
+  h.start(agentOnly())
+  await h.tick()
+  const { runId, stepId } = args()
+  const current = () => currentInstruction(h.ctx, stepId)?.id
+  const first = messages()[0]!.id
+  expect(current()).toBe(first)
+  queue('note', { runId, stepId })
+  h.db.prepare("INSERT INTO messages (id, work_id, run_id, step_id, kind, direction, body, state, created_at) VALUES ('in', 'w', ?, ?, 'continue', 'in', 'b', 'done', 1)").run(runId, stepId)
+  expect(current()).toBe(first)
+  const next = queue('continue', { runId, stepId })
+  expect(current()).toBe(next)
+  expect(currentInstruction(h.ctx, '없음')).toBeUndefined()
+
+  // 이어서 진행도 지시와 같은 길로 나가고, 보고를 받으면 끝난다.
+  await h.tick()
+  expect(sent().at(-1)!.msg).toMatchObject({ messageId: next, kind: 'continue', runId, stepId })
+  expect(h.engine.ack('w', next)).toEqual(OK)
+  expect(stateOf(next)).toBe('acked')
+  write('1')
+  expect(complete()).toEqual(OK)
+  expect(stateOf(next)).toBe('done')
+})
+
+test('메시지는 writeTx 안에서만 넣고, 같은 요청 id로 두 번 넣을 수 없다', () => {
+  h.register(agentOnly())
+  expect(() => queueMessage(h.ctx, { workId: 'w', kind: 'note', body: 'b' })).toThrow('writeTx')
+  const id = queue('note', { requestId: 'q' })
+  expect(() => queue('note', { requestId: 'q' })).toThrow(/UNIQUE/)
+  expect(messages()).toMatchObject([
+    { id, work_id: 'w', run_id: null, step_id: null, kind: 'note', direction: 'out', body: 'note', state: 'queued', request_id: 'q', created_at: h.clock.now() },
+  ])
+})
+
+test('지시가 아닌 메시지는 넣은 순서대로 한 번씩 보내고, ack가 오면 끝난다', async () => {
+  const runId = h.start(agentOnly())
+  await h.tick()
+  const ids = SIDE.map((kind) => queue(kind, { runId }))
+  await h.tick()
+  await h.tick()
+  expect(sent().slice(1)).toEqual(SIDE.map((kind, i) => ({ workId: 'w', msg: { messageId: ids[i], kind, runId, body: kind } })))
+  for (const id of ids) {
+    expect(h.engine.ack('w', id)).toEqual(OK)
+    const before = eventCount()
+    expect(h.engine.ack('w', id)).toEqual(OK)
+    expect([stateOf(id), eventCount()]).toEqual(['done', before])
+  }
+  // 지시는 보고가 와야 끝난다.
+  expect(h.engine.ack('w', messages()[0]!.id)).toEqual(OK)
+  expect(messages()[0]!.state).toBe('acked')
+})
+
+test('ack는 보낼 때 열려 있던 세션의 것이라, 세션이 바뀐 뒤에 늦게 와도 이어서 진행을 보낸다', async () => {
+  h.start(agentOnly())
+  await h.tick()
+  const { id } = messages()[0]!
+  expect(messages()[0]!.session_key).toBe('i1:s1')
+  h.transport.keys.set('w', 'i1:s2')
+  expect(h.engine.ack('w', id)).toEqual(OK)
+  expect(messages()[0]).toMatchObject({ state: 'acked', session_key: 'i1:s1' })
+  await h.tick()
+  expect(sent().map((s) => s.msg.kind)).toEqual(['instruction', 'continue'])
+  expect(messages().at(-1)!.session_key).toBe('i1:s2')
+})
+
+test('다시 보내면 그때 열려 있는 세션의 것이 된다', async () => {
+  h.start(agentOnly())
+  await h.tick()
+  h.clock.advance(120_000)
+  await h.tick()
+  h.transport.keys.set('w', 'i2:s2')
+  h.engine.resend(messages()[0]!.id)
+  expect(messages()[0]).toMatchObject({ state: 'sent', session_key: 'i2:s2' })
+})
+
+test('확인 메시지는 엔진이 보내지 않는다', async () => {
+  h.register(agentOnly())
+  const id = queue('probe')
+  await h.tick()
+  expect([sent(), stateOf(id)]).toEqual([[], 'queued'])
+})
+
+test('지시가 아닌 메시지는 세션 자리를 쓰지 않는다', async () => {
+  h.close()
+  h = setupHub({ limits: { maxActiveSessions: 1, ackTimeoutSec: 120 } })
+  h.register(agentOnly('w3'))
+  h.start(agentOnly('w'))
+  await h.tick()
+  queue('note', { workId: 'w3' })
+  await h.tick()
+  expect(sentTo()).toEqual(['w', 'w3'])
+  write('1')
+  complete()
+  h.start(agentOnly('w2'))
+  await h.tick()
+  expect(sentTo()).toEqual(['w', 'w3', 'w2'])
+})
+
+test('세션이 없으면 기다렸다가 연결된 뒤에 보낸다', async () => {
+  h.register(agentOnly())
+  const id = queue('note')
+  h.transport.offline('w')
+  await h.tick()
+  expect([sent().length, stateOf(id)]).toEqual([0, 'queued'])
+  h.transport.online('w')
+  await h.tick()
+  expect([sent().length, stateOf(id)]).toEqual([1, 'sent'])
+})
+
+test('활성이 아닌 업무와 끝난 실행에는 취소만 보낸다', async () => {
+  h.register(agentOnly())
+  h.works.setStatus('w', 'paused')
+  const paused = SIDE.map((kind) => queue(kind))
+  await h.tick()
+  expect(paused.map(stateOf)).toEqual(['sent', 'queued', 'queued', 'queued'])
+  h.works.setStatus('w', 'active')
+  await h.tick()
+  expect(paused.map(stateOf)).toEqual(['sent', 'sent', 'sent', 'sent'])
+
+  const runId = h.startRun('w')
+  await h.engine.cancelRun(runId, '그만')
+  const ended = SIDE.map((kind) => queue(kind, { runId }))
+  await h.tick()
+  expect(ended.map(stateOf)).toEqual(['sent', 'queued', 'queued', 'queued'])
+})
+
+test('앞의 메시지를 보내는 사이에 일시정지하거나 멈추면 다음 것을 보내지 않는다', async () => {
+  h.register(agentOnly())
+  const ids = [queue('note'), queue('note'), queue('note')]
+  const once = (then: () => void) => {
+    h.transport.beforeSend = () => {
+      h.transport.beforeSend = undefined
+      then()
+    }
+  }
+  once(() => h.works.setStatus('w', 'paused'))
+  await h.tick()
+  expect(ids.map(stateOf)).toEqual(['sent', 'queued', 'queued'])
+  h.works.setStatus('w', 'active')
+  once(() => void h.engine.stop())
+  await h.tick()
+  expect(ids.map(stateOf)).toEqual(['sent', 'sent', 'queued'])
+})
+
+test('지시가 아닌 메시지도 전송 실패는 기록만 하고, ack가 없으면 unconfirmed가 되어 사용자가 다시 보낸다', async () => {
+  const runId = h.start(agentOnly())
+  await h.tick()
+  // 취소가 cancel을 넣는다.
+  await h.engine.cancelRun(runId, '그만')
+  h.transport.failing = true
+  const ids = [messages().at(-1)!.id, queue('note')]
+  await h.tick()
+  await h.tick()
+  expect(h.events('messages.send_failed').map((e: { id: string }) => e.id)).toEqual(ids)
+  expect(ids.map(stateOf)).toEqual(['sent', 'sent'])
+  h.transport.failing = false
+  expect(() => h.engine.resend(ids[1]!)).toThrow('sent')
+  h.clock.advance(120_000 - 1)
+  await h.tick()
+  expect(ids.map(stateOf)).toEqual(['sent', 'sent'])
+  h.clock.advance(1)
+  await h.tick()
+  expect([ids.map(stateOf), sent().length]).toEqual([['unconfirmed', 'unconfirmed'], 1])
+
+  h.works.setStatus('w', 'paused')
+  expect(() => h.engine.resend(ids[1]!)).toThrow('활성')
+  h.engine.resend(ids[0]!)
+  h.works.setStatus('w', 'active')
+  h.engine.resend(ids[1]!)
+  expect(sent().slice(1).map((s) => s.msg.messageId)).toEqual(ids)
+  expect(h.engine.ack('w', ids[0]!)).toEqual(OK)
+  expect(ids.map(stateOf)).toEqual(['done', 'sent'])
+})
+
+test('끝난 실행의 메모는 다시 보내지 않는다', async () => {
+  const runId = h.start(agentOnly())
+  await h.tick()
+  const id = queue('note', { runId })
+  await h.tick()
+  write('1')
+  complete()
+  h.clock.advance(120_000)
+  await h.tick()
+  expect([h.run(), stateOf(id)]).toEqual(['succeeded', 'unconfirmed'])
+  expect(() => h.engine.resend(id)).toThrow('끝난 실행입니다 (succeeded)')
 })

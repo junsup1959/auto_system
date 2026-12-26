@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { setTimeout } from 'node:timers/promises'
 import type { SessionTransport } from '@hub/protocol'
 import { buildServer, type ServerDeps } from './api/server.ts'
+import { serveSessions, sessionUpgrade } from './api/session.ts'
 import { ArtifactStore } from './artifacts/store.ts'
 import { Auth } from './auth/auth.ts'
 import { hubPaths, loadSettings, type Settings } from './config.ts'
@@ -12,24 +13,26 @@ import { acquireLease, assertLease, type Ctx, type Lease, LeaseLostError, releas
 import { migrate } from './db/migrate.ts'
 import { type Db, openDb } from './db/open.ts'
 import { Engine } from './engine/engine.ts'
+import { removeLeftovers } from './engine/prepare.ts'
 import { Refused } from './errors.ts'
 import { Loop, withoutRepeats } from './loop.ts'
 import { RunnerClient } from './runner/client.ts'
+import { ChannelTransport } from './session/channel.ts'
+import { SessionHooks } from './session/hooks.ts'
+import { Permissions } from './session/permissions.ts'
+import { Records } from './session/records.ts'
+import { WorkTokens } from './session/tokens.ts'
+import { Usage } from './session/usage.ts'
 import { Works } from './works/works.ts'
 
 /** 꺼진 Hub의 자리를 새 Hub가 기다리는 시간의 상한 */
 const LEASE_MS = 15_000
 const WAIT_MS = 500
 
-/** bridge(1-4)가 없는 동안의 세션. 모두 연결되지 않아 agent 단계는 기다린다. */
-const OFFLINE: SessionTransport = {
-  send: async () => { throw new Error('세션이 연결되지 않았습니다') },
-  status: () => 'offline',
-}
-
 export interface HubOptions {
   /** 운영 폴더 */
   root: string
+  /** 없으면 업무 세션의 bridge를 /session으로 받는다. */
   transport?: SessionTransport
   /** 다른 Hub가 이 폴더를 쓰고 있어 기다리기 시작했다. */
   onWaiting?(): void
@@ -38,6 +41,8 @@ export interface HubOptions {
   /** 뜨기 전에 취소하면 그 이유로 거부한다. */
   signal?: AbortSignal
   log?: ServerDeps['log']
+  /** 토큰이 든 폴더를 다른 계정이 읽지 못하게 한다. 실패하면 기록만 남기고 뜬다. */
+  protect?(dir: string): Promise<void>
   /** 시험만 줄인다. */
   leaseMs?: number
 }
@@ -93,20 +98,34 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const paths = hubPaths(opts.root)
   const { workspaceRoot, limits } = settings
   const artifacts = new ArtifactStore(paths.artifacts)
-  const works = new Works(ctx, { works: paths.works, versions: paths.versions, workspaces: workspaceRoot, jobs: paths.jobs }, artifacts)
+  const tokens = new WorkTokens(ctx, paths.run)
+  const works = new Works(ctx, { works: paths.works, versions: paths.versions, workspaces: workspaceRoot, jobs: paths.jobs }, artifacts, tokens)
   const auth = new Auth(ctx)
   const runner = new RunnerClient({ dataDir: paths.dataDir })
   const logRunError = withoutRepeats((what, err) => log(what, err))
-  const engine = new Engine({
-    ctx, works, artifacts, runner, workspaceRoot, limits, transport: opts.transport ?? OFFLINE,
-    onRunError: (id, error) => logRunError(`실행을 진행하지 못했습니다: ${id}`, error),
+  const logSession = withoutRepeats((what, err) => log(what, err))
+  const records = new Records(ctx)
+  const channel = opts.transport ? undefined : new ChannelTransport({
+    ctx, ackTimeoutSec: limits.ackTimeoutSec, engine: () => engine, permissions: () => permissions, clean: (text) => records.cleanText(text),
+    hookTokenLive: (workId, hash) => tokens.isLive(workId, 'hook', hash),
+    kick: () => kick(), log: (what, error) => logSession(what, error),
   })
+  const transport = opts.transport ?? channel!
+  const engine: Engine = new Engine({
+    ctx, works, artifacts, runner, workspaceRoot, limits, transport,
+    onRunError: (id, error) => logRunError(id === undefined ? '세션에 메시지를 보내지 못했습니다' : `실행을 진행하지 못했습니다: ${id}`, error),
+  })
+  const permissions: Permissions = new Permissions({ ctx, transport, engine, records })
   let loop: Loop | undefined
   const log = (what: string, err: unknown) => app.log.error({ err }, what)
   let lost = false
   const kick = () => loop?.kick()
+  const hooks = channel && new SessionHooks({ ctx, engine, channel, permissions, records, kick, log: (what, error) => logSession(what, error) })
+  const usage = channel && new Usage({ ctx, log: (what, error) => logSession(what, error) })
   const app = buildServer({
-    ctx, auth, works, engine, artifacts, settings, kick, log: opts.log, lost: () => lost,
+    ctx, auth, tokens, works, engine, artifacts, settings, kick, hooks, usage, permissions, log: opts.log, lost: () => lost,
+    session: channel && sessionUpgrade(channel, tokens), sessionState: channel && ((workId) => channel.detail(workId)),
+    seats: channel && (() => channel.seats()),
     async ready() {
       // DB도 읽어 본다.
       assertLease(ctx)
@@ -119,9 +138,18 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
     },
   })
 
+  if (channel) serveSessions(app, ctx, channel)
   if (opts.log) ctx.log = log
 
   try {
+    try {
+      await opts.protect?.(paths.run)
+    } catch (error) {
+      log(`업무 토큰 폴더를 지키지 못해 이 PC의 다른 계정이 토큰을 읽을 수 있습니다: ${paths.run}. ${(error as Error).message}`, error)
+    }
+    // 앞의 Hub가 토큰을 바꾸다 꺼졌을 수 있다. 세션이 붙기 전에 맞춘다.
+    tokens.ensureAll()
+    channel?.listening()
     await app.listen({ host: '127.0.0.1', port: settings.hub.port })
     opts.signal?.throwIfAborted()
   } catch (error) {
@@ -132,12 +160,18 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
     throw new Refused(`포트 ${settings.hub.port}을 열 수 없습니다. ${why}. 그 프로그램을 끄거나 config/settings.yaml의 hub.port를 바꾸세요`)
   }
 
+  /** 하던 정리 작업이 오래 닫기를 막지 않게 한다. */
+  const leaving = new AbortController()
   loop = new Loop({
     renew: () => renewLease(db, lease, leaseMs, ctx.clock.now()),
     tick: () => engine.tick(),
     async housekeep() {
       // 하나가 계속 실패해도 다른 것은 한다.
-      for (const [what, work] of [['끝난 로그인', () => auth.deleteEnded()], ['휴지통', () => works.purgeExpired()]] as const) {
+      const chores = [
+        ['끝난 로그인', () => auth.deleteEnded()], ['휴지통', () => works.purgeExpired()], ['도구 기록', () => records.deleteOld()],
+        ['꺼진 복사의 임시 폴더', () => removeLeftovers(ctx, workspaceRoot, leaving.signal)],
+      ] as const
+      for (const [what, work] of chores) {
         try {
           await work()
         } catch (error) {
@@ -157,10 +191,11 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
 
   let closing: Promise<void> | undefined
   async function shutdown(running: Loop): Promise<void> {
+    leaving.abort()
     const cleaned = running.stop()
     const errors: unknown[] = []
     const stopEngine = async () => {
-      for (const { runId, doing } of await engine.stop()) app.log.warn(`끝나기를 기다리다 그만뒀습니다: ${runId} ${doing}`)
+      for (const { runId, doing } of await engine.stop()) app.log.warn(`끝나기를 기다리다 그만뒀습니다: ${runId === undefined ? '' : `${runId} `}${doing}`)
     }
     // 하나가 실패해도 lease는 내려놓는다. 답을 못 받고 남은 요청은 닫힌 DB를 만나 오류로 끝나고 기록만 남는다.
     const steps = [

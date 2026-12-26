@@ -1,8 +1,8 @@
-import { rmSync } from 'node:fs'
 import { extname, join } from 'node:path'
 import type { JobReport, JobSpec } from '@hub/protocol'
 import { appendEvent } from '../../db/events.ts'
 import { assertLease, type Ctx, writeTx } from '../../db/lease.ts'
+import { removeWaiting } from '../../locked.ts'
 import { transition } from '../transition.ts'
 import {
   type Deps, failStep, needsCheck, outputOf, outputPath, type RunRow, type Step, type StepHandler, storeOutput, type Task,
@@ -103,7 +103,7 @@ function buildSpec({ interpreters, works }: Deps, { run, row, dir }: Task, step:
   const output = outputOf(step)
   if (output !== undefined) {
     try {
-      rmSync(outputPath(dir, output), { recursive: true, force: true })
+      removeWaiting(outputPath(dir, output))
     } catch (error) {
       return `이전 산출물을 지울 수 없습니다: ${output} (${(error as Error).message})`
     }

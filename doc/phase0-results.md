@@ -1,7 +1,7 @@
 # 0단계 결과: 통신 검증
 
-- 최종 수정일: 2026-12-25
-- 변경 요약: 16번(장시간 유휴) 통과 결과 추가
+- 최종 수정일: 2026-12-27
+- 변경 요약: 실제 업무 세션으로 끝까지 해 본 결과(1-4)를 더하고, 확인한 항목과 아직 확인하지 못한 항목을 나눔
 - 사용자 확인: 2026-12-25 확인받고 1단계로 넘어감. 그 뒤 16번 결과를 추가했다
 
 ## 결론
@@ -68,6 +68,51 @@
 | `Stop` | http | `background_tasks`, `last_assistant_message`, `session_crons`, `stop_hook_active`, `permission_mode`, `model`, `effort`, `context_window`, `prompt_id` |
 
 `agent_id`와 `agent_type`은 서브에이전트의 이벤트에만 있다.
+
+## 1-4에서 더 확인한 것
+
+2026-12-27에 Claude Code 2.1.358로 실제 세션을 열어 확인했다. 플러그인은 `apps/bridge/marketplace`, 채널 허용은 `scripts/channel-policy.ps1`을 썼다. 시험 코드는 커밋 `68cd7bf`에 남아 있고 지금은 지웠다.
+
+| 확인한 것 | 결과 |
+|---|---|
+| 플러그인이 실행되는 위치 | 로컬 폴더 마켓플레이스라 복사하지 않고 저장소에서 바로 실행된다 |
+| 플러그인 `.mcp.json`의 `env`에 쓴 `${WORK_ID}` 등 | 세션을 연 환경 변수의 값으로 바뀐다. `OTEL_*`는 bridge에 전달되지 않는다 |
+| `--session-id`로 준 값 | hook의 `session_id`와 같다. `SessionStart`가 bridge 연결보다 0.5~1초 먼저 온다 |
+| `--setting-sources project,local` | 로그인이 유지되고 채널이 등록된다. 메시지를 보내고 1.6초, 3.0초 뒤에 `ack`가 왔다 |
+| `--resume` | `session_id`와 기억이 유지되고 새 bridge가 연결된다 |
+| `permissions.deny`의 `Read(//c/...)` | 토큰 파일 읽기가 막힌다 |
+| 사용량(`claude_code.api_request`) | `http/json`과 토큰 헤더로 온다. `query_source`는 메인이 `repl_main_thread`, 서브에이전트가 `agent:builtin:Explore`, 한도 확인이 `quota_check`다. 공식 문서도 이 이벤트의 메인을 `repl_main_thread`로 적는다(2026-12-27 확인). `main`, `subagent`는 통계(metric)의 값이다. 이름이 여러 가지라 앞부분으로 구분한다 |
+| 메인 세션의 `Stop` | 서브에이전트가 도는 동안에도 온다. 이때 `background_tasks`가 1개였다 |
+| 첫 요청의 토큰 | 약 2만 8,600개. 0단계(약 2만 8천)보다 줄지 않았다. 도구를 줄인 뒤의 값은 아래 표에 있다 |
+
+설계에 반영할 점:
+
+- 사용자 설정과 claude.ai 커넥터를 꺼도 `mcp__claude-artifacts__*`(게시), `mcp__claude-in-chrome__*`, `mcp__plugin_claude-platform_docs__*` 도구가 남는다. `deny`와 `--no-chrome`으로 사라지지만 대신 내장 도구 `Artifact`가 나타난다. 외부 반영은 Hub만 하므로, 막을 것을 적는 대신 **쓸 도구만 `--tools`로 허용한다.**
+- 세션의 Bash는 환경 변수 `HUB_HOOK_TOKEN`을 볼 수 있다. 그 업무의 hook 기록만 보낼 수 있는 토큰이지만, 저장하는 도구 기록에서는 값을 가린다.
+
+### 완성한 업무 세션으로 확인한 것
+
+2026-12-27에 `scripts/start-work.ps1`로 연 Claude Code 2.1.358 세션(Max 구독)과 시험용 Hub, 예시 업무(`scripts/dev-works/`)로 확인했다. 토큰을 일반 CLI와 비교한 결과는 [token-comparison.md](token-comparison.md)에 있다.
+
+| 확인한 것 | 결과 |
+|---|---|
+| 처음 열기 | 플러그인 설치, 폴더 신뢰, 연결, 확인 메시지의 `ack`, 지시(3.7초 만에 `ack`), 단계 완료, 승인, `file.publish`까지 갔다 |
+| 대화형 세션의 `--tools`, `--no-chrome`, `disableBundledSkills` | 정한 도구만 남는다. 다만 `WebFetch`는 메인에 없다. 내장 `web-fetch` 서브에이전트가 대신하며 공식 문서와 같다 |
+| 도구를 줄인 뒤 첫 요청의 토큰 | 캐시 쓰기 12,379개. 줄이기 전에는 약 2만 8,600개였다 |
+| 구독 사용 | `/status`에 Max 계정으로 나온다 |
+| 거부 규칙 | `.run`의 토큰을 `Read`(대소문자를 바꾼 경로 포함), Bash의 `head`, `Grep`으로 읽지 못하고, 운영 폴더와 `.claude`에 쓰지 못한다 |
+| 내장 서브에이전트 | 막기 전에는 `claude-code-guide`가 스스로 돌아 약 1만 4,700토큰을 썼다. `web-fetch`만 남기고 막았다 |
+| 내장 플러그인 `claude-platform` | 도구를 막아도 안내문이 문맥에 들어왔다. `enabledPlugins`로 끈 뒤 없어졌다 |
+| 사용량 | 헤더 2개가 모두 오고 실행에 더해진다. `/clear` 뒤에도 `event.sequence`가 이어져 빠진 것으로 표시되지 않는다 |
+| 단계 도중의 취소 | 4.3초 만에 `cancel`에 `ack`했다. 이미 돌던 명령은 끝까지 갔고 새 도구는 쓰지 않았다 |
+| 닫고 다시 열기 | 닫으면 실행이 `waiting_session`, 다시 열면 같은 세션 id로 이어 가며 "이어서 진행"을 받는다 |
+| 창을 닫는 방법 | Ctrl+C로 끝내면 터미널을 그대로 쓸 수 있다. 창의 X로 닫으면 바로 `offline`이 된다 |
+| 도구 승인 | 터미널에서 답하면 Hub의 승인이 `PC에서 처리됨`으로 닫힌다. Hub에서 허용하면 1.8초 만에 반영되고 터미널의 확인 창이 저절로 닫힌다. 늦은 답은 `applied: false`다 |
+| 질문(`request_decision`) | 터미널에 답해도 Hub의 질문은 닫히지 않는다. 답은 Hub에서만 하도록 공통 지침을 고쳤다 |
+| `/clear` | 새 세션 id가 오고 창과 연결은 그대로다 |
+| `-All`과 두 업무 동시 진행 | 업무마다 창이 열리고 지시와 보고가 섞이지 않는다 |
+| 채널이 등록되지 않은 세션 | 127초 뒤 `no_channel`이 되고 실행은 `waiting_session`에 머문다 |
+| 이미 열린 업무를 또 열기 | 거절한다 |
 
 ## 1단계 설계에 반영할 점
 
@@ -152,14 +197,15 @@
 
 - 4시간보다 긴 유휴(예: 밤새 켜 둔 세션)
 - `StopFailure`: 네트워크를 끊거나 한도에 도달해야 재현된다
-- 터미널 창을 닫을 때 `SessionEnd`가 오는지 (`/exit`와 `/clear`에서는 왔다)
 - PC 절전에서 깨어난 뒤의 연결
+- `start-work`를 강제로 끝냈을 때 `claude`도 끝나는지
+- 저장된 대화가 없는 세션 id로 `--resume`했을 때의 동작
+- 관리 정책을 바꾼 뒤 데스크톱 앱에서 WSL 세션이 열리는지
+- `work-researcher`가 `WebFetch`를 쓸 수 있는지. `--tools`와 서브에이전트 정의에 적었지만 메인에는 이 도구가 없다
 
 ## 정한 것
 
 - 업무 세션은 네이티브 Windows에서만 연다. WSL 세션은 사용자가 데스크톱 앱에서 이 시스템과 별개로 쓴다.
 - Windows 로그인 때 업무 세션을 자동으로 연다.
 
-## 사용자가 정할 것
-
-1. 업무 세션에서 `rtk` 같은 전역 hook을 그대로 둘지, 막을지
+- 업무 세션에서는 `rtk`를 쓰지 않는다. 2026-12-27에 사용자가 PC 전역 설정에서도 지우게 했다.
