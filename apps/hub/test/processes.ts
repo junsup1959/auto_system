@@ -1,6 +1,7 @@
 // 실제 프로세스를 띄우는 시험이 함께 쓰는 것
 import { type ChildProcess, spawn } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 
@@ -27,6 +28,20 @@ export const alive = (pid: number): boolean => {
     return true
   } catch {
     return false
+  }
+}
+
+/**
+ * 한 번 비운 뒤 Hub가 다시 열 포트. 다른 시험이 포트 0으로 받는 범위(49152부터) 밖에서 고르므로 그사이 빼앗기지 않는다.
+ */
+export async function quietPort(): Promise<number> {
+  for (;;) {
+    const port = 20_000 + Math.floor(Math.random() * 20_000)
+    const server = createServer()
+    const free = await new Promise<boolean>((resolve) => server.once('error', () => resolve(false)).listen(port, '127.0.0.1', () => resolve(true)))
+    if (!free) continue
+    await new Promise((resolve) => server.close(resolve))
+    return port
   }
 }
 
