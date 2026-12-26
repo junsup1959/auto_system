@@ -1,0 +1,8 @@
+{
+  "name": "hub-local",
+  "description": "나의 업무 자동화 구축의 로컬 플러그인",
+  "owner": { "name": "auto_system" },
+  "plugins": [
+    { "name": "hub-bridge", "source": "./plugins/hub-bridge", "description": "업무 세션을 Hub에 연결한다" }
+  ]
+}
