@@ -471,6 +471,24 @@ test('hook이 온 뒤로 30분을 센다', async () => {
   expect(messages('nudge')).toHaveLength(1)
 })
 
+test('이미 물었어도 답을 보낸 뒤에 다시 조용하면 한 번 더 묻는다', async () => {
+  await working()
+  h.clock.advance(QUIET)
+  await h.tick()
+  ackLast('nudge')
+  ask()
+  reply()
+  await h.tick()
+  // 답을 확인하지 않고 끝난 턴은 세지 않으므로 이 물음이 없으면 실행이 멈춘 채 남는다.
+  expect(h.engine.turnEnded('w')).toEqual({})
+  h.clock.advance(120_000)
+  await h.tick()
+  expect(last('answer').state).toBe('unconfirmed')
+  h.clock.advance(QUIET)
+  for (let i = 0; i < 3; i++) await h.tick()
+  expect(messages('nudge')).toHaveLength(2)
+})
+
 test('답을 기다린 시간은 조용한 시간으로 세지 않는다', async () => {
   await working()
   ask()

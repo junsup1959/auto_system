@@ -273,6 +273,8 @@ export function answerDecision({ ctx }: Deps, approvalId: string, text: string, 
       .run(text, by.user, ctx.clock.now(), approvalId)
     const body = `run_id ${found.run_id}, step_id ${found.step_id}에서 물은 것의 답이다. 이 답으로 단계를 이어서 한다.\n\n질문: ${question}\n답: ${text}`
     queueMessage(ctx, { workId: found.work_id, runId: found.run_id, stepId: found.step_id, kind: 'answer', body })
+    // 답을 받지 못하고 멈출 수 있으므로 조용할 때 묻는 것을 한 번 더 할 수 있게 한다.
+    ctx.db.prepare(`UPDATE messages SET nudged_at = NULL WHERE step_id = ? AND direction = 'out' AND kind = 'instruction'`).run(found.step_id)
     transition(ctx, 'run', found.run_id, 'running', { reason: '사용자가 답했습니다' })
     return { applied: true, state: 'approved' }
   })

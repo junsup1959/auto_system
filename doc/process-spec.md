@@ -323,7 +323,7 @@
 | `turnEnded`: 지시가 `acked`인데 보고 없이 턴이 끝남 | 처음이면 `messages.report_asked` 이벤트를 남기고 되물을 글(`ask`)을 돌려준다. 같은 지시에서 또 끝나면 단계와 실행이 `needs_check`다 |
 | `turnFailed`: 턴이 `rate_limit`로 끝남 | 실행이 `waiting_limit`. 단계는 `running` 그대로다. 사용자가 `resumeRun`으로 이어 간다 |
 | `turnFailed`: 그 밖의 오류 | 단계와 실행이 `needs_check`. 이유에는 오류의 종류(`server_error` 등)만 남긴다. 종류의 모양(영문자, 숫자, 밑줄 50자까지)이 아니면 `알 수 없는 오류`로 적는다 |
-| 30분 동안 조용함 | `nudge`를 넣고 지시의 `nudged_at`을 적는다. 지시마다 한 번이다 |
+| 30분 동안 조용함 | `nudge`를 넣고 지시의 `nudged_at`을 적는다. 지시마다 한 번이고, 사용자가 질문에 답하면 다시 한 번 물을 수 있다 |
 
 - 되물었는지는 이벤트에서 읽으므로 Hub가 다시 떠도 한 번이다. 이어서 진행은 새 지시라 다시 센다.
 - 지시가 아직 `sent`이거나, 실행이 `waiting_input`이거나, 새로 열린 세션이 아직 이어서 진행을 받지 않았으면 `turnEnded`는 아무것도 하지 않는다. `turnFailed`는 `ack` 전에 한도에 걸릴 수 있어 `sent`와 `unconfirmed`에서도 처리한다.

@@ -97,6 +97,7 @@
 | 1-5 | 세션이 보낸 글(답, 질문, 도구 승인의 내용)은 글자로만 보여 준다. `truncated`면 전체 내용이 아니라고 적는다 |
 | 1-5 | 개발하는 동안 `.claude/launch.json`의 `hub`로 서버를 켜 두고 주소를 알려 준다 |
 | 1-5 | `sessions.model`과 `sessions.context_used`는 아직 채우지 않는다. 1-6에서 `0001_init.sql`이 굳기 전에 채우거나 지운다 |
+| 1-5 | hook 토큰이 바뀌어 거절한 창은 API에서 `offline`으로만 보인다. 열린 창을 닫고 다시 열어야 한다는 이유를 화면에 보여 준다 |
 | 1-5 | 다음에 실제 세션을 열 때 `work-researcher`가 `WebFetch`를 쓸 수 있는지 확인한다 |
 | 1-5 | `dev-api.mjs usage --since`는 그 시각보다 앞에 남은 `sessions.usage_unchecked`를 보여 주지 않는다. 이벤트는 업무와 이유마다 한 번뿐이라 빠진 것이 없는 것처럼 보인다 |
 | 1-5 | 창을 닫을 때 마지막 사용량 묶음을 잃었을 수 있다는 것을 화면에 어떻게 적을지 정한다. 이때는 `partial`이 켜지지 않는다 |
