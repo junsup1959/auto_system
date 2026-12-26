@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 현재 상태
 
-'나의 업무 자동화 구축'(Windows PC 1대, 사용자 1명) 프로젝트의 저장소다. 지금은 실행 엔진(`packages/protocol`, `apps/hub`의 라이브러리)과 스크립트를 실행하는 Runner 프로세스(`apps/runner`)까지 있고, Hub 서버, bridge, 웹, Supervisor는 아직 없다. 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
+'나의 업무 자동화 구축'(Windows PC 1대, 사용자 1명) 프로젝트의 저장소다. 지금은 엔진, 로그인, API, 실시간 이벤트를 묶은 Hub 프로세스(`apps/hub`)와 스크립트를 실행하는 Runner 프로세스(`apps/runner`)까지 있고, bridge, 웹, Supervisor는 아직 없다. 그래서 `agent` 단계는 세션을 기다리기만 한다. 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
 
 - `[확정]`은 바꾸지 않는다. `[기본값]`을 바꾸려면 이유를 먼저 설명한다. `[검증]`은 0단계에서 실제로 확인한다.
 - 유료 서비스와 유료 MCP는 추가하지 않는다.
@@ -27,13 +27,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 명령
 
-TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). 준비는 Node.js 24 이상과 pnpm을 설치한 뒤 `pnpm install`이다.
+TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). 준비는 Node.js 24.16 이상과 pnpm을 설치한 뒤 `pnpm install`이다.
 
 | 용도 | 명령 |
 |---|---|
 | 전체 테스트 (`automation-hub`의 `testCommand`) | `pnpm test:all` |
 | 테스트 1개 (Vitest 표준) | `pnpm vitest run <파일> -t "<이름>"` |
 | 타입 검사만 | `pnpm typecheck` |
+| 사용자 만들기 (Hub를 끈 상태, 터미널에서 직접) | `node apps/hub/src/auth/create-user.ts <운영 폴더>` (`--reset`) |
+| Runner 띄우기 | `node apps/runner/src/main.ts <운영 폴더>/data` |
+| Hub 띄우기 | `node apps/hub/src/main.ts <운영 폴더>` |
 
 아래는 아직 없다. 설계가 정한 이름이므로 만들 때 따르고, 만들면 위 표로 옮긴다.
 
