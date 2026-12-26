@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs'
 import { type ApprovalState, showSource } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, writeTx } from '../db/lease.ts'
+import { NotFound, Refused } from '../errors.ts'
 import type { StepRow } from '../engine/graph.ts'
 import {
   type Deps, latestSteps, outputOf, rewindTo, type Step, type Task, UnsupportedStep,
@@ -115,18 +116,18 @@ const filled = (value: unknown): boolean => typeof value === 'string' && value.t
 
 /** 받을 수 없는 판정이면 던지고, 저장할 사유를 돌려준다. 타입을 믿지 않는다. */
 function checkedReason(step: Step, d: Decision): string | null {
-  if (typeof d !== 'object' || d === null) throw new Error('판정 요청의 형식이 맞지 않습니다')
-  if (!filled(d.artifactHash)) throw new Error('보여 준 내용의 해시(artifactHash)가 필요합니다')
-  if (!filled(d.by)) throw new Error('판정한 사람(by)이 필요합니다')
-  if (d.via !== 'web') throw new Error(`승인을 받지 않는 경로(via)입니다: ${d.via}`)
+  if (typeof d !== 'object' || d === null) throw new Refused('판정 요청의 형식이 맞지 않습니다')
+  if (!filled(d.artifactHash)) throw new Refused('보여 준 내용의 해시(artifactHash)가 필요합니다')
+  if (!filled(d.by)) throw new Refused('판정한 사람(by)이 필요합니다')
+  if (d.via !== 'web') throw new Refused(`승인을 받지 않는 경로(via)입니다: ${d.via}`)
   const { verdict, reason } = d
-  if (verdict !== 'approve' && verdict !== 'changes' && verdict !== 'reject') throw new Error(`모르는 판정입니다: ${verdict}`)
-  if (reason !== undefined && typeof reason !== 'string') throw new Error('사유는 글자여야 합니다')
+  if (verdict !== 'approve' && verdict !== 'changes' && verdict !== 'reject') throw new Refused(`모르는 판정입니다: ${verdict}`)
+  if (reason !== undefined && typeof reason !== 'string') throw new Refused('사유는 글자여야 합니다')
   const given = reason?.trim() ? reason : null
-  if (given === null && verdict !== 'approve') throw new Error('반려와 수정 요청에는 사유가 필요합니다')
-  if (reason !== undefined && reason.length > MAX_REASON) throw new Error(`사유는 ${MAX_REASON}자까지 적을 수 있습니다`)
+  if (given === null && verdict !== 'approve') throw new Refused('반려와 수정 요청에는 사유가 필요합니다')
+  if (reason !== undefined && reason.length > MAX_REASON) throw new Refused(`사유는 ${MAX_REASON}자까지 적을 수 있습니다`)
   if (verdict === 'changes' && !(step.kind === 'approval' && step.onReject)) {
-    throw new Error(`이 단계는 수정 요청을 받지 않는 승인입니다: ${step.id}`)
+    throw new Refused(`이 단계는 수정 요청을 받지 않는 승인입니다: ${step.id}`)
   }
   return given
 }
@@ -140,17 +141,17 @@ export function decideApproval(
 ): DecideResult {
   const { ctx } = deps
   return writeTx(ctx, (): DecideResult => {
-    if (typeof approvalId !== 'string') throw new Error(`승인이 없습니다: ${String(approvalId)}`)
+    if (typeof approvalId !== 'string') throw new NotFound(`승인이 없습니다: ${String(approvalId)}`)
     const approval = ctx.db
       .prepare('SELECT run_id, step_id, state, artifact_hash, payload FROM approvals WHERE id = ?')
       .get(approvalId) as ApprovalRow | undefined
-    if (!approval) throw new Error(`승인이 없습니다: ${approvalId}`)
+    if (!approval) throw new NotFound(`승인이 없습니다: ${approvalId}`)
     if (approval.state !== 'pending') return { applied: false, state: approval.state }
 
     const row = latestSteps(ctx, approval.run_id).find((r) => r.id === approval.step_id)
     const runStatus = ctx.db.prepare('SELECT status FROM runs WHERE id = ?').pluck().get(approval.run_id)
     if (row?.status !== 'waiting' || runStatus !== 'waiting_approval') {
-      throw new Error(`승인을 기다리는 단계가 아닙니다: ${approvalId}`)
+      throw new Refused(`승인을 기다리는 단계가 아닙니다: ${approvalId}`)
     }
     const task = loadTask(approval.run_id, row)
     const reason = checkedReason(task.step, d)

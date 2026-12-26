@@ -1,5 +1,6 @@
 // 시험용 Hub 프로세스: node hub-process.ts <Hub 폴더> <Runner의 데이터 폴더>
 // 엔진과 RunnerClient는 진짜이고 세션만 가짜다. 사용자의 요청은 시험이 IPC로 보낸다.
+import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
@@ -40,7 +41,7 @@ const requests = {
     const { workId } = works.create(yaml, files)
     const problems = works.activate(workId)
     if (problems.length > 0) throw new Error(JSON.stringify(problems))
-    return engine.startRun(workId)
+    return engine.startRun(workId, { requestId: randomUUID() })
   },
   approve(approvalId: string, artifactHash: string): string {
     return engine.decide(approvalId, { verdict: 'approve', artifactHash, by: 'me', via: 'web' }).state

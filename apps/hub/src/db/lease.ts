@@ -11,6 +11,8 @@ export interface Ctx {
   db: Db
   lease: Lease
   clock: Clock
+  /** writeTx가 커밋한 뒤 부른다. */
+  onCommit?: () => void
 }
 
 export class LeaseLostError extends Error {
@@ -73,7 +75,7 @@ export function writeTx<F extends () => unknown>(ctx: Ctx, fn: Sync<F>): ReturnT
   // await 뒤의 쓰기는 lease 확인 없이 커밋되므로 부르기 전에 거부한다.
   if (types.isAsyncFunction(fn)) throw new TypeError('writeTx에는 async 함수를 넘길 수 없습니다')
   const { db } = ctx
-  return immediate(db, () => {
+  const result = immediate(db, () => {
     assertLease(ctx)
     writing.add(db)
     try {
@@ -83,6 +85,13 @@ export function writeTx<F extends () => unknown>(ctx: Ctx, fn: Sync<F>): ReturnT
       writing.delete(db)
     }
   })
+  try {
+    ctx.onCommit?.()
+  } catch (error) {
+    // 이미 커밋했으므로 던지면 부른 쪽이 실패로 안다. 이벤트로 남기면 그 쓰기가 다시 onCommit을 부른다.
+    console.error('커밋 뒤의 알림에 실패했습니다', error)
+  }
+  return result
 }
 
 export function inWriteTx(db: Db): boolean {

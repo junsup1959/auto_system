@@ -1,0 +1,492 @@
+# 인터페이스 정의서
+
+최종 수정일: 2026-12-26
+변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다. Runner의 작업 실행(`Jobs`), 작업 폴더의 파일과 그 근거를 더했다. 다시 뜬 Runner의 `recover`와 프로세스 조회, `job.json`의 `launchedAt`, `lost`를 더했다. Runner 프로세스의 서버(응답 코드, `shutdown`, 시작 순서)와 pipe, 토큰 파일의 접근 권한을 잰 결과를 더했다. `Works`의 `jobs` 폴더와 `resolveStep`의 거부 조건을 더했다. 실제 프로세스로 하는 시험의 설정과 `.ps1`의 저장 형식을 더했다. 저장하지 못한 결과가 있을 때 `shutdown`이 409인 것, Runner가 꺼진 동안의 pipe 이름, 같은 오류를 남기는 간격을 더했다.
+
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
+
+## 업무 정의 (work.yaml)
+
+- `parseDefinition(yamlText)`: 성공하면 `{ ok: true, value }`, 실패하면 `{ ok: false, problems: [{ path, message }] }`. 예외를 던지지 않는다. `path`는 `steps.2.onFail.retryStep` 형식이고 YAML 문법 오류는 `path`가 빈 문자열이다.
+- 모르는 키는 오류다. `__proto__` 키도 버리지 않고 오류로 돌려준다.
+- YAML 경고(알 수 없는 태그 등)도 오류로 돌려주며 화면이나 stderr에 출력하지 않는다.
+- `publishSource(steps, actionStep)`: `artifact`를 만드는 선행 단계 `source`와, 그 산출물을 보여 주는 선행 승인 단계들 `approvals`(`{ step, items }`, `items`는 그 산출물을 가리키는 `show` 항목). 만드는 단계가 없으면 `undefined`.
+- `showSource(steps, approvalStep, item)`: 승인의 `show` 항목이 가리키는 선행 단계(산출물 이름이 단계 id보다 먼저). 없으면 `undefined`.
+- `activationProblems(def)`: 정의는 맞지만 아직 실행할 수 없는 기능의 목록. 비어 있어야 활성화할 수 있다.
+- 승인의 `show`에 적은 `diff`, `review`는 같은 이름의 선행 단계나 선행 산출물이 없으면 아직 실행할 수 없는 기능(`steps.N.show.M`)이다.
+- 예시: `packages/protocol/test/fixtures/weekly-report.yaml`, `login-improvement.yaml`
+
+### 최상위 항목
+
+| 키 | 필수 | 값 |
+|---|---|---|
+| `id` | 예 | 영문 소문자, 숫자, `-` |
+| `name` | 예 | 문자열 |
+| `project`, `type` | 예 | 영문, 숫자, `_`, `-` |
+| `lifetime` | 예 | `once`, `recurring` |
+| `dataPolicy` | 예 | `external_ok`, `local_only` |
+| `triggers` | 아니오 (`[]`) | 아래 표 |
+| `overlap` | 아니오 | `skip` |
+| `inputs` | 아니오 (`[]`) | `{ id, kind: folder, path(절대 경로), mode: read }` |
+| `workspace` | 아니오 | `{ kind: git }` |
+| `steps` | 예 (1개 이상) | 아래 표 |
+| `targets` | 아니오 (`{}`) | 이름: `{ kind: folder, path(절대 경로), onConflict: new_version(기본값) }` |
+
+| 트리거 `kind` | 다른 키 |
+|---|---|
+| `manual`, `webhook` | 없음 |
+| `schedule` | `cron`, `timezone`, `missed`(`skip` 기본값, `run_once`) |
+| `folder` | `path`(절대 경로) |
+| `work_done` | `work`(업무 id) |
+
+### 단계
+
+모든 단계에 `id`(영문, 숫자, `_`, `-`), `kind`, `needs`(기본값 `[]`)가 있다.
+
+| `kind` | 필수 | 선택 |
+|---|---|---|
+| `agent` | `goal` | `output`, `onFail` |
+| `script` | `run` | `output`, `onFail`, `timeoutSec`, `maxOutputBytes`, `idempotent` |
+| `check` | `run`과 `command` 중 하나만 | `output`, `onFail`, `timeoutSec`, `maxOutputBytes`, `idempotent` |
+| `approval` | `show`(1개 이상) | `by: mergePolicy`, `onReject: { retryStep }` |
+| `action` | `action` (`file.publish`는 `artifact`, `target`도) | `artifact`, `target`, `onFail` |
+| `collab` | `goal` | `output`, `onFail` |
+
+- 기본값(근거는 아래 "설정과 스크립트의 근거"): `timeoutSec` 600, `maxOutputBytes` 10485760(10 MiB), `idempotent` false, `onFail.max` 1
+- `action` 값: `file.publish`, `git.merge`, `email.send`, `http.request`, `self.deploy`, `notify`
+- `command`는 프로젝트에 등록한 명령의 이름이다. 명령 문자열은 쓸 수 없다.
+- `run`, `output`, `show`, `artifact`는 상대 경로다. 절대 경로, `..`, 빈 조각, 점이나 공백으로 끝나는 조각은 거부한다.
+- 같은 네 값에 제어 문자와 `: * ? < > | "`는 쓸 수 없다. 조각의 첫 점 앞이 Windows 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `COM1`~`COM9`, `LPT1`~`LPT9`, 위 첨자 `¹²³`)이면 확장자가 있어도 거부한다. 대소문자는 가리지 않는다.
+- `inputs`, `targets`, `folder` 트리거의 절대 경로는 드라이브(`C:/`)나 공유 이름(`//서버/공유`)으로 시작해야 한다. `/x`는 거부한다.
+- `output: commit`은 파일 산출물이 아니다.
+
+### 단계 사이의 검증
+
+- 단계 `id`와 파일 산출물 이름은 겹치지 않는다. 산출물 이름은 대소문자와 `/`, `\`를 구분하지 않고 비교한다.
+- `show`와 `artifact`가 산출물을 가리킬 때는 `output`에 적은 글자 그대로 적어야 한다(대소문자, 구분자 포함).
+- `inputs`의 `id`는 대소문자를 구분하지 않고 겹치지 않으며, Windows 장치 이름(`aux` 등)과 `previous`는 쓸 수 없다. 입력을 이 이름의 폴더로 복사하고, `in/previous/`에는 시스템이 지난 산출물을 넣기 때문이다.
+- `needs`는 있는 단계만 가리키고 순환하지 않는다.
+- `retryStep`은 자신이나 선행 단계(`needs`를 따라 거슬러 올라간 단계)다.
+- `show`는 선행 단계의 산출물, 선행 단계의 id, `diff`, `review`만 쓸 수 있다.
+- `action`의 `target`은 `targets`에 있어야 한다. `artifact`는 선행 단계가 만들고, 선행 승인 단계의 `show`에 산출물 이름이나 만든 단계의 id로 있어야 한다. 그 항목이 실제로 같은 산출물을 가리키는지는 `publishSource`로 확인한다(같은 이름의 다른 산출물이 먼저면 거부).
+- `local_only` 업무에는 `agent`, `collab` 단계를 쓸 수 없다.
+
+### 저장한 정의 읽기 (`usesGitWorkspace`)
+
+`usesGitWorkspace(yaml)`은 저장해 둔 정의가 `workspace.kind: git`인지 돌려준다. 지금 버전의 검증을 통과하지 않아도 읽으며, 해석할 수 없으면 `true`다.
+
+### 아직 실행할 수 없는 기능 (`activationProblems`)
+
+`manual` 이외의 트리거, `workspace`, `collab` 단계, `command`를 쓰는 `check` 단계, `by: mergePolicy` 승인, `file.publish` 이외의 `action`, 같은 산출물을 보여 준 선행 승인이 없는 `file.publish`(`steps.N.artifact`)
+
+## 내부 인터페이스 (`@hub/protocol`)
+
+`JobRunner`는 `RunnerClient`(아래 "IPC")가 구현하고, `Clock`과 `SessionTransport`는 타입 정의만 있다. 원본은 `packages/protocol/src/ports.ts`, `states.ts`다. 테스트는 `apps/hub/test/fakes.ts`의 `FakeClock`, `FakeRunner`, `FakeTransport`를 쓴다. 연결은 [interface-diagram.md](interface-diagram.md)에 있다.
+
+| 인터페이스 | 메서드 | 약속 |
+|---|---|---|
+| `Clock` | `now(): number` | 엔진이 시각을 받는 곳 |
+| `JobRunner` | `start(spec)`, `query(jobId)`, `kill(jobId)` | `start`는 같은 `jobId`로 두 번 불러도 한 번만 실행. `command`는 인자 배열. 세 요청은 Runner에 닿지 못했거나, Runner가 거절했거나, 답을 읽을 수 없을 때 거부하며, 응답이 없어도 제한 시간 안에 반드시 끝난다. 엔진은 거부를 모두 같게 다룬다. 프로그램을 시작하지 못한 것은 `query`가 `exited`, `exitCode: null`, `outputTail`의 이유로 알린다. `exited`의 값은 `{ exitCode, timedOut, outputExceeded, outputTail, logPath }`이고, 출력이 `maxOutputBytes`를 넘었으면 `outputExceeded: true`다 |
+| `SessionTransport` | `send(workId, msg)`, `status(workId)` | `status`는 `offline`, `connected`. `send`는 전송까지만 보장하고, 응답이 없어도 제한 시간 안에 반드시 끝난다 |
+
+상태 이름: `RunStatus`, `StepStatus`, `WorkStatus`, `MessageState`, `ApprovalState`, `EffectState`
+
+## IPC: Hub와 Runner
+
+원본은 `packages/protocol/src/runner.ts`(규격), `apps/hub/src/runner/client.ts`(Hub 쪽), `apps/runner/src/server.ts`와 `main.ts`(Runner 쪽)다.
+
+Windows named pipe 위의 HTTP/1.1이며 본문은 JSON(UTF-8)이다. 규격 번호는 `RUNNER_PROTOCOL` = 1이다.
+
+| 항목 | 값 |
+|---|---|
+| 주소 | `runnerPipe(dataDir)`: `\\.\pipe\hub-runner-<해시>`. 해시는 데이터 폴더의 절대 경로를 소문자로 바꾸고 끝의 `\`를 뗀 글의 sha256 앞 16자리다 |
+| 인증 | 모든 요청에 `Authorization: Bearer <토큰>`. 토큰은 `runnerTokenPath(dataDir)`(`<데이터 폴더>/runner/token`)에서 요청마다 읽고 앞뒤 공백을 뗀다 |
+| 작업 폴더 | `jobDir(dataDir, jobId)`: `<데이터 폴더>/runner/jobs/<jobId>`. `jobId`는 `jobIdSchema`(영문, 숫자, `-`, 1~64자)이며 아니면 예외 |
+
+| 요청 | 본문 | 200 응답 | `RunnerClient` |
+|---|---|---|---|
+| `GET /v1/health` | 없음 | `{ protocol, pid, running }` (`runnerHealthSchema`) | `health()` |
+| `POST /v1/jobs/start` | `JobSpec` (`jobSpecSchema`. `command`는 1개 이상, `timeoutSec`와 `maxOutputBytes`는 양의 정수) | `{}` | `start(spec)` |
+| `POST /v1/jobs/query` | `{ jobId }` | `JobReport` (`jobReportSchema`) | `query(jobId)` |
+| `POST /v1/jobs/kill` | `{ jobId }` | `{}` | `kill(jobId)` |
+| `POST /v1/shutdown` | 없음 | `{}`를 답한 뒤 Runner가 코드 0으로 끝난다 | 없음 |
+
+- 200이 아닌 응답의 본문은 `{ "error": "이유" }`(`runnerErrorSchema`)다.
+- 주소는 글자 그대로 비교한다. `shutdown`은 도는 작업이 없을 때만 받아들이며, 되찾은 작업도 도는 작업으로 센다. 저장하지 못해 메모리에만 있는 결과는 먼저 다시 저장해 보고, 그래도 남으면 거절한다. 받아들인 뒤에는 새 작업을 시작하지 않는다.
+- 응답에 모르는 키가 있으면 버리고 받는다. `exited`의 `outputTail`은 `OUTPUT_TAIL_CHARS`(8000)자까지로 정한 값이며, `RunnerClient`는 길이를 검사하지 않는다.
+- `new RunnerClient({ dataDir, timeoutMs? })`. `timeoutMs`(기본값 5000)는 연결부터 본문을 다 받을 때까지 전체에 건다. 요청마다 새 연결을 쓴다.
+
+Runner의 실패 응답은 아래 순서로 검사한다.
+
+| 코드 | 상황 | `error` |
+|---|---|---|
+| 401 | 토큰이 없거나 틀림. 다른 모든 검사보다 먼저 본다 | `토큰이 맞지 않습니다` |
+| 503 | 시작하면서 남은 작업을 찾는 중이거나, `shutdown`을 받아들인 뒤 | `Runner가 아직 준비되지 않았습니다`, `Runner가 끝나는 중입니다` |
+| 404 | 위 표에 없는 주소나 메서드 | `모르는 요청입니다` |
+| 413 | 본문이 1 MiB를 넘음. `Content-Length`가 아니라 받은 바이트를 센다 | `본문이 1 MiB를 넘습니다` |
+| 400 | 본문이 JSON이 아니거나 규격과 다름 | `본문이 JSON이 아닙니다`, `본문이 규격과 다릅니다: <항목 이름>`. 받은 값은 적지 않는다 |
+| 409 | 도는 작업이나 끝내 저장하지 못한 결과가 있는데 `shutdown`을 요청 | `도는 작업이 <수>개 있습니다`, `저장하지 못한 작업 결과가 <수>개 있습니다. 데이터 폴더에 쓸 수 있는지 확인하세요` |
+| 500 | `start`, `query`가 예외를 던짐. `unknown`으로 답하지 않는다. `runner.log`에도 남기며 같은 오류는 10분에 한 번만 적는다 | `Jobs`의 이유 그대로. 예상하지 못한 오류는 메시지에 환경 변수의 값이 들어갈 수 있어 종류만 적는다: `예상하지 못한 오류 [<이름> <코드>]` |
+
+HTTP로 읽을 수 없는 요청은 Node가 직접 400으로 답하고 연결을 닫으며, 이때는 본문이 없다. 요청한 쪽이 본문을 다 보내기 전에 끊으면 답하지 않고 `runner.log`에도 남기지 않는다.
+
+`RunnerClient`는 아래에서 거부한다. 메시지에는 토큰을 담지 않는다(Runner가 보낸 이유에 든 토큰은 `***`로 바꾼다).
+
+| 상황 | 오류 메시지 |
+|---|---|
+| 토큰 파일이 없거나 읽을 수 없음, 비어 있음 | `Runner 토큰을 읽을 수 없습니다: ...`, `Runner 토큰이 비어 있습니다` |
+| pipe에 연결할 수 없음, 응답이 도중에 끊김, 응답이 1 MiB를 넘음, 토큰에 헤더로 쓸 수 없는 글자가 있음 | `Runner와 통신할 수 없습니다: <원인>` |
+| 제한 시간 안에 응답을 다 받지 못함 | `Runner가 <timeoutMs> ms 안에 답하지 않았습니다` |
+| 200이 아닌 응답 | `Runner가 요청을 거부했습니다: <이유>`. 이유는 1000자까지이며, 본문을 읽을 수 없으면 `응답 코드 <번호>` |
+| 200인데 JSON이 아니거나 규격과 다름 | `Runner의 응답을 읽을 수 없습니다: <경로>` |
+
+### Runner 프로세스
+
+`node apps/runner/src/main.ts <데이터 폴더>`. 폴더가 없으면 만든다. 상대 경로는 현재 폴더 기준이다.
+
+1. pipe를 연다. 이미 열려 있으면 아무 파일도 건드리지 않고 끝난다.
+2. 토큰을 준비한다. `runner/token`이 없거나, 비었거나, 형식(소문자 16진수 64자)이 틀리면 무작위 32바이트로 새로 만든다. 임시 파일에 쓰고 이름을 바꾼다. 있는데 읽을 수 없으면 새로 만들지 않고 실패한다.
+3. `Jobs.recover()`를 기다린다. 그동안의 요청은 503이다.
+4. stdout에 `Runner가 준비됐습니다: <데이터 폴더>` 한 줄을 출력하고 요청에 답한다. stdout에는 이 밖에 아무것도 쓰지 않는다.
+
+| 상황 | 처리 |
+|---|---|
+| 같은 데이터 폴더의 Runner가 있음 | stderr에 `Runner를 시작할 수 없습니다: 이 데이터 폴더의 Runner가 이미 떠 있습니다: <폴더>`, 종료 코드 1 |
+| 토큰을 준비할 수 없거나 `recover`가 실패 | stderr와 `runner/runner.log`에 이유, 종료 코드 1 |
+| 데이터 폴더를 주지 않았거나 인자가 둘 이상 | stderr에 사용법, 종료 코드 1 |
+| 준비된 뒤의 처리하지 못한 오류 | `runner.log`에 종류와 위치를 남기고 계속한다. 메시지는 적지 않는다 |
+
+`startServer({ dataDir, jobs }): Promise<{ close() }>`가 1~3을 하고, 실패하면 pipe를 닫고 거부한다. `shutdown`을 받아들이면 스스로 닫히고, 남은 일이 없는 프로세스는 끝난다. `close()`는 도는 작업을 끝내지 않는다.
+
+### pipe와 토큰 파일의 접근 권한
+
+요청을 막는 것은 pipe의 권한이 아니라 **토큰**이다. 이 PC에서 잰 결과는 아래와 같다(Windows 11 10.0.26100, Node 24.15.0, libuv 1.51.0, 2026-12-26).
+
+| 대상 | 잰 결과 |
+|---|---|
+| pipe의 DACL (`GetSecurityInfo`) | `(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;<만든 계정>)(A;;FR;;;WD)(A;;FR;;;AN)`. LocalSystem, 관리자, 만든 계정은 모든 권한, Everyone과 익명 계정은 읽기다. Windows의 기본값이며 Node는 더하거나 빼지 않는다 |
+| 원격 접속 | 막지 않는다. 같은 PC에서 `\\localhost\pipe\...`와 `\\<PC 이름>\pipe\...`(파일 공유 경로)로 읽기와 쓰기 모두 열렸다. 다른 PC에서는 시험하지 않았다. 파일 공유가 방화벽에서 열려 있고 위 계정으로 인증하면 닿을 수 있다고 보아야 한다 |
+| 토큰 파일 | 데이터 폴더의 권한을 그대로 물려받는다(`icacls`에서 모두 `(I)`). Runner는 권한을 바꾸지 않는다 |
+
+- 위 권한대로면 다른 계정은 읽기로만 연결할 수 있어 요청을 보내지 못한다(다른 계정으로 시험하지는 않았다). 관리자와 같은 계정의 프로그램은 요청을 보낼 수 있고 토큰 파일도 읽을 수 있으므로 막지 못한다.
+- pipe 이름은 데이터 폴더의 경로로 정해져 누구나 짐작할 수 있다. Runner가 꺼져 있는 동안 다른 프로그램이 같은 이름의 pipe를 먼저 열면, Hub가 보내는 토큰과 작업 내용(`JobSpec`, 환경 변수의 값 포함)을 받고 거짓 결과를 답할 수 있다. 그동안 진짜 Runner는 뜨지 못한다. Hub는 상대가 진짜 Runner인지 확인하지 않는다. 사용자가 1명인 PC라 지금은 막지 않는다(자체 결정).
+- 토큰을 지키는 것은 데이터 폴더의 권한이다. 이 PC에서 `C:\` 바로 아래에 만든 폴더는 `Users`의 읽기와 `Authenticated Users`의 수정 권한을 물려받아, PC의 다른 계정도 토큰을 읽을 수 있다. 다른 계정이 있는 PC에서는 데이터 폴더의 권한을 줄여야 한다. 이를 해 주는 스크립트는 아직 없다.
+
+## Runner의 명령 만들기 (`@hub/runner`)
+
+원본은 `apps/runner/src/command.ts`다. 프로세스를 띄우지 않는 함수이며 `Jobs`(아래)가 부른다.
+
+| 함수 | 결과 |
+|---|---|
+| `childEnv(base, extra)` | 프로그램에 줄 환경 변수 |
+| `resolveProgram(name, env)` | 프로그램의 절대 경로. 못 찾으면 `undefined` |
+| `buildLaunch(command, env)` | `{ file, args, verbatim }` 또는 `{ problem }`(이유). `verbatim`은 `spawn`의 `windowsVerbatimArguments` 값이다 |
+
+- `childEnv`는 `base`에서 `PATH`, `PATHEXT`, `SystemRoot`, `SystemDrive`, `windir`, `COMSPEC`, `TEMP`, `TMP`, `USERPROFILE`, `USERNAME`, `HOMEDRIVE`, `HOMEPATH`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles`, `ProgramFiles(x86)`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`만 넘기고, `NoDefaultCurrentDirectoryInExePath=1`을 늘 더한 뒤 `extra`를 모두 더한다. 그래서 배치 파일이 작업 폴더의 파일을 실행하려면 `.\이름`으로 적어야 한다. 이름은 대소문자를 가리지 않으며 같은 이름은 `extra`가 이긴다.
+- 이름에 `\`, `/`, `:`가 있으면 드라이브 문자나 `\\`로 시작하는 절대 경로일 때만 받는다. 드라이브 문자 뒤에 `:`이 더 있으면 받지 않는다(`echo.cmd::$DATA` 같은 스트림 표기). 없으면 `PATH`의 절대 경로 항목을 순서대로 본다. 빈 항목, 상대 경로, 현재 폴더는 보지 않고, 항목을 감싼 큰따옴표는 벗긴다.
+- 이름에 확장자가 있으면 그 이름만 찾는다. 없으면 폴더마다 `PATHEXT`(없으면 `.COM;.EXE;.BAT;.CMD`) 순서로 붙여 본다. 폴더와 폴더를 가리키는 링크는 고르지 않는다.
+- 있는지는 `lstat`으로 본다. 링크 모양의 항목은 `stat`이 실패해도 있는 것으로 본다. Microsoft Store 연결용 `python.exe`만 있으면 그것이 골라지며, 실패는 실행해야 드러난다.
+- `.cmd`, `.bat`은 `<SystemRoot>\System32\cmd.exe /d /v:off /s /c "<명령>"`으로 실행한다. `<명령>`은 경로와 인자를 하나씩 큰따옴표로 감싸(끝의 `\`는 두 배) 공백으로 이은 것이고 `verbatim`은 `true`다. 그 밖의 프로그램은 인자 배열을 그대로 넘기며 `verbatim`은 `false`다.
+- `problem`이 되는 경우: 프로그램을 찾지 못함, `.cmd`, `.bat`의 경로나 인자에 `"`, `%`, 줄바꿈, NUL이 있음, `.cmd`, `.bat`인데 `SystemRoot`가 없음.
+
+`.cmd`, `.bat`의 알려진 한계:
+
+- `cmd.exe`의 명령줄은 약 8191자까지다. 넘어도 `buildLaunch`는 거부하지 않으며, 실행하면 배치 파일이 돌지 않고 0이 아닌 코드로 끝난다.
+- 위의 인용은 배치 파일이 인자를 받는 데까지만 지킨다. 배치 파일이 `%1`, `%~1`을 따옴표 없이 쓰거나 스스로 `setlocal enabledelayedexpansion`을 하면 인자의 글이 명령으로 해석될 수 있다.
+
+## Runner의 작업 실행 (`@hub/runner`)
+
+원본은 `apps/runner/src/jobs.ts`(실행), `store.ts`(파일), `processes.ts`(종료, 프로세스 조회), `recovery.ts`(다시 떴을 때)다. 동작은 [functional-spec.md](functional-spec.md)의 "스크립트 실행", 다시 떴을 때의 절차와 근거는 [process-spec.md](process-spec.md)의 "Runner가 죽었다가 다시 떴을 때"에 있다.
+
+| 함수 | 약속 |
+|---|---|
+| `new Jobs({ dataDir, baseEnv? })` | `baseEnv`(기본값 `process.env`)는 `childEnv`로 걸러 프로그램에 넘긴다 |
+| `recover(): Promise<void>` | 이전 Runner가 결과 없이 남긴 작업을 찾는다. 다른 함수보다 먼저 한 번 부른다. 부르기 전에 Runner가 pipe를 차지하고 있어야 한다. 그러지 않으면 아직 도는 다른 Runner의 작업을 남은 것으로 보고 끝낼 수 있다. `startServer`가 이 순서를 지킨다. 거부하면 요청에 답하면 안 된다: `프로세스 목록을 조회할 수 없습니다: <이유>`, `작업 폴더를`, `작업 결과를`, `작업 기록을` `읽을 수 없습니다 [코드]: <경로>` |
+| `start(spec): void` | 도는 중이거나 끝난 작업이면 아무 일도 하지 않는다. `작업 폴더에 기록할 수 없습니다 [코드]: <폴더>`나 규격에 맞지 않는 `jobId`, `query`와 같은 읽기 오류로 예외가 나면 아무것도 실행하지 않은 것이며 다시 부를 수 있다. 이전 `result.json`, `output.log`를 지우지 못한 때도 같다 |
+| `query(jobId): JobReport` | 도는 중이거나, 되찾은 작업의 프로그램이 남아 있으면 `running`. 끝났으면 `result.json`으로 답한다. `result.json`이 없거나 내용이 규격에 맞는 `exited`가 아니면 `unknown`. 있는데 읽을 수 없으면(다른 프로그램이 잠금 등) `작업 결과를 읽을 수 없습니다 [코드]: <경로>`로 예외 |
+| `kill(jobId): void` | 종료를 요청하고 바로 돌아온다. 끝났는지는 `query`로 본다 |
+| `running(): number` | 끝나지 않은 작업의 수. 되찾은 작업도 센다 |
+| `saveUnsaved(): number` | 저장하지 못해 메모리에만 있는 결과를 다시 저장하고, 그래도 남은 수를 돌려준다. `shutdown`이 부른다 |
+| `killTree(pid): Promise<void>` | `taskkill /PID <pid> /T /F`. 실패하면 거부하며 오류의 `code`가 taskkill의 종료 코드다. 128로 거부해도 본체는 끝났을 수 있다 |
+| `findDescendants(roots): Promise<Map<Root, RunningProcess[]>>` | `Root`는 `{ pid, from, to, childrenUntil? }`이며 끝난 프로세스여도 된다. `from`~`to`는 그 프로세스가 시작했을 시각의 범위(ms)이고, 끝난 프로세스면 `childrenUntil`부터 생긴 직접 자식은 뺀다. 부르는 프로세스 자신은 넣지 않는다. root마다 남은 자신과 후손을 `{ pid, startedAt }`으로 위에서부터 돌려준다. 조회하지 못하면 거부한다 |
+| `isAlive(pid): boolean` | 그 pid의 프로세스가 지금 있는지. 확인할 권한이 없으면 `true` |
+
+작업 폴더 `<데이터 폴더>/runner/jobs/<jobId>/`의 파일:
+
+| 파일 | 내용 |
+|---|---|
+| `job.json` | `{ command, cwd, env, timeoutSec, pid?, launchedAt?, startedAt?, lost? }`. `env`는 `JobSpec.env`의 이름만 담은 배열이다. `pid`와 `launchedAt`(띄우기 직전), `startedAt`(직후, ms)은 프로그램을 띄운 뒤에 더한다. `lost: true`는 다시 뜬 Runner가 남은 프로그램이 없음을 확인한 것이며 다시 찾지 않는다 |
+| `output.log` | stdout과 stderr의 바이트 그대로. `maxOutputBytes`까지만 쓴다. 띄우지 못한 작업이면 비어 있다 |
+| `result.json` | `exited`인 `JobReport`. 끝난 작업에만 있다 |
+
+- `job.json`과 `result.json`은 같은 폴더의 `<이름>.tmp`에 쓰고 디스크에 내린 뒤 이름을 바꾼다.
+- `outputTail`은 `output.log`의 끝 24,003바이트만 읽어 만든다. UTF-8로 읽고, 맞지 않으면 UTF-8과 `euc-kr` 중 읽지 못한 글자가 적은 쪽을 쓴다(같으면 UTF-8). 앞뒤에서 잘린 글자는 빼고 서로게이트 쌍을 나누지 않는다. 이유가 있으면(실패, 종료 코드 9009) 마지막 줄에 붙이며 그것까지 8000자 이하다.
+- 종료 코드가 `null`이고 두 표시가 모두 `false`면 `kill`했거나 `outputTail`의 이유로 실패한 것이다.
+- `<데이터 폴더>/runner/runner.log`에는 결과를 저장하지 못한 일과, `taskkill`이 실패한 일(작업마다 첫 번째와 12번째마다), 다시 뜬 Runner가 남은 프로그램을 찾거나 끝내지 못한 일을 `<시각> <내용>` 한 줄로 더한다. 환경 변수의 값은 적지 않는다.
+- `euc-kr`로 읽을 때의 한계: 완성형 2,350자에 없는 한글(`똠`, `펲` 등)은 깨진다. `output.log`에는 원래 바이트가 있다.
+
+## DB (`@hub/hub`)
+
+SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
+
+| 함수 | 동작 |
+|---|---|
+| `openDb(file)` | DB를 열고 아래 "설정과 스크립트의 근거"의 pragma를 건다. 파일이 없으면 만들고, 폴더가 없으면 오류다. WAL 전환이 5초 안에 되지 않으면 `SQLITE_BUSY` 오류다 |
+| `migrate(db, dir?, now?)` | `dir`(기본값 `db/migrations`)의 `.sql`을 이름순으로 적용하고 새로 적용한 파일 이름을 돌려준다. `now`(기본값 현재 시각)가 `applied_at`이 된다 |
+| `appendEvent(db, { type, workId?, runId?, payload? }, now)` | 이벤트 1건을 넣고 `seq`를 돌려준다. `payload`는 JSON 문자열로 저장한다 |
+| `eventsAfter(db, seq, limit = 1000)` | `seq`보다 큰 이벤트를 순서대로 돌려준다. 행의 키는 컬럼 이름 그대로다(`work_id`, `run_id`, `created_at`, `payload`는 문자열) |
+
+### lease와 상태 전이
+
+동작과 전이 표는 [process-spec.md](process-spec.md)에 있다. `Ctx`는 `{ db, lease, clock }`, `Lease`는 `{ holder, epoch }`다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `acquireLease(db, holder, ttlMs, now)` | `Lease`, 다른 holder의 lease가 유효하면 `null` |
+| `renewLease(db, lease, ttlMs, now)` | 잃었으면 `LeaseLostError` |
+| `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`. `fn`이 async 함수면 부르지 않고 `TypeError`, promise를 돌려주면 되돌리고 `TypeError` |
+| `assertLease(ctx)` | 쓰지 않고 확인만 한다. 잃었으면 `LeaseLostError` |
+| `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`, `approval`, `effect`(`id`는 `effects.key`). 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
+
+`transition`은 `<kind>.status` 이벤트(`payload`: `{ id, from, to, reason, data }`)를 남긴다.
+
+### 업무 관리와 산출물 사본
+
+기능 설명은 [functional-spec.md](functional-spec.md)에 있다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `new Works(ctx, { works, versions, workspaces, jobs }, artifacts, commit?)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더. `jobs`는 Runner의 작업 폴더들이 든 `<데이터 폴더>/runner/jobs`이며 영구 삭제만 쓴다. `commit(dir, message, exclude)`은 커밋 단계이며 기본값은 git, 테스트가 바꿔 넣는다 |
+| `create(yaml, files)` | `{ workId, version: 1 }`. `InvalidDefinition`(`problems`), 쓴 적 있는 ID면 `Error` |
+| `update(workId, baseVersion, yaml, files)` | 새 버전 번호. `VersionConflict`, `InvalidDefinition` |
+| `revert(workId, version, baseVersion)` | 새 버전 번호. 없는 버전이거나 버전 폴더가 바뀌었으면 `Error` |
+| `activate(workId)` | `Problem[]`. 비어 있으면 `active`로 바꿨다 |
+| `setStatus(workId, to)` | `to`는 `active`, `paused`, `archived`, `trashed`. `active`의 검사 실패는 `InvalidDefinition` |
+| `restore(workId)`, `purge(workId)` | `purge`는 지우지 못한 파일이 있거나, 스크립트가 아직 돌 수 있어 지우지 않았으면 `Error` |
+| `versionDir(workId, version)` | 버전 폴더의 절대 경로 |
+| `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)` |
+| `resolveInside(base, rel)` | `base` 안의 절대 경로. 밖, 특수 이름, 밖을 가리키는 링크면 `Error` |
+
+`purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`, 스크립트가 아직 돌 수 있으면 `path`는 그 작업 폴더)다.
+
+### 실행 엔진
+
+처리 순서는 [process-spec.md](process-spec.md)의 "실행 흐름"에 있다.
+
+`new Engine({ ctx, works, artifacts, runner, transport, workspaceRoot, interpreters?, limits? })`. `workspaceRoot`는 `Works`의 `workspaces`와 같은 폴더여야 한다. `interpreters`를 넘기면 아래 기본값을 모두 대신한다. `limits`는 `{ maxActiveSessions, ackTimeoutSec }`(기본값 2, 120)이다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `startRun(workId, { request? })` | 실행 id. 활성 업무가 아니면 `Error`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
+| `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
+| `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
+| `resolveStep(stepId, 'succeeded' \| 'failed')` | `Promise<void>`. `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Error`. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Error`. 작업이 있는 단계의 `succeeded`는 Runner의 답이 `running`이나 `exited`이거나 연결 오류여도 `Error`. lease를 잃었으면 `LeaseLostError` |
+| `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Error` |
+| `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Error`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
+| `artifactHash([{ name, sha256 }])` | 이름순으로 정렬한 JSON의 sha256(`approvals/approvals.ts`) |
+| `effectKey({ runId, stepKey, target, sha256 })` | 외부 반영의 고유 키. 네 값의 JSON 배열(`effects/publish.ts`) |
+| `nextVersionName(existing, name)` | `existing`에 없는 이름. `name`이 없으면 그대로 |
+| `publishFile(ctx, { runId, stepId, stepKey, target, dir, name, sha256, source })` | `{ state: 'done', path }` 또는 `{ state: 'failed' \| 'needs_check', reason }`. 승인은 확인하지 않는다. 단계와 실행이 `running`일 때만 저장한다. lease를 잃었으면 `LeaseLostError` |
+| `ack(workId, messageId)` | `ToolResult`. 아래 "지시와 보고" |
+| `completeStep(workId, { runId, stepId, outputs, summary })` | `ToolResult` |
+| `failStep(workId, { runId, stepId, reason })` | `ToolResult` |
+| `resend(messageId)` | 없음. 다시 보낼 수 없으면 이유가 든 `Error` |
+| `sessionChanged(workId)` | 없음. 실행 상태만 맞춘다. 모르는 업무면 아무것도 하지 않는다 |
+| `readySteps(def, latest)`, `rewind(def, latest, retryStep)` | 시작할 수 있는 단계, 새 시도가 필요한 단계의 id. `latest`는 단계마다 가장 최근 시도 |
+
+| 이벤트 | `payload` |
+|---|---|
+| `runs.created` | `{ version }` |
+| `runs.prepared` | `{ inputs: [{ id, path, files: [{ path, size, sha256 }], skipped }] }` |
+| `runs.rewound` | `{ retryStep, steps }` |
+| `approvals.created` | `{ id, stepId, artifactHash }` |
+| `approval.status` | `{ id, from, to, reason }`. 상태 전이 이벤트 |
+| `effects.planned` | `{ key, path }`. 저장할 경로를 정하거나 바꿀 때마다 |
+| `effect.status` | `{ id, from, to, reason }`. 상태 전이 이벤트. `id`는 `effects.key` |
+| `jobs.status` | `{ id, state, exitCode }`. `state`는 `running`, `exited`, `unknown`이며 `running`에는 `exitCode`가 없다. `unknown` 뒤의 `running`은 다시 시작한 것이 아니라 다시 지켜보는 것이다 |
+| `runner.unreachable` | `{ jobId, message }`. 연결이 끊긴 동안 작업마다 한 번 |
+| `runner.reachable` | `{ jobId }`. 끊겼던 작업의 연결이 돌아왔을 때. 시작 요청이 받아들여져 돌아온 것이면 `jobs.status`(`running`)도 함께 남긴다 |
+| `messages.send_failed` | `{ id, message }`. `transport.send`가 실패했을 때 |
+
+### 지시와 보고
+
+`agent` 단계 하나에 지시 메시지 1건을 보낸다. 원본은 `apps/hub/src/engine/steps/agent.ts`, 상태의 흐름은 [process-spec.md](process-spec.md)의 "`agent` 단계"에 있다.
+
+`transport.send(workId, { messageId, runId, stepId, body })`로 나간다. `stepId`는 `steps.id`라 다시 할 때마다 다르고, `messageId`는 `stepId`와 같다. `body`는 한국어 글이며 아래를 담는다. 값이 없는 항목은 뺀다.
+
+| 항목 | 내용 |
+|---|---|
+| 식별 | `run_id`, `step_id`, 실행 폴더와 그 안의 `in`, `templates`의 절대 경로 |
+| 목표 | 단계의 `goal` |
+| 이번 실행의 요청 | `startRun`의 `request` |
+| 사용자의 수정 요청 | 이 단계를 `onReject.retryStep`으로 둔 승인 단계의 아직 열린 수정 요청(`approvals.reason`). 줄이지 않는다(받을 때 10,000자까지). 승인 단계 여러 곳의 요청이 열려 있으면 `[승인 단계 id]`를 붙여 모두 적는다 |
+| 지난 실패 | `steps.feedback`. 10,000자까지. 넘으면 가운데를 뺀다 |
+| 만들 산출물 | `out/<output>`의 절대 경로. `output`이 없으면 "없음" |
+| 지난 시도의 파일 | `in/previous/<output>`의 절대 경로. 완료로 받은 산출물의 사본인지, 실패한 시도가 남긴 파일(완료로 받은 것이 아님)인지 제목에 적는다. 둘 다 없으면 뺀다 |
+| 앞 단계의 결과 | 산출물이 보관된 성공한 단계마다 id와 `out/`의 절대 경로 |
+| 업무 지침 | 실행이 시작할 때 버전의 `instructions.md` 전체 |
+| 보고 | 끝나면 `complete_step`, 할 수 없으면 `fail_step`. 외부에 반영하지 않는다 |
+
+`ack`, `completeStep`, `failStep`은 `ToolResult`를 돌려준다. `{ ok: true }` 또는 `{ ok: false, error }`이고 `error`는 한국어 이유다. 잘못된 요청이나, 이 버전이 정의나 메시지 상태를 읽을 수 없는 경우에는 예외를 던지지 않으며, 거부하면 아무것도 바뀌지 않는다. lease를 잃었으면 `LeaseLostError`를 던진다. 글자가 아닌 id, 빠진 인자 같은 형식 오류의 이유는 항상 "요청의 형식이 맞지 않습니다"다. 실행이 끝났으면 이유는 "이미 끝난 실행입니다 (상태)"다. `workId`는 호출하는 쪽이 토큰으로 확인한 업무여야 한다.
+
+| 요청 | 받는다 | 거부한다 |
+|---|---|---|
+| `ack` | `sent`, `unconfirmed`. 이미 `acked`, `done`이면 쓰지 않고 `ok` | 모르는 id, 다른 업무의 메시지, `cancelled`(끝난 실행), `queued`, 형식 오류 |
+| `completeStep` | 진행 중인 최근 시도이고 `output` 파일이 비어 있지 않을 때. 이미 성공한 단계면 쓰지 않고 `ok` | 모르는 단계, 다른 업무의 단계, 지난 시도, 끝난 실행, 아직 보내지 않은 지시, 산출물이 없거나 비었거나 보관할 수 없음, 형식 오류 |
+| `failStep` | 진행 중인 최근 시도. 이미 실패한 단계면 쓰지 않고 `ok` | 위와 같음(산출물은 보지 않는다). 성공한 단계 |
+
+- 진행 중이란 단계가 `running`이고 실행이 `running`이나 `waiting_session`인 것이다.
+- 완료하면 `steps.result`에 `{ summary, reportedOutputs, artifact }`를 저장한다. `reportedOutputs`는 보고에 적힌 `outputs`를 기록만 한 것이다. 받을지는 정의의 `output`으로 정하고 `outputs`의 경로는 읽지 않는다. `artifact`는 실제로 받은 산출물 `{ name, sha256 }`이며 `output`이 없는 단계에는 없다.
+- `reason`과 `summary`는 10,000자, `outputs`는 100개와 항목마다 1,000자까지 저장한다. 넘으면 뒤를 자르고 끝에 `[N자 생략]`, `[N개 생략]`을 적으며, 이 표시도 한도에 든다. 글자 수는 JavaScript 문자열 길이(UTF-16)다.
+
+### 스크립트 규격
+
+`script`와 `check` 단계의 `run` 파일이 지켜야 하는 약속이다.
+
+| 항목 | 값 |
+|---|---|
+| 명령 | `[...interpreters[확장자], <버전 폴더>/scripts/<run>]`. 확장자는 대소문자를 구분하지 않는다. 다른 인자는 없다 |
+| 작업 폴더 | 실행 폴더 `<workspaceRoot>/<workId>/runs/<runId>/` |
+| `HUB_IN` | 입력 사본. `<HUB_IN>/<입력 id>/` |
+| `HUB_OUT` | 산출물을 쓰는 폴더. 단계의 `output`은 이 폴더 기준이며, 이 실행의 앞 단계가 만든 파일도 여기에 있다 |
+| `HUB_TEMPLATES` | 양식 사본. 양식이 없으면 빈 폴더 |
+| 성공 | 종료 코드 0. `output`이 있으면 비어 있지 않은 파일도 있어야 한다 |
+| 실패 | 그 밖의 종료 코드, `timeoutSec` 초과, 출력이 `maxOutputBytes`를 넘음(종료 코드가 0이어도) |
+
+- `JobSpec.env`에는 위 세 변수만 넣는다. 경로는 모두 절대 경로다.
+- 단계를 시작하기 전에 `output` 파일을 지운다. 다른 파일은 지난 시도의 것이 남아 있을 수 있다.
+- `.ps1`은 스크립트를 중단시키는 오류나 `exit <번호>`가 있어야 0이 아닌 코드로 끝난다. 첫 줄에 `$ErrorActionPreference = 'Stop'`을 두는 것이 안전하다.
+
+### 마이그레이션
+
+- 파일 하나와 그 `schema_migrations(name, sha256, applied_at)` 행이 한 트랜잭션이다. 도중에 실패하면 그 파일은 흔적이 남지 않고, 앞 파일은 적용된 채 남는다.
+- 파일에 `BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`로 시작하는 문장이 있으면 그 파일은 실행하지 않고 거부한다(오류에 파일 이름과 단어를 적는다). 트리거의 `BEGIN ... END`와 주석, 문자열, 따옴표 이름 속의 단어는 받는다. 실행 뒤 트랜잭션이 끝나 있어도 적용 기록을 남기지 않는다.
+- `sha256`은 `CRLF`를 `LF`로 바꾼 내용으로 계산한다. 적용한 파일의 내용이 다르면 `이미 적용한 마이그레이션 파일이 바뀌었습니다: <이름>` 오류다.
+- 적용 기록에는 있고 폴더에는 없는 파일은 오류가 아니다. 직전 버전의 Hub가 새 DB에서 동작해야 한다.
+- 새 파일은 추가만 한다. `DROP`, `RENAME`을 쓰지 않는다(자동 테스트가 검사한다).
+
+### 테이블 (`0001_init.sql`)
+
+id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEXT` 컬럼이다. 상태와 종류 컬럼에는 `CHECK`가 없다. 외래 키는 따라 지우지 않는다(`ON DELETE CASCADE` 없음). 토큰과 비밀값은 해시만 저장한다.
+
+| 테이블 | 컬럼 | 키와 참조 |
+|---|---|---|
+| `projects` | id, name, folders, origin_url, base_branch, merge_policy, config | 기본키 id |
+| `works` | id, project_id, type, lifetime, name, status, trashed_at, trashed_from, purged_at, restart_required(0), automation_level(`L2`), priority(0), data_policy, current_version | 기본키 id. `project_id`에는 외래 키가 없다(아래 설명) |
+| `work_versions` | work_id, version, definition, files_hash, approved_at | (work_id, version). → works |
+| `work_tokens` | token_hash, work_id, kind, issued_at, revoked_at | 기본키 token_hash. → works |
+| `sessions` | work_id, session_id, status, model, context_used, last_seen_at | 기본키 work_id(업무당 1행). → works |
+| `runs` | id, work_id, version, trigger_kind, request, status, created_at(대기 순서), started_at, ended_at | → works |
+| `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(지난 실패. 수정 요청은 `approvals.reason`), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
+| `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | → steps |
+| `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | → runs, steps |
+| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }`(`damaged`는 이유 글) | → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `effects` | key, run_id, action, target, state, result, planned_path, updated_at | key 고유. 감사 기록이라 외래 키 없음. `state`는 `EffectState`, `target`은 `targets`의 이름, `planned_path`는 저장할(저장한) 전체 경로, `result`는 `{ sha256, path?, found?, foundAt?, reason?, confirmedBy? }`(`found`는 `matched`, `differs`, `missing`, `unreachable`) |
+| `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `leases` | name, holder, epoch, expires_at | 기본키 name(이름당 1행) |
+| `events` | seq(자동 증가), type, work_id, run_id, payload, created_at | 추가만 한다. (run_id, seq) 색인 |
+| `users` | id, name, password_hash, created_at | name 고유 |
+| `auth_sessions` | id, user_id, secret_hash, created_at, expires_at, revoked_at | secret_hash 고유. → users |
+
+`works.project_id`에 외래 키를 두지 않는 이유: 지금은 `projects` 행을 만드는 기능이 없어, 외래 키를 걸면 업무를 저장할 수 없다.
+
+`events`의 수정, 삭제, `INSERT OR REPLACE`를 통한 교체는 DB 트리거가 `RAISE(ABORT)`로 거부한다.
+
+## 설정과 스크립트의 근거
+
+모두 `apps/hub/src/db/open.ts`의 `openDb`가 거는 SQLite 설정과 재시도다. `journal_mode`는 DB 파일에 남고 나머지는 연결에만 적용된다. 되돌리려면 해당 줄을 지운다(`journal_mode`는 `PRAGMA journal_mode = DELETE`도 실행해야 한다). 확인 날짜는 모두 2026-12-25다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `journal_mode = WAL` | 쓰는 중에도 읽을 수 있어야 한다. DB 옆에 `-wal`, `-shm` 파일이 생기므로 DB를 복사할 때 함께 다뤄야 한다 | https://www.sqlite.org/pragma.html#pragma_journal_mode | WAL은 롤백 저널 대신 쓰기 전 로그로 트랜잭션을 구현하며, 한 번 켜면 DB를 다시 열어도 유지된다. |
+| `synchronous = FULL` (자체 결정) | 외부 반영을 기록한 커밋이 정전으로 사라지면 같은 동작을 다시 할 수 있다. 부작용은 커밋마다 디스크 동기화가 한 번 더 드는 것이다 | https://www.sqlite.org/pragma.html#pragma_synchronous , https://github.com/WiseLibs/better-sqlite3/blob/master/docs/compilation.md | WAL에서 `NORMAL`은 정전 때 커밋이 되돌아갈 수 있고 `FULL`은 지속성이 있다. better-sqlite3는 WAL 기본값을 `NORMAL`(1)로 빌드한다. |
+| `foreign_keys = ON` | 없는 실행의 단계 같은 행을 막는다. better-sqlite3가 기본으로 켜지만 빌드 설정에 기대지 않는다 | https://www.sqlite.org/foreignkeys.html#fk_enable | 외래 키 검사는 연결마다 켜야 하며 앞으로의 기본값을 가정하지 말라고 한다. |
+| `busy_timeout = 5000` | WAL 전환 뒤의 읽기와 쓰기가 잠겨 있을 때 바로 실패하지 않고 5초까지 기다린다. WAL 전환에는 적용하지 않는다(아래 행). 값은 자체 결정 | https://www.sqlite.org/pragma.html#pragma_busy_timeout | 잠겨 있을 때 기다리는 시간을 밀리초로 정한다. |
+| WAL 전환 재시도: `SQLITE_BUSY`면 10 ms 간격으로 모두 5초까지, 그동안 `busy_timeout = 0` (자체 결정) | 두 프로세스가 새 DB 파일을 동시에 열면 `busy_timeout`이 있어도 한쪽이 바로 `SQLITE_BUSY`를 받는다(시험에서 재시도 전 40회 중 14회, 재시도 뒤 100회 중 0회). 5초가 지나면 연결을 닫고 오류를 그대로 던진다 | https://www.sqlite.org/c3ref/busy_handler.html | 교착이 생길 수 있다고 판단하면 busy handler를 부르지 않고 `SQLITE_BUSY`를 돌려준다. |
+
+아래는 테스트에만 쓰는 설정이다(`apps/hub/test/fakes.ts`의 `setupHub`). 임시 폴더의 DB 연결에만 적용되고 운영 DB는 바꾸지 않는다. 되돌리려면 해당 줄을 지운다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `synchronous = OFF` | 쓰기마다 Hub를 꺼 보는 시험이 디스크 동기화를 기다리지 않게 한다. 없으면 이 시험이 두 배 넘게 걸린다. 부작용은 정전을 시험하지 못하는 것이다 | https://www.sqlite.org/pragma.html#pragma_synchronous | 데이터를 운영체제에 넘긴 뒤 동기화하지 않고 진행한다. 프로그램이 죽어도 데이터는 안전하지만, 운영체제가 죽거나 정전되면 DB가 손상될 수 있다. |
+
+아래는 실제 프로세스로 하는 시험에만 쓰는 설정이다(`apps/hub/test/hub-process.ts`, `e2e-runner.test.ts`). 임시 폴더만 쓰고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 값을 고친다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| lease 1초, `tick`과 lease 갱신 100 ms마다 (자체 결정) | 강제 종료한 Hub의 lease가 끝나기를 새 Hub가 짧게 기다린다. 두 Hub를 동시에 띄우지 않으므로 짧아도 빼앗기지 않는다. 운영 값이 아니다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| Hub와 Runner를 `child.kill('SIGKILL')`로 끝냄 | 정리할 틈 없이 죽은 것을 흉내 낸다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#subprocesskillsignal | Windows에는 POSIX 신호가 없어 `SIGKILL`, `SIGTERM` 등은 프로세스를 강제로 바로 끝낸다. |
+| 자식의 `stdio`에 `ipc`를 넣고, 시험용 Hub는 `disconnect`에서 끝남 | 시험이 실행과 승인을 요청한다. 시험이 먼저 죽어도 Hub가 남지 않는다. Runner는 이 연결을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#optionsstdio | `ipc`는 부모와 자식이 메시지를 주고받는 통로를 만들고, 자식이 Node.js면 `process.send()`와 `message`, `disconnect` 이벤트를 쓸 수 있다. |
+
+아래는 `limits`의 기본값이다(`apps/hub/src/engine/engine.ts`). `Engine`에 `limits`를 넘기면 바뀐다. PC 설정은 바꾸지 않는다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `maxActiveSessions: 2` (자체 결정, ARCHITECTURE.md 7장) | 여러 업무가 구독 한도를 한꺼번에 쓰지 않게 한다. 부작용은 나머지 업무의 `agent` 단계가 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `ackTimeoutSec: 120` (자체 결정, ARCHITECTURE.md 7장) | 채널은 수신 확인을 주지 않으므로 전달되지 않은 지시를 알아낼 시간이 필요하다. 세션이 바빠 늦은 `ack`는 `unconfirmed`가 된 뒤에도 받는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+
+아래는 `script`, `check` 단계의 기본값이다(`packages/protocol/src/definition.ts`). 단계에 값을 적으면 그 값을 쓴다. 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 코드의 기본값이나 단계의 값을 고친다. `JobSpec`으로 넘기며, 지키는 것은 Runner의 `Jobs`다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `timeoutSec: 600` (자체 결정) | 멈춘 스크립트가 업무를 끝없이 막지 않게 한다. 자료 수집, 검사, 문서 변환은 10분이면 끝난다고 보고 정했다. 부작용은 더 오래 걸리는 정상 작업도 실패하는 것이며, 그런 단계에는 값을 적는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `maxOutputBytes: 10485760`(10 MiB) (자체 결정) | 되풀이해 출력하는 스크립트가 로그로 디스크를 채우지 않게 한다. 사람이 읽을 로그에는 넉넉한 크기로 정했다. 넘으면 결과를 믿지 않고 단계의 실패로 둔다. 부작용은 출력이 많은 정상 작업도 실패하는 것이며, 그런 단계에는 값을 적거나 출력을 파일로 쓴다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+
+보고의 한도(`apps/hub/src/engine/steps/agent.ts`의 `MAX_TEXT` 10,000, `MAX_OUTPUTS` 100, `MAX_OUTPUT_NAME` 1,000, 자체 결정)는 긴 보고가 DB와 다음 지시를 키워 토큰을 쓰는 것을 막는다. 부작용은 뒤쪽 내용이 빠지는 것이다. 공식 문서에 없음. 되돌리려면 값을 고친다.
+
+아래는 스크립트 실행 명령의 기본값이다(`apps/hub/src/engine/steps/job.ts`의 `DEFAULT_INTERPRETERS`). 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 지우거나 `interpreters`로 다른 값을 넘긴다. 확인 날짜는 2026-12-25다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `.py`: `python -X utf8` | 한글 파일과 출력을 PC의 코드 페이지와 관계없이 UTF-8로 다룬다. PATH의 `python`을 쓰므로 Python이 설치돼 있어야 한다 | https://docs.python.org/3/using/cmdline.html#cmdoption-X | `-X utf8`은 Python의 UTF-8 모드를 켠다. |
+| `.ps1`: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` | 사용자 프로필에 따라 결과가 달라지지 않고, PC의 실행 정책이 등록한 스크립트를 막지 않게 한다. 부작용은 이 프로세스에서 실행 정책 검사가 꺼지는 것이며, 등록한 파일만 실행하므로 받아들인다. `-File`은 뒤에 경로가 오므로 마지막에 둔다 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe?view=powershell-5.1 | `-NoProfile`은 프로필을 읽지 않는다. `-ExecutionPolicy`는 그 세션에만 적용되고 레지스트리의 정책은 바꾸지 않는다. 스크립트가 `exit`로 끝나면 그 번호가 종료 코드가 되고, 스크립트를 중단시키는 오류는 1이다. |
+| 한글이 든 `.ps1`은 UTF-8 BOM으로 저장 (사용자가 지킬 것, Hub는 고치거나 검사하지 않음) | BOM이 없으면 `powershell.exe`(5.1)가 한글을 잘못 읽어 스크립트가 틀리게 동작하거나 구문 오류가 난다. 확인 날짜 2026-12-26 | https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_character_encoding?view=powershell-5.1 | ASCII가 아닌 글자를 쓰는 스크립트는 BOM이 있는 UTF-8로 저장하라고 한다. 없으면 Windows PowerShell이 ANSI 코드 페이지로 잘못 해석한다. |
+| `.mjs`: `process.execPath` | Hub와 같은 Node로 실행해 PATH의 다른 버전을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/process.html#processexecpath | Node 프로세스를 시작한 실행 파일의 절대 경로다. |
+
+아래는 Hub와 Runner의 IPC 설정이다. PC 설정, 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. Runner가 `<데이터 폴더>/runner/`에 `token`과 `runner.log`를 만들며, 되돌리려면 Runner를 끄고 그 폴더를 지운다. 값은 `packages/protocol/src/runner.ts`, `apps/hub/src/runner/client.ts`, `apps/runner/src/server.ts`, `main.ts`에서 고친다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| 포트 대신 Windows named pipe 위의 HTTP (`socketPath`, 자체 결정) | 네트워크 포트를 열지 않고 다른 프로그램과 포트가 겹치지 않는다. 부작용은 Windows 전용이 되는 것이다 | https://nodejs.org/docs/latest-v24.x/api/net.html#identifying-paths-for-ipc-connections , https://nodejs.org/docs/latest-v24.x/api/http.html#httprequestoptions-callback | Windows의 IPC 경로는 `\\.\pipe\` 아래여야 하며, pipe는 만든 프로세스가 끝나면 없어진다. `http.request`의 `socketPath`로 연결한다. |
+| pipe 이름: 데이터 폴더 경로의 해시 16자리 (자체 결정) | 데이터 폴더가 다른 시험 환경과 운영 환경이 같은 Runner에 닿지 않게 한다. 링크처럼 같은 폴더를 다르게 적은 경로는 다른 이름이 된다 | 공식 문서에 없음 | 자체 결정한 값이다. `packages/protocol/test/runner.test.ts`로 시험한다 |
+| `<데이터 폴더>/runner/token`의 토큰 (자체 결정) | pipe 이름은 비밀이 아니므로 파일을 읽을 수 있는 쪽만 요청하게 한다. 같은 Windows 계정의 프로그램은 막지 못한다. 파일이 이미 있으면 그대로 써서, Runner가 다시 떠도 Hub의 요청이 거부되지 않는다 | https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights , https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptorandombytessize-callback | 보안 설명자를 주지 않고 만든 파일의 접근 목록은 상위 폴더에서 물려받는다. `randomBytes`는 암호에 쓸 수 있는 무작위 바이트를 만든다. |
+| pipe의 권한은 Windows의 기본값 그대로 | Node의 `listen`에는 pipe의 권한을 줄이거나 원격 접속을 거절하는 설정이 없다(늘리는 `readableAll`, `writableAll`은 쓰지 않는다). 부작용은 원격 접속을 pipe에서 막지 못하는 것이며 토큰으로 막는다 | https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights , https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea , https://nodejs.org/docs/latest-v24.x/api/net.html#serverlistenoptions-callback , https://github.com/nodejs/node/blob/v24.15.0/deps/uv/src/win/pipe.c | 보안 설명자가 `NULL`이면 LocalSystem, 관리자, 만든 사람에게 모든 권한을, Everyone과 익명 계정에 읽기 권한을 준다. `PIPE_REJECT_REMOTE_CLIENTS`를 주지 않으면 원격 접속도 이 권한으로 검사해 받는다. libuv의 원본은 보안 설명자에 `NULL`을 넘기고 그 플래그를 주지 않는다. `readableAll`, `writableAll`은 모든 사용자에게 읽기, 쓰기를 열며 기본값은 `false`다. |
+| pipe를 열지 못하면 끝냄 (Runner를 하나만 띄우는 장치) | 두 번째 Runner가 첫 번째의 작업을 남은 것으로 보고 끝내지 않게 한다. 잠금 파일과 달리 강제 종료돼도 남지 않는다 | https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea | `FILE_FLAG_FIRST_PIPE_INSTANCE`로 만들면 같은 이름의 두 번째 pipe는 만들지 못한다. libuv가 이 플래그를 쓰며 Node에서는 `EADDRINUSE`가 된다(직접 시험). |
+| 토큰은 sha256끼리 `timingSafeEqual`로 비교 | 걸린 시간으로 토큰을 짐작하지 못하게 한다. 길이가 다르면 예외가 나므로 해시로 길이를 맞춘다 | https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptotimingsafeequala-b | 비밀값 비교에 알맞은, 시간이 일정한 비교다. 길이가 다르면 오류를 던진다. |
+| 본문은 1 MiB까지 (`MAX_BODY_BYTES`, 자체 결정) | 큰 본문이 Runner의 메모리를 채우지 않게 한다. 넘으면 바로 답하고 나머지는 버린다. 부작용은 큰 환경 변수나 인자를 넘길 수 없는 것이다 | https://nodejs.org/docs/latest-v24.x/api/http.html#serverrequesttimeout | 요청 전체를 받는 시간의 기본 제한은 5분이며, 지나면 408로 답하고 연결을 닫는다. 끝나지 않는 본문은 이것으로 끊긴다. |
+| 같은 오류는 10분(`SAME_FAILURE_MS`)에 한 번만 `runner.log`에 적고, 최근 100가지(`MAX_FAILURES`)까지 기억 (자체 결정) | Hub가 tick마다 다시 물어도 기록이 커지지 않으면서, 오류가 아직 이어지는지 알 수 있게 한다. 부작용은 100가지가 넘는 오류가 번갈아 나면 10분 안에도 다시 적는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| 본문을 받다가 난 오류는 `req.complete`가 `false`면 적지 않음 | 요청한 쪽이 끊은 것(Hub의 강제 종료, 제한 시간)을 Runner의 문제로 적지 않는다 | https://nodejs.org/docs/latest-v24.x/api/http.html#messagecomplete | 메시지를 온전히 받아 해석했을 때만 `true`다. 다 받기 전에 연결이 끊겼는지 아는 데 쓴다. |
+| 준비된 뒤에는 `uncaughtException`에도 끝내지 않음 (자체 결정) | Runner가 끝나면 도는 스크립트가 함께 죽는다. 공식 문서는 계속 실행하는 것을 권하지 않지만, 도는 작업을 잃는 쪽이 더 나쁘다고 보았다. 부작용은 상태가 어긋난 채 돌 수 있는 것이며 `runner.log`로 알 수 있다 | https://nodejs.org/docs/latest-v24.x/api/process.html#event-uncaughtexception , https://nodejs.org/docs/latest-v24.x/api/process.html#event-unhandledrejection | 처리기를 두면 기본 동작(오류를 출력하고 코드 1로 종료)을 대신한다. 처리하지 않은 rejection도 이 이벤트가 된다. 이 이벤트 뒤에 평소처럼 계속하는 것은 안전하지 않다고 경고한다. |
+| `shutdown`의 답을 보낸 뒤 `closeAllConnections` | 요청을 다 보내지 않은 연결이 Runner의 종료를 붙잡지 않게 한다. 부작용은 그 연결이 답 없이 끊기는 것이다 | https://nodejs.org/docs/latest-v24.x/api/http.html#servercloseallconnections | 요청을 보내는 중이거나 답을 기다리는 연결까지 모두 닫는다. `server.close` 뒤에 부르도록 안내한다. |
+| `http.request`의 `agent: false` (요청마다 새 연결) | 기본 agent는 연결을 열어 두고 다시 쓰므로, 서버가 놀던 연결을 닫은 직후의 요청이 `EPIPE`로 실패해 멀쩡한 Runner를 거부한 것처럼 된다. 부작용은 요청마다 pipe를 새로 여는 것이다 | https://nodejs.org/docs/latest-v24.x/api/http.html#httpglobalagent , https://nodejs.org/docs/latest-v24.x/api/http.html#httprequestoptions-callback | 기본으로 쓰는 `http.globalAgent`는 keep-alive와 5초 제한이 켜져 있다. `agent: false`면 기본값의 새 `Agent`를 쓴다. |
+| `timeoutMs: 5000` (자체 결정) | 응답 없는 Runner가 엔진의 tick을 붙잡지 않게 한다. 로컬 요청이라 5초면 충분하다고 보았다. 부작용은 PC가 매우 느릴 때 거부되고 다음 tick에 다시 묻는 것이다 | https://nodejs.org/docs/latest-v24.x/api/globals.html#static-method-abortsignaltimeoutdelay , https://nodejs.org/docs/latest-v24.x/api/http.html#httprequestoptions-callback | `AbortSignal.timeout`은 정한 시간 뒤에 중단되는 신호를 만든다. `http.request`의 `signal`이 중단되면 요청을 `destroy`한 것처럼 동작한다. |
+| 응답 크기 1 MiB (자체 결정) | 잘못된 서버의 응답이 Hub의 메모리를 차지하지 않게 한다. 정상 응답에서 가장 큰 `outputTail`(8000자)보다 훨씬 크다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+
+아래는 Runner의 명령 만들기(`apps/runner/src/command.ts`)다. 명령을 만들 뿐 PC 설정, 레지스트리, 파일은 바꾸지 않는다. 되돌리려면 해당 줄을 고친다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `.cmd`, `.bat`은 `cmd.exe`를 직접 띄워 실행 (`shell: true`를 쓰지 않음) | 그냥 `spawn`하면 `EINVAL`이고(직접 시험: Node 24.15.0), `shell: true`는 인자를 셸 문자열로 합친다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#spawning-bat-and-cmd-files-on-windows , https://nodejs.org/en/blog/vulnerability/april-2024-security-releases-2 | `.cmd`, `.bat`은 그 자체로 실행 파일이 아니므로 `cmd.exe`의 인자로 띄울 수 있다. 2024년 4월 보안 수정부터 `shell` 없이 `spawn`에 넘기면 `EINVAL`이다. |
+| `cmd.exe /d /v:off /s /c`와 명령 전체를 감싼 따옴표 | `/s`로 바깥 따옴표만 벗겨져 안의 인자별 따옴표가 남는다. `/d`는 레지스트리의 AutoRun 명령이 섞여 실행되지 않게 한다. `/v:off`는 레지스트리에서 지연 확장을 켠 PC에서 인자의 `!...!`가 값으로 바뀌어 명령이 실행되는 것을 막는다(직접 시험: `/v:on`이면 `%*`를 넘기는 배치 파일에서 인자에 적은 명령이 실행됐다) | https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd | `/s`는 `/c` 뒤 글의 첫 따옴표와 마지막 따옴표만 벗긴다. `/d`는 AutoRun 명령을 끄고 `/v:off`는 지연 환경 변수 확장을 끈다. `&`, 파이프, 괄호 같은 특수 문자는 따옴표로 감싸야 한다. |
+| `windowsVerbatimArguments: true` | Node가 따옴표를 다시 붙이면 위의 명령줄이 달라진다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processspawncommand-args-options | 켜면 Windows에서 인자에 따옴표나 이스케이프를 더하지 않는다. |
+| `.cmd`, `.bat`에서 `"`, `%`, 줄바꿈, NUL 거부 (자체 결정) | 따옴표로 감싸도 `"` 뒤의 `&` 명령이 실행되고 `%PATHEXT%`가 값으로 바뀐다(직접 시험: Windows 11, 2026-12-25). 부작용은 이런 인자를 `.cmd`에 줄 수 없는 것이다 | 공식 문서에 없음 (https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd 는 `%이름%`이 값으로 바뀐다고만 적는다) | 직접 시험한 결과가 근거다. 그대로 전달되는 문자는 `apps/runner/test/command.test.ts`가 검사한다 |
+| 프로그램은 `PATH`의 절대 경로에서만 찾음 (자체 결정) | 작업 폴더에는 Claude가 만든 파일이 있어 가짜 `python.exe`가 실행될 수 있다. 부작용은 상대 경로로 적은 명령이 실패하는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| 있는지를 `lstat`으로 확인 | Store 연결용 `python.exe`를 없는 것으로 보고 뒤쪽 폴더의 다른 프로그램을 고르지 않는다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fslstatpath-options-callback (Store 연결용 파일은 공식 문서에 없음) | 링크면 가리키는 파일이 아니라 링크 자체의 정보를 준다. 직접 시험: 이 PC의 `%LOCALAPPDATA%\Microsoft\WindowsApps\python.exe`는 `lstat`에 링크로 나오고 `stat`은 `EACCES`다. |
+| 환경 변수는 정해진 이름만 넘김 (자체 결정) | Runner의 토큰이나 API 키가 스크립트로 새지 않게 한다. 부작용은 다른 변수가 필요한 스크립트가 실패하는 것이며 이름을 더한다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processspawncommand-args-options | Windows의 환경 변수 이름은 대소문자를 구분하지 않고, `env`에 대소문자만 다른 키가 있으면 사전 순서의 첫 항목만 넘어간다. |
+| `NoDefaultCurrentDirectoryInExePath=1`을 스크립트의 환경 변수에 넣음 | 없으면 배치 파일이 이름만 적은 `python`을 `PATH`보다 작업 폴더에서 먼저 찾아, 작업 폴더의 `python.cmd`가 실행된다(직접 시험). 이 프로세스와 그 자식에만 적용되고 PC 설정은 바꾸지 않는다. 부작용은 작업 폴더의 파일을 실행하려면 `.\이름`으로 적어야 하는 것이다 | https://learn.microsoft.com/en-us/windows/win32/api/processenv/nf-processenv-needcurrentdirectoryforexepathw | `cmd.exe`는 이 함수로 현재 폴더를 검색할지 정한다. 이름에 `\`가 없으면 변수의 값이 아니라 있는지를 보며, 있으면 `PATH`만 검색한다. |
+| 긴 명령줄은 거부하지 않고 실행에 맡김 (자체 결정) | 넘으면 0이 아닌 코드로 끝나 실패로 드러난다(직접 시험: Windows 11, 인자 8000자는 실행되고 8300자는 실행되지 않고 종료 코드 1) | https://learn.microsoft.com/en-us/troubleshoot/windows-client/shell-experience/command-line-string-limitation | 명령 프롬프트에서 쓸 수 있는 글은 8191자까지이며 배치 파일 처리에도 적용된다. |
+
+아래는 Runner의 작업 실행(`apps/runner/src/jobs.ts`, `store.ts`, `processes.ts`)이다. `<데이터 폴더>/runner/` 아래에만 파일을 만들고 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. 되돌리려면 해당 값을 고치고, 만든 파일은 작업 폴더나 `runner.log`를 지운다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `spawn`의 `windowsHide: true`, `stdio: ['ignore', 'pipe', 'pipe']`, `detached`는 쓰지 않음 | 콘솔 창을 띄우지 않고, 입력을 기다리며 멈추지 않게 하고, 출력을 한도까지 직접 센다. `detached`면 콘솔 창이 따로 생기고 Runner가 죽어도 프로그램이 남는다. 부작용은 Runner가 죽으면 직접 띄운 프로그램도 끝나는 것이다(직접 시험: 2026-12-25) | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processspawncommand-args-options | `windowsHide`는 Windows의 콘솔 창을 숨긴다. Windows에서 `detached`면 부모가 끝나도 자식이 계속 돌 수 있고 콘솔 창을 따로 가진다. |
+| 출력을 받는 대로 동기로 `output.log`에 씀 (자체 결정) | 메모리에 쌓지 않고, 쓰지 못한 것을 바로 안다. 부작용은 디스크가 느리면 그동안 Runner의 다른 일도 기다리는 것이다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child-process | pipe의 용량은 제한돼 있어, 출력을 읽지 않으면 자식 프로세스는 pipe가 빌 때까지 기다린다. |
+| `exit` 뒤 2초 안에 `close`가 없으면 끝냄 (`CLOSE_WAIT_MS`, 값은 자체 결정) | 본체가 띄운 프로그램이 출력을 물려받아 붙잡고 있으면 `close`가 오지 않아 작업이 영원히 `running`이 된다. 부작용은 그 프로그램의 이후 출력을 잃는 것이다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#event-exit , https://nodejs.org/docs/latest-v24.x/api/child_process.html#event-close | `exit` 때는 stdio가 아직 열려 있을 수 있다. 여러 프로세스가 같은 stdio를 나눠 쓸 수 있어, `close`는 프로세스가 끝나고 stdio도 닫힌 뒤에 온다. |
+| `<SystemRoot>\System32\taskkill.exe /PID <pid> /T /F` | 스크립트가 띄운 프로그램까지 끝낸다. 절대 경로로 불러 `PATH`의 다른 프로그램이 실행되지 않게 한다. 부작용은 저장할 틈 없이 끝나는 것이다. 되돌릴 수 없다 | https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/taskkill | `/pid`는 끝낼 프로세스를 정하고, `/f`는 강제로 끝내며, `/t`는 그 프로세스와 그것이 띄운 자식까지 끝낸다. |
+| `taskkill`을 부르기 직전에 `process.kill(pid, 0)`으로 확인. 이미 없으면 부르지 않고 종료 코드를 남기고, 불렀으면 `null` | 강제로 끝난 프로세스의 종료 코드도 1이고 `taskkill`의 답으로는 스스로 끝났는지 알 수 없다. 부작용은 확인한 뒤 `taskkill`이 끝내기 전에 스스로 끝난 프로그램도 `null`이 되는 것이다 | https://nodejs.org/docs/latest-v24.x/api/process.html#processkillpid-signal (taskkill의 종료 코드는 공식 문서에 없음) | 신호 0은 프로세스가 있는지 시험하는 데 쓸 수 있고, pid가 없으면 오류를 던진다. 직접 시험(Windows 11, 2026-12-26): `taskkill /T`는 없는 pid면 128이지만, 본체를 끝냈어도 짧게 사는 자식이 그 사이 사라지면 128이다. `apps/runner/test/jobs.test.ts`가 두 경우를 검사한다 |
+| 종료 재시도 5초(`KILL_RETRY_MS`), `taskkill` 한 번의 제한 10초 (자체 결정) | 한 번 실패했다고 프로그램을 남겨 두지 않고, 멈춘 `taskkill`이 결과를 붙잡지 않게 한다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processexeccommand-options-callback | `timeout`이 0보다 크면, 자식이 그 시간(ms)보다 오래 돌 때 부모가 `killSignal`을 보낸다. `execFile`도 같은 옵션을 받는다. |
+| 타이머는 한 번에 2,147,483,647 ms까지, 더 길면 나눠 기다림 (`MAX_TIMER_MS`) | 넘겨서 부르면 1 ms 뒤에 울려 작업이 곧바로 시간 초과가 된다 | https://nodejs.org/docs/latest-v24.x/api/timers.html#settimeoutcallback-delay-args | `delay`가 2147483647보다 크거나 1보다 작으면 1로 바꾼다. |
+| `job.json`, `result.json`은 임시 파일, `fsync`, 이름 바꾸기 순서로 저장. 이름 바꾸기와 두 파일의 읽기는 `EPERM`, `EACCES`, `EBUSY`면 20 ms 간격으로 5번 다시 함(자체 결정) | 도중에 꺼져도 일부만 써진 파일이 보이지 않는다. 다른 프로그램이 파일을 잠깐 열고 있어도 멀쩡한 작업을 실패로 만들지 않는다. 만드는 파일은 작업 폴더 안에만 있으며 폴더를 지우면 되돌아간다. 부작용은 다시 하는 동안 최대 약 0.1초 멈추는 것이다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fsfsyncfd-callback , https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrenameoldpath-newpath-callback | `fsync`는 연 파일의 데이터를 저장 장치에 내리도록 요청한다. `rename`은 이미 있는 파일을 덮어쓰고, 그 자리에 폴더가 있으면 오류다. |
+| 출력은 UTF-8로 읽고, 맞지 않으면 UTF-8과 `euc-kr` 중 덜 깨지는 쪽을 씀 | PowerShell 5.1은 한글을 CP949로 출력한다(직접 시험). CP949는 글자의 시작을 바이트만으로 알 수 없어, 중간부터 읽을 때는 두 자리로 읽어 한글이 많은 쪽을 쓴다(자체 결정). 잘못된 바이트 하나 때문에 UTF-8 출력 전체가 깨지지 않게 둘을 비교한다. 부작용은 다른 인코딩의 출력이 깨져 보이는 것이다 | https://nodejs.org/docs/latest-v24.x/api/util.html#new-textdecoderencoding-options , https://nodejs.org/docs/latest-v24.x/api/util.html#textdecoderdecodeinput-options , https://encoding.spec.whatwg.org/ | `fatal`이면 잘못된 바이트에서 `TypeError`를 던지고, `stream: true`면 끝에서 잘린 글자를 내보내지 않고 보관한다. 표준의 `euc-kr`는 CP949 전체다. 직접 시험(Node 24.15.0): 완성형에 없는 `똠`(8C 63)은 읽지 못했고, 읽지 못한 바이트 일부는 U+FFFD가 아니라 제어 문자(U+0080~U+009F)가 되어 함께 센다 |
+| 종료 코드 9009에 설명을 덧붙임 | Microsoft Store 연결용 `python.exe`는 설치 안내를 `Python `까지만 출력해 이유를 알 수 없다. 부작용은 스스로 9009로 끝나는 프로그램에도 설명이 붙는 것이다 | 공식 문서에 없음 | 직접 시험(Windows 11, 2026-12-26): Python이 없는 연결용 `python.exe`는 stderr에 `Python `만 쓰고 9009로 끝난다 |

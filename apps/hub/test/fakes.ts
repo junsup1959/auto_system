@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -266,7 +267,7 @@ export function setupHub(options: HubOptions = {}) {
     },
     /** 이미 있는 업무를 한 번 더 실행한다. */
     startRun(workId: string): string {
-      lastRun = hub.engine.startRun(workId)
+      lastRun = hub.engine.startRun(workId, { requestId: randomUUID() })
       return lastRun
     },
     /** 아래 함수들이 기본으로 보는 실행을 바꾼다. */

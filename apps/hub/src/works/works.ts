@@ -10,6 +10,7 @@ import { type ArtifactStore, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, writeTx } from '../db/lease.ts'
 import { ENDED_SQL, transition } from '../engine/transition.ts'
+import { NotFound, Refused } from '../errors.ts'
 import { commitAll } from './git.ts'
 
 export interface WorkFiles {
@@ -144,7 +145,7 @@ function runProblems({ def, files }: Pick<Content, 'def' | 'files'>): Problem[] 
 
 function assertNotLink(path: string): void {
   if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    throw new Error(`링크인 폴더에는 저장할 수 없습니다: ${path}`)
+    throw new Refused(`링크인 폴더에는 저장할 수 없습니다: ${path}`)
   }
 }
 
@@ -182,7 +183,7 @@ export class Works {
     const content = check(yaml, files)
     const { def } = content
     const taken = () => {
-      if (this.row(def.id)) throw new Error(`이미 쓴 업무 ID입니다: ${def.id}`)
+      if (this.row(def.id)) throw new Refused(`이미 쓴 업무 ID입니다: ${def.id}`)
     }
     taken()
 
@@ -203,7 +204,7 @@ export class Works {
     const editable = () => {
       const work = this.work(workId)
       if (work.status === 'archived' || work.status === 'trashed') {
-        throw new Error(`보관하거나 삭제한 업무는 고칠 수 없습니다: ${workId}`)
+        throw new Refused(`보관하거나 삭제한 업무는 고칠 수 없습니다: ${workId}`)
       }
       if (work.current_version !== baseVersion) throw new VersionConflict(workId, baseVersion, work.current_version)
       return work
@@ -271,7 +272,7 @@ export class Works {
         const open = db
           .prepare(`SELECT 1 FROM runs WHERE work_id = ? AND status NOT IN ${ENDED_SQL}`)
           .get(workId)
-        if (open) throw new Error(`진행 중인 실행이 있어 보관할 수 없습니다: ${workId}`)
+        if (open) throw new Refused(`진행 중인 실행이 있어 보관할 수 없습니다: ${workId}`)
       }
       transition(this.ctx, 'work', workId, to)
       if (to === 'trashed') {
@@ -282,15 +283,15 @@ export class Works {
 
   restore(workId: string): void {
     const { status, trashed_from } = this.work(workId)
-    if (status !== 'trashed') throw new Error(`휴지통에 있는 업무가 아닙니다: ${workId}`)
+    if (status !== 'trashed') throw new Refused(`휴지통에 있는 업무가 아닙니다: ${workId}`)
     writeTx(this.ctx, () => transition(this.ctx, 'work', workId, trashed_from!))
   }
 
   /** 행과 외부 반영, 이벤트 기록은 남긴다. 파일 삭제에 실패하면 다시 불러 마저 지운다. */
   purge(workId: string): void {
     const work = this.row(workId)
-    if (!work) throw new Error(`업무가 없습니다: ${workId}`)
-    if (work.purged_at === null && work.status !== 'trashed') throw new Error(`휴지통에 있는 업무만 영구 삭제할 수 있습니다: ${workId}`)
+    if (!work) throw new NotFound(`업무가 없습니다: ${workId}`)
+    if (work.purged_at === null && work.status !== 'trashed') throw new Refused(`휴지통에 있는 업무만 영구 삭제할 수 있습니다: ${workId}`)
     const { db, clock } = this.ctx
 
     const failed: string[] = []
@@ -306,7 +307,7 @@ export class Works {
       if (state !== 'exited' && state !== 'unknown') fail(join(this.dirs.jobs, id), '스크립트가 아직 실행 중일 수 있습니다')
     }
     if (failed.length > 0) {
-      throw new Error(`스크립트가 아직 실행 중일 수 있어 지우지 않았습니다. 끝난 뒤 다시 영구 삭제하세요: ${failed.join(', ')}`)
+      throw new Refused(`스크립트가 아직 실행 중일 수 있어 지우지 않았습니다. 끝난 뒤 다시 영구 삭제하세요: ${failed.join(', ')}`)
     }
 
     // 표시를 먼저 남겨야 도중에 꺼져도 지운 파일을 쓰려는 일이 없다.
@@ -362,7 +363,7 @@ export class Works {
       .all(workId) as string[]
     for (const sha256 of unused) attempt(sha256, () => this.artifacts.remove(sha256))
 
-    if (failed.length > 0) throw new Error(`지우지 못한 파일이 있습니다. 다시 영구 삭제하세요: ${failed.join(', ')}`)
+    if (failed.length > 0) throw new Refused(`지우지 못한 파일이 있습니다. 다시 영구 삭제하세요: ${failed.join(', ')}`)
   }
 
   versionDir(workId: string, version: number): string {
@@ -377,8 +378,8 @@ export class Works {
   /** 영구 삭제하지 않은 업무 */
   private work(workId: string): WorkRow {
     const work = this.row(workId)
-    if (!work) throw new Error(`업무가 없습니다: ${workId}`)
-    if (work.purged_at !== null) throw new Error(`영구 삭제한 업무입니다: ${workId}`)
+    if (!work) throw new NotFound(`업무가 없습니다: ${workId}`)
+    if (work.purged_at !== null) throw new NotFound(`영구 삭제한 업무입니다: ${workId}`)
     return work
   }
 
@@ -392,9 +393,9 @@ export class Works {
       .prepare('SELECT files_hash FROM work_versions WHERE work_id = ? AND version = ?')
       .pluck()
       .get(workId, version)
-    if (hash === undefined) throw new Error(`없는 버전입니다: ${workId} ${version}`)
+    if (hash === undefined) throw new NotFound(`없는 버전입니다: ${workId} ${version}`)
     const stored = readFolder(this.versionDir(workId, version))
-    if (hashContent(stored) !== hash) throw new Error(`버전 폴더의 내용이 바뀌었습니다: ${workId} ${version}`)
+    if (hashContent(stored) !== hash) throw new Refused(`버전 폴더의 내용이 바뀌었습니다: ${workId} ${version}`)
     return check(stored.yaml, stored.files)
   }
 

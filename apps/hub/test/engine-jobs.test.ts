@@ -222,8 +222,8 @@ test('다른 업무의 실행은 서로 기다리지 않는다', async () => {
 
 test('활성 업무만 실행할 수 있다', () => {
   h.works.create(single(), { 'scripts/a.py': '1' })
-  expect(() => h.engine.startRun('w')).toThrow('w')
-  expect(() => h.engine.startRun('없음')).toThrow('없음')
+  expect(() => h.engine.startRun('w', { requestId: 'r1' })).toThrow('w')
+  expect(() => h.engine.startRun('없음', { requestId: 'r2' })).toThrow('없음')
   expect(h.db.prepare('SELECT COUNT(*) FROM runs').pluck().get()).toBe(0)
 })
 

@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: Hub 쪽 `RunnerClient`와 IPC 규격(`runner.ts`)을 모듈 연결에 더했다. `apps/runner`의 모듈과 작업 폴더를 더했다. `recovery.ts`와 Windows 프로세스 조회를 더했다. Runner 프로세스(`main.ts`, `server.ts`)와 토큰 파일을 더했다. 성공으로 확정하기 전에 Runner에 묻는 것을 더했다. 실제 프로세스로 하는 시험의 연결을 더했다. `shutdown`이 거절되는 경우를 더했다.
+변경 요약: `startRun`의 `requestId`와 오류 모듈(`errors.ts`)을 반영했다.
 
 실행할 수 있는 프로세스는 Runner뿐이고 Hub 쪽은 아직 라이브러리다(시험용 Hub 프로세스는 아래 "실제 프로세스로 하는 시험"). 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -33,6 +33,7 @@ flowchart TB
     transition["engine/transition.ts<br/>상태를 바꾸는 유일한 통로"]
     db["db/<br/>lease.ts(writeTx), events.ts, migrate.ts, open.ts"]
     store["artifacts/store.ts<br/>ArtifactStore, resolveInside"]
+    errors["errors.ts<br/>NotFound, Refused (works, engine, approvals, transition이 던짐)"]
     client["runner/client.ts<br/>RunnerClient"]
   end
 
@@ -132,7 +133,7 @@ sequenceDiagram
   participant files as 작업 공간, 산출물 사본
   participant target as 대상 폴더
 
-  user->>engine: startRun(workId)
+  user->>engine: startRun(workId, requestId)
   engine->>db: 실행 queued, 단계 pending
   Note over engine: 이 아래는 tick마다 DB를 읽고 이어 간다
   engine->>files: 입력과 양식 복사

@@ -5,6 +5,7 @@ import type { ArtifactStore } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { settleLeftover } from '../effects/publish.ts'
+import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
 import { readySteps, type StepRow } from './graph.ts'
 import { isPrepared, prepareRun, runDir } from './prepare.ts'
@@ -64,26 +65,37 @@ export class Engine {
     }
   }
 
-  /** 실행을 대기열에 넣는다. 진행은 tick이 한다. */
-  startRun(workId: string, opts: { request?: string } = {}): string {
+  /** 실행을 대기열에 넣는다. 진행은 tick이 한다. 같은 requestId로 다시 부르면 처음 만든 실행이다. */
+  startRun(workId: string, opts: { request?: string; requestId: string }): string {
     const { ctx } = this.deps
-    const runId = randomUUID()
-    writeTx(ctx, () => {
-      const work = ctx.db.prepare('SELECT status, current_version AS version FROM works WHERE id = ?').get(workId) as
-        | { status: string; version: number }
+    const { requestId } = opts
+    const request = opts.request ?? null
+    return writeTx(ctx, (): string => {
+      const work = ctx.db.prepare('SELECT status, current_version AS version, purged_at FROM works WHERE id = ?').get(workId) as
+        | { status: string; version: number; purged_at: number | null }
         | undefined
-      if (work?.status !== 'active') throw new Error(`활성 업무만 실행할 수 있습니다: ${workId}`)
+      if (!work || work.purged_at !== null) throw new NotFound(`업무가 없습니다: ${workId}`)
+      // 상태를 보기 전에 돌려준다. 첫 요청 뒤에 일시정지했어도 그 요청은 이미 받은 것이다.
+      const made = ctx.db.prepare('SELECT id, work_id, request FROM runs WHERE request_id = ?').get(requestId) as
+        | { id: string; work_id: string; request: string | null }
+        | undefined
+      if (made) {
+        if (made.work_id !== workId || made.request !== request) throw new Refused(`다른 실행에 이미 쓴 요청 id입니다: ${requestId}`)
+        return made.id
+      }
+      if (work.status !== 'active') throw new Refused(`활성 업무만 실행할 수 있습니다: ${workId}`)
+      const runId = randomUUID()
       const def = this.definition(workId, work.version)
       ctx.db
         .prepare(
-          `INSERT INTO runs (id, work_id, version, trigger_kind, request, status, created_at)
-           VALUES (?, ?, ?, 'manual', ?, 'queued', ?)`,
+          `INSERT INTO runs (id, work_id, version, trigger_kind, request, status, created_at, request_id)
+           VALUES (?, ?, ?, 'manual', ?, 'queued', ?, ?)`,
         )
-        .run(runId, workId, work.version, opts.request ?? null, ctx.clock.now())
+        .run(runId, workId, work.version, request, ctx.clock.now(), requestId)
       for (const step of def.steps) insertStep(ctx, runId, step)
       appendEvent(ctx.db, { type: 'runs.created', workId, runId, payload: { version: work.version } }, ctx.clock.now())
+      return runId
     })
-    return runId
   }
 
   /** 할 일이 없을 때까지 진행한다. 도는 중에 부르면 같은 tick이 한 번 더 본다. */
@@ -114,7 +126,7 @@ export class Engine {
   async resolveStep(stepId: string, outcome: 'succeeded' | 'failed'): Promise<void> {
     const { ctx } = this.deps
     const refuse = (problem: string | undefined) => {
-      if (problem !== undefined) throw new Error(`확정할 수 없습니다. ${problem}`)
+      if (problem !== undefined) throw new Refused(`확정할 수 없습니다. ${problem}`)
     }
     // 받을 수 없는 요청은 Runner에 묻지 않고 거절한다.
     this.confirmable(stepId, outcome)
@@ -142,16 +154,16 @@ export class Engine {
     const found = ctx.db.prepare('SELECT run_id, kind FROM steps WHERE id = ?').get(stepId) as
       | { run_id: string; kind: Step['kind'] }
       | undefined
-    if (!found) throw new Error(`단계가 없습니다: ${stepId}`)
+    if (!found) throw new NotFound(`단계가 없습니다: ${stepId}`)
     const { run_id: runId, kind } = found
     const run = this.run(runId)
     const row = latestSteps(ctx, runId).find((r) => r.id === stepId)
     if (row?.status !== 'needs_check' || run.status !== 'needs_check') {
-      throw new Error(`확인을 기다리는 단계가 아닙니다: ${stepId}`)
+      throw new Refused(`확인을 기다리는 단계가 아닙니다: ${stepId}`)
     }
     // 승인은 decide로만 받는다. 확정으로 건너뛰면 보지 않은 것이 통과한다.
     if (outcome === 'succeeded' && kind === 'approval') {
-      throw new Error(`승인 단계는 성공으로 확정할 수 없습니다: ${stepId}`)
+      throw new Refused(`승인 단계는 성공으로 확정할 수 없습니다: ${stepId}`)
     }
     // 실패는 정의를 읽을 수 없어도 확정할 수 있다. 성공은 산출물을 알아야 한다.
     let task: Task | undefined
@@ -159,7 +171,7 @@ export class Engine {
       task = this.task(runId, row)
     } catch (error) {
       if (!(error instanceof InvalidDefinition)) throw error
-      if (outcome === 'succeeded') throw new Error(`성공으로 확정하려면 이 버전이 업무 정의를 읽을 수 있어야 합니다. ${error.message}`)
+      if (outcome === 'succeeded') throw new Refused(`성공으로 확정하려면 이 버전이 업무 정의를 읽을 수 있어야 합니다. ${error.message}`)
     }
     return { kind, run, row, task }
   }
@@ -171,13 +183,13 @@ export class Engine {
   resumeRun(runId: string): void {
     const { ctx } = this.deps
     writeTx(ctx, () => {
-      if (this.run(runId).status !== 'needs_check') throw new Error(`확인을 기다리는 실행이 아닙니다: ${runId}`)
+      if (this.run(runId).status !== 'needs_check') throw new Refused(`확인을 기다리는 실행이 아닙니다: ${runId}`)
       const why = { reason: '사용자가 이어서 진행' }
       const kindOf = ctx.db.prepare('SELECT kind FROM steps WHERE id = ?').pluck()
       for (const { id, status } of latestSteps(ctx, runId)) {
         if (status !== 'needs_check') continue
         const kind = kindOf.get(id) as string
-        if (kind === 'agent' && !hasMessage(ctx, id)) throw new Error(`지시를 만든 기록이 없어 이어 갈 수 없습니다: ${id}`)
+        if (kind === 'agent' && !hasMessage(ctx, id)) throw new Refused(`지시를 만든 기록이 없어 이어 갈 수 없습니다: ${id}`)
         transition(ctx, 'step', id, 'running', why)
         // 다음 tick이 새 승인을 만든다.
         if (kind === 'approval') transition(ctx, 'step', id, 'waiting', why)
@@ -386,7 +398,7 @@ export class Engine {
 
   private run(runId: string): RunRow {
     const row = this.deps.ctx.db.prepare(`${RUN} WHERE r.id = ?`).get(runId) as RunRow | undefined
-    if (!row) throw new Error(`실행이 없습니다: ${runId}`)
+    if (!row) throw new NotFound(`실행이 없습니다: ${runId}`)
     return row
   }
 

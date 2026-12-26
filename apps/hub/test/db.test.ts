@@ -242,3 +242,17 @@ test('다른 연결이 새 파일을 잠그고 있으면 기다렸다가 WAL로 
   second.close()
   await exited
 })
+
+test('로그인과 실행 요청, 영구 삭제에 쓸 컬럼이 있다', () => {
+  migrate(db)
+  insertRun()
+  expect(() => db.exec("INSERT INTO users (id, name, password_hash, created_at) VALUES ('u', 'n', 'h', 1)")).toThrow(/totp_secret/)
+  db.exec("INSERT INTO users (id, name, password_hash, created_at, totp_secret) VALUES ('u', 'n', 'h', 1, 's')")
+  expect(db.prepare('SELECT totp_last_step FROM users').pluck().get()).toBe(0)
+  db.exec("UPDATE runs SET request_id = 'q'")
+  expect(() =>
+    db.exec("INSERT INTO runs (id, work_id, version, trigger_kind, status, created_at, request_id) VALUES ('r2', 'w', 1, 'manual', 'queued', 1, 'q')"),
+  ).toThrow(/UNIQUE/)
+  expect(db.prepare('SELECT files_removed_at FROM works').pluck().get()).toBeNull()
+  expect(db.prepare("SELECT name FROM pragma_index_info('runs_by_work')").pluck().all()).toEqual(['work_id', 'created_at'])
+})

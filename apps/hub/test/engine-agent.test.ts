@@ -82,7 +82,7 @@ test('지시 본문에 목표, 경로, 앞 단계 결과, 요청, 지침이 들�
     { 'scripts/c.py': '1', 'scripts/n.py': '1', 'instructions.md': '존댓말로 쓴다' },
   )
   h.works.activate('w')
-  const run = h.engine.startRun('w', { request: '3분기만 다룬다' })
+  const run = h.engine.startRun('w', { request: '3분기만 다룬다', requestId: 'r1' })
   await h.tick()
   h.runner.finish(0, { 'data.json': '{}' })
   await h.tick()

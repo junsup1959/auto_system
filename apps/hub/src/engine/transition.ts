@@ -1,8 +1,9 @@
 import type { ApprovalState, EffectState, MessageState, RunStatus, StepStatus, WorkStatus } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, inWriteTx } from '../db/lease.ts'
+import { Refused } from '../errors.ts'
 
-export class ForbiddenTransition extends Error {
+export class ForbiddenTransition extends Refused {
   constructor(kind: string, id: string, from: string, to: string) {
     super(`허용하지 않는 상태 전이입니다: ${kind} ${id} ${from} -> ${to}`)
     this.name = 'ForbiddenTransition'

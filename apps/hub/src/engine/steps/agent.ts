@@ -4,9 +4,10 @@ import type { ApprovalState, MessageState, OutboundMessage } from '@hub/protocol
 import { resolveInside } from '../../artifacts/store.ts'
 import { appendEvent } from '../../db/events.ts'
 import { assertLease, type Ctx, writeTx } from '../../db/lease.ts'
+import { NotFound, Refused } from '../../errors.ts'
 import type { ToolResult } from '../engine.ts'
 import type { StepRow } from '../graph.ts'
-import { isEnded, isKnownStatus, transition } from '../transition.ts'
+import { ForbiddenTransition, isEnded, isKnownStatus, transition } from '../transition.ts'
 import {
   type Deps, failStep, latestSteps, needsCheck, outputOf, outputPath, type RunRow, type Step, type StepHandler, StoreError,
   storeOutput, type Task, unreadable, UnsupportedStep,
@@ -266,9 +267,6 @@ function agentStep(step: Step): AgentStep {
   return step
 }
 
-/** 세션의 요청을 거부한다. 트랜잭션을 되돌리고 이유를 돌려준다. */
-class Refused extends Error {}
-
 /** max자를 넘으면 뒤를 자르고 뺀 글자 수를 적는다. */
 function cap(text: string, max: number): string {
   if (text.length <= max) return text
@@ -304,8 +302,10 @@ function answer(ctx: Ctx, work: () => void): ToolResult {
     writeTx(ctx, work)
     return OK
   } catch (error) {
+    // 허용하지 않는 전이는 위에서 상태를 확인했으므로 버그다. 세션의 잘못으로 답하지 않고 던진다.
+    const refused = error instanceof Refused && !(error instanceof ForbiddenTransition)
     // 파일 오류는 세션이 고치고 다시 보고할 수 있다.
-    if (error instanceof Refused || error instanceof StoreError) return { ok: false, error: error.message }
+    if (refused || error instanceof StoreError) return { ok: false, error: error.message }
     const reason = unreadable(error)
     if (reason !== undefined) return { ok: false, error: reason }
     throw error
@@ -396,11 +396,11 @@ export function acceptReport(
 /** 사용자가 고른 재전송. 같은 id와 본문을 보낸다. */
 export function resendMessage(deps: Deps, messageId: string): void {
   const { ctx } = deps
-  if (typeof messageId !== 'string') throw new Error(MALFORMED)
+  if (typeof messageId !== 'string') throw new Refused(MALFORMED)
   const message = writeTx(ctx, () => {
-    const cannot = (why: string) => new Error(`다시 보낼 수 없습니다: ${messageId} (${why})`)
+    const cannot = (why: string) => new Refused(`다시 보낼 수 없습니다: ${messageId} (${why})`)
     const found = findMessage(ctx, messageId)
-    if (!found) throw cannot('없는 메시지')
+    if (!found) throw new NotFound(`다시 보낼 수 없습니다: ${messageId} (없는 메시지)`)
     const over = ended(runStatus(ctx, found.run_id))
     if (over) throw cannot(over)
     if (found.state !== 'unconfirmed') throw cannot(`메시지 상태 ${found.state}`)

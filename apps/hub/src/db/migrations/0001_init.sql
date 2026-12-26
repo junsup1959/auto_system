@@ -22,6 +22,8 @@ CREATE TABLE works (
   trashed_at        INTEGER,
   trashed_from      TEXT,
   purged_at         INTEGER,
+  -- 영구 삭제한 파일을 모두 지운 시각. 비어 있으면 남은 파일이 있을 수 있다.
+  files_removed_at  INTEGER,
   restart_required  INTEGER NOT NULL DEFAULT 0,
   automation_level  TEXT NOT NULL DEFAULT 'L2',
   priority          INTEGER NOT NULL DEFAULT 0,
@@ -65,8 +67,12 @@ CREATE TABLE runs (
   status        TEXT NOT NULL,
   created_at    INTEGER NOT NULL,
   started_at    INTEGER,
-  ended_at      INTEGER
+  ended_at      INTEGER,
+  -- 답을 못 받은 시작 요청을 다시 보내도 실행은 하나다. 영구 삭제해도 남긴다.
+  request_id    TEXT UNIQUE
 );
+
+CREATE INDEX runs_by_work ON runs (work_id, created_at);
 
 -- 다시 실행할 때는 attempt를 올린 새 행을 넣는다.
 CREATE TABLE steps (
@@ -184,7 +190,10 @@ CREATE TABLE users (
   id             TEXT PRIMARY KEY NOT NULL,
   name           TEXT NOT NULL UNIQUE,
   password_hash  TEXT NOT NULL,
-  created_at     INTEGER NOT NULL
+  created_at     INTEGER NOT NULL,
+  totp_secret    TEXT NOT NULL,
+  -- 마지막으로 받은 코드의 시간 칸. 한 번 쓴 코드는 다시 받지 않는다.
+  totp_last_step INTEGER NOT NULL DEFAULT 0
 );
 
 -- 세션 비밀값 원문은 저장하지 않는다.

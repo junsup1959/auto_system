@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Hub와 Runner 사이의 IPC 절(pipe, 토큰, 요청과 응답)과 `RunnerClient`를 더했다. `JobRunner`가 거부하는 경우를 고치고, IPC 설정의 근거를 더했다. Runner의 프로그램 찾기, `.cmd` 명령줄, 환경 변수 거르기와 그 근거를 더했다. Runner의 작업 실행(`Jobs`), 작업 폴더의 파일과 그 근거를 더했다. 다시 뜬 Runner의 `recover`와 프로세스 조회, `job.json`의 `launchedAt`, `lost`를 더했다. Runner 프로세스의 서버(응답 코드, `shutdown`, 시작 순서)와 pipe, 토큰 파일의 접근 권한을 잰 결과를 더했다. `Works`의 `jobs` 폴더와 `resolveStep`의 거부 조건을 더했다. 실제 프로세스로 하는 시험의 설정과 `.ps1`의 저장 형식을 더했다. 저장하지 못한 결과가 있을 때 `shutdown`이 409인 것, Runner가 꺼진 동안의 pipe 이름, 같은 오류를 남기는 간격을 더했다.
+변경 요약: `startRun`의 `requestId`, `NotFound`와 `Refused` 오류, `Ctx.onCommit`, `0001_init.sql`에 더한 컬럼과 색인을 반영했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
 
@@ -238,7 +238,9 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 ### lease와 상태 전이
 
-동작과 전이 표는 [process-spec.md](process-spec.md)에 있다. `Ctx`는 `{ db, lease, clock }`, `Lease`는 `{ holder, epoch }`다.
+동작과 전이 표는 [process-spec.md](process-spec.md)에 있다. `Ctx`는 `{ db, lease, clock, onCommit? }`(`onCommit`은 `writeTx`가 커밋한 뒤 부른다), `Lease`는 `{ holder, epoch }`다.
+
+거절은 `NotFound`(대상이 없음)와 `Refused`(지금 상태에서 할 수 없음)를 던지고(`errors.ts`), 둘의 `message`는 사용자에게 보여 줄 수 있다. 아래 표의 `Error`는 내부 오류다. `ForbiddenTransition`은 `Refused`를 상속한다.
 
 | 함수 | 결과와 오류 |
 |---|---|
@@ -257,17 +259,17 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | 함수 | 결과와 오류 |
 |---|---|
 | `new Works(ctx, { works, versions, workspaces, jobs }, artifacts, commit?)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더. `jobs`는 Runner의 작업 폴더들이 든 `<데이터 폴더>/runner/jobs`이며 영구 삭제만 쓴다. `commit(dir, message, exclude)`은 커밋 단계이며 기본값은 git, 테스트가 바꿔 넣는다 |
-| `create(yaml, files)` | `{ workId, version: 1 }`. `InvalidDefinition`(`problems`), 쓴 적 있는 ID면 `Error` |
+| `create(yaml, files)` | `{ workId, version: 1 }`. `InvalidDefinition`(`problems`), 쓴 적 있는 ID면 `Refused` |
 | `update(workId, baseVersion, yaml, files)` | 새 버전 번호. `VersionConflict`, `InvalidDefinition` |
-| `revert(workId, version, baseVersion)` | 새 버전 번호. 없는 버전이거나 버전 폴더가 바뀌었으면 `Error` |
+| `revert(workId, version, baseVersion)` | 새 버전 번호. 없는 버전이면 `NotFound`, 버전 폴더가 바뀌었으면 `Refused` |
 | `activate(workId)` | `Problem[]`. 비어 있으면 `active`로 바꿨다 |
 | `setStatus(workId, to)` | `to`는 `active`, `paused`, `archived`, `trashed`. `active`의 검사 실패는 `InvalidDefinition` |
-| `restore(workId)`, `purge(workId)` | `purge`는 지우지 못한 파일이 있거나, 스크립트가 아직 돌 수 있어 지우지 않았으면 `Error` |
+| `restore(workId)`, `purge(workId)` | `purge`는 지우지 못한 파일이 있거나, 스크립트가 아직 돌 수 있어 지우지 않았으면 `Refused`. `restore`는 휴지통에 없으면 `Refused` |
 | `versionDir(workId, version)` | 버전 폴더의 절대 경로 |
 | `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)` |
 | `resolveInside(base, rel)` | `base` 안의 절대 경로. 밖, 특수 이름, 밖을 가리키는 링크면 `Error` |
 
-`purge`를 뺀 모든 함수는 영구 삭제한 업무를 거부한다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`, 스크립트가 아직 돌 수 있으면 `path`는 그 작업 폴더)다.
+`purge`를 뺀 모든 함수는 영구 삭제한 업무를 `NotFound`로 거부한다. 없는 업무도 `NotFound`다. `update`는 보관하거나 삭제한 업무면, `setStatus`는 허용하지 않는 전이거나 진행 중인 실행이 있는 업무의 보관이면 `Refused`다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`, 스크립트가 아직 돌 수 있으면 `path`는 그 작업 폴더)다.
 
 ### 실행 엔진
 
@@ -277,12 +279,12 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 | 함수 | 결과와 오류 |
 |---|---|
-| `startRun(workId, { request? })` | 실행 id. 활성 업무가 아니면 `Error`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
+| `startRun(workId, { request?, requestId })` | 실행 id. 같은 `requestId`로 다시 부르면 처음 만든 실행 id. 없는 업무면 `NotFound`, 활성 업무가 아니거나 `requestId`를 다른 업무나 `request`에 썼으면 `Refused`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
 | `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
-| `cancelRun(runId, reason)` | 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
-| `resolveStep(stepId, 'succeeded' \| 'failed')` | `Promise<void>`. `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Error`. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Error`. 작업이 있는 단계의 `succeeded`는 Runner의 답이 `running`이나 `exited`이거나 연결 오류여도 `Error`. lease를 잃었으면 `LeaseLostError` |
-| `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Error` |
-| `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Error`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
+| `cancelRun(runId, reason)` | 없는 실행이면 `NotFound`, 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
+| `resolveStep(stepId, 'succeeded' \| 'failed')` | `Promise<void>`. `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Refused`. 없는 단계면 `NotFound`. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Refused`. 작업이 있는 단계의 `succeeded`는 Runner의 답이 `running`이나 `exited`이거나 연결 오류여도 `Refused`. lease를 잃었으면 `LeaseLostError` |
+| `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Refused`. 없는 실행이면 `NotFound` |
+| `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Refused`, 없는 승인이면 `NotFound`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
 | `artifactHash([{ name, sha256 }])` | 이름순으로 정렬한 JSON의 sha256(`approvals/approvals.ts`) |
 | `effectKey({ runId, stepKey, target, sha256 })` | 외부 반영의 고유 키. 네 값의 JSON 배열(`effects/publish.ts`) |
 | `nextVersionName(existing, name)` | `existing`에 없는 이름. `name`이 없으면 그대로 |
@@ -290,7 +292,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `ack(workId, messageId)` | `ToolResult`. 아래 "지시와 보고" |
 | `completeStep(workId, { runId, stepId, outputs, summary })` | `ToolResult` |
 | `failStep(workId, { runId, stepId, reason })` | `ToolResult` |
-| `resend(messageId)` | 없음. 다시 보낼 수 없으면 이유가 든 `Error` |
+| `resend(messageId)` | 없음. 다시 보낼 수 없으면 이유가 든 `Refused`, 없는 메시지면 `NotFound` |
 | `sessionChanged(workId)` | 없음. 실행 상태만 맞춘다. 모르는 업무면 아무것도 하지 않는다 |
 | `readySteps(def, latest)`, `rewind(def, latest, retryStep)` | 시작할 수 있는 단계, 새 시도가 필요한 단계의 id. `latest`는 단계마다 가장 최근 시도 |
 
@@ -367,16 +369,16 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 ### 테이블 (`0001_init.sql`)
 
-id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEXT` 컬럼이다. 상태와 종류 컬럼에는 `CHECK`가 없다. 외래 키는 따라 지우지 않는다(`ON DELETE CASCADE` 없음). 토큰과 비밀값은 해시만 저장한다.
+id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEXT` 컬럼이다. 상태와 종류 컬럼에는 `CHECK`가 없다. 외래 키는 따라 지우지 않는다(`ON DELETE CASCADE` 없음). 토큰과 세션 비밀값은 해시만 저장한다. `users.totp_secret`은 코드를 검증할 때 원문이 필요해 원문으로 둔다.
 
 | 테이블 | 컬럼 | 키와 참조 |
 |---|---|---|
 | `projects` | id, name, folders, origin_url, base_branch, merge_policy, config | 기본키 id |
-| `works` | id, project_id, type, lifetime, name, status, trashed_at, trashed_from, purged_at, restart_required(0), automation_level(`L2`), priority(0), data_policy, current_version | 기본키 id. `project_id`에는 외래 키가 없다(아래 설명) |
+| `works` | id, project_id, type, lifetime, name, status, trashed_at, trashed_from, purged_at, files_removed_at(영구 삭제한 파일을 모두 지운 시각. 아직 쓰는 코드는 없다), restart_required(0), automation_level(`L2`), priority(0), data_policy, current_version | 기본키 id. `project_id`에는 외래 키가 없다(아래 설명) |
 | `work_versions` | work_id, version, definition, files_hash, approved_at | (work_id, version). → works |
 | `work_tokens` | token_hash, work_id, kind, issued_at, revoked_at | 기본키 token_hash. → works |
 | `sessions` | work_id, session_id, status, model, context_used, last_seen_at | 기본키 work_id(업무당 1행). → works |
-| `runs` | id, work_id, version, trigger_kind, request, status, created_at(대기 순서), started_at, ended_at | → works |
+| `runs` | id, work_id, version, trigger_kind, request, status, created_at(대기 순서), started_at, ended_at, request_id(실행 시작 요청의 id) | request_id 고유. (work_id, created_at) 색인. → works |
 | `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(지난 실패. 수정 요청은 `approvals.reason`), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | → steps |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | → runs, steps |
@@ -385,7 +387,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `leases` | name, holder, epoch, expires_at | 기본키 name(이름당 1행) |
 | `events` | seq(자동 증가), type, work_id, run_id, payload, created_at | 추가만 한다. (run_id, seq) 색인 |
-| `users` | id, name, password_hash, created_at | name 고유 |
+| `users` | id, name, password_hash, created_at, totp_secret, totp_last_step(0). 아직 쓰는 코드는 없다 | name 고유 |
 | `auth_sessions` | id, user_id, secret_hash, created_at, expires_at, revoked_at | secret_hash 고유. → users |
 
 `works.project_id`에 외래 키를 두지 않는 이유: 지금은 `projects` 행을 만드는 기능이 없어, 외래 키를 걸면 업무를 저장할 수 없다.
