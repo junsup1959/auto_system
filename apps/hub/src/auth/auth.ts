@@ -17,6 +17,8 @@ const SESSION_MS = 14 * 24 * 3600_000
 const WINDOW_MS = 15 * 60_000
 const IP_LIMIT = 5
 const ACCOUNT_LIMIT = 20
+/** 실패를 하나씩 남기는 수. 로그인하지 않은 쪽이 지울 수 없는 이벤트를 끝없이 늘리지 못한다. */
+const FAILED_ROWS = 100
 /** 계산 중이거나 차례를 기다리는 로그인의 수. 넘으면 바로 막아 대기열이 끝없이 늘지 않게 한다. */
 const QUEUE_LIMIT = 20
 
@@ -75,6 +77,9 @@ export class Auth {
   private pending = 0
   private turn: Promise<unknown> = Promise.resolve()
   private blockedLoggedAt = -Infinity
+  /** 하나씩 남긴 실패의 시각. FAILED_ROWS개까지 */
+  private failedRows: number[] = []
+  private manyLoggedAt = -Infinity
 
   constructor(ctx: Ctx) {
     this.ctx = ctx
@@ -212,7 +217,7 @@ export class Auth {
         ? matchTotp(base32Decode(current.totp_secret), a.code, now, current.totp_last_step)
         : undefined
       if (step === undefined) {
-        this.note('auth.login_failed', a, ctx.clock.now())
+        this.noteFailed(a, ctx.clock.now())
         return { ok: false, reason: 'invalid' }
       }
       const createdAt = ctx.clock.now()
@@ -232,6 +237,18 @@ export class Auth {
   private note(type: 'auth.login_failed' | 'auth.login_limited', a: { name: string; ip: string }, now: number): void {
     const name = this.findUser(a.name) ? a.name : undefined
     appendEvent(this.ctx.db, { type, payload: { ip: a.ip, name } }, now)
+  }
+
+  /** 어디서 오든 15분에 FAILED_ROWS건까지 하나씩 남기고, 넘으면 넘었다는 것만 15분에 한 번 남긴다. */
+  private noteFailed(a: { name: string; ip: string }, now: number): void {
+    this.failedRows = this.failedRows.filter((at) => now - at < WINDOW_MS)
+    if (this.failedRows.length < FAILED_ROWS) {
+      this.note('auth.login_failed', a, now)
+      this.failedRows.push(now)
+    } else if (now - this.manyLoggedAt >= WINDOW_MS) {
+      appendEvent(this.ctx.db, { type: 'auth.login_failed_many', payload: { limit: FAILED_ROWS } }, now)
+      this.manyLoggedAt = now
+    }
   }
 
   /** 막힌 시도는 누가 얼마나 보내든 15분에 한 번만 남긴다. 이벤트는 지울 수 없다. */

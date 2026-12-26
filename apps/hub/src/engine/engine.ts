@@ -41,6 +41,12 @@ export interface EngineDeps {
   stopMs?: number
 }
 
+/** 멈추기를 기다리다 만 일. doing은 단계의 종류나 하던 일의 이름이다. */
+export interface Unfinished {
+  runId: string
+  doing: string
+}
+
 /** 세션의 도구 호출에 돌려주는 답 */
 export type ToolResult = { ok: true } | { ok: false; error: string }
 
@@ -78,6 +84,8 @@ export class Engine {
   /** 복사가 끝나 다시 봐야 한다. */
   private copied = false
   private wake: (() => void) | undefined
+  /** tick이 지금 하는 일. 한 번에 하나다. */
+  private doing: Unfinished | undefined
 
   constructor({ onRunError, stopMs = STOP_MS, ...deps }: EngineDeps) {
     this.onRunError = onRunError
@@ -133,22 +141,26 @@ export class Engine {
 
   /**
    * 하던 복사를 멈추고 더는 아무것도 시작하지 않는다. 진행 중인 tick도 하던 단계까지만 하고 끝난다.
-   * 끝나지 않는 일은 stopMs까지만 기다린다. 그 뒤에 끝난 복사는 DB를 쓰지 않는다. 거부되지 않는다.
+   * 끝나지 않는 일은 stopMs까지만 기다린다. 그 뒤에 끝난 복사는 DB를 쓰지 않는다.
+   * 끝나지 않아 두고 가는 일을 돌려준다. 거부되지 않는다.
    */
-  async stop(): Promise<void> {
+  async stop(): Promise<Unfinished[]> {
     this.stopped = true
     this.wake?.()
-    await this.stopCopies(this.ticking?.catch(() => {}))
+    if (await this.stopCopies(this.ticking?.catch(() => {}))) return []
+    const copies = [...this.copies.keys()].map((runId) => ({ runId, doing: '입력 복사' }))
+    return this.doing ? [this.doing, ...copies] : copies
   }
 
-  /** 하던 복사를 멈추고, 멈추기를 상한까지 기다린다. */
-  private async stopCopies(also?: Promise<void>): Promise<void> {
+  /** 하던 복사를 멈추고, 멈추기를 상한까지 기다린다. 모두 멈췄으면 true */
+  private async stopCopies(also?: Promise<void>): Promise<boolean> {
     this.copying.abort()
     this.copying = new AbortController()
     const waited = new AbortController()
-    const limit = setTimeout(this.stopMs, undefined, { signal: waited.signal }).catch(() => {})
-    await Promise.race([Promise.all([also, ...this.copies.values()]), limit])
+    const limit = setTimeout(this.stopMs, undefined, { signal: waited.signal }).then(() => false, () => false)
+    const ended = await Promise.race([Promise.all([also, ...this.copies.values()]).then(() => true), limit])
     waited.abort()
+    return ended
   }
 
   /** 취소를 먼저 저장하고 작업을 죽인다. 죽이지 못한 작업은 tick이 이어서 정리한다. */
@@ -343,6 +355,7 @@ export class Engine {
     const errors = new Map<string, unknown>()
     const attempt = async (runId: string, work: () => Promise<void>) => {
       if (this.stopped) return
+      this.doing = { runId, doing: '준비나 정리' }
       try {
         await work()
       } catch (error) {
@@ -350,6 +363,8 @@ export class Engine {
         if (error instanceof LeaseLostError) throw error
         errors.set(runId, error)
         this.onRunError?.(runId, error)
+      } finally {
+        this.doing = undefined
       }
     }
 
@@ -477,6 +492,7 @@ export class Engine {
         return
       }
       const task = { run, def, step, row, dir: runDir(this.deps, run) }
+      this.doing = { runId, doing: step.kind }
       const changed = current ? await handler.resume(this.deps, task) : await handler.start(this.deps, task)
       if (!changed) return
     }

@@ -902,7 +902,7 @@ sequenceDiagram
 | POST | `/triggers/:id` | 웹훅. 업무별 토큰 필요 |
 | WS, POST | `/session`, `/hooks/:event` | bridge와 hook 전용. 로컬 접속만 허용 |
 
-변경 요청에는 `Idempotency-Key`를 받는다. Caddy는 `/session`, `/hooks`, `/internal`, `/triggers`를 외부로 전달하지 않는다.
+`Idempotency-Key`는 실행 시작(`POST /api/works/:id/runs`)에만 받으며 필수다. 다른 변경 요청은 다시 보내도 충돌이나 "이미 처리됨"이 되어 두 번 적용되지 않는다. Caddy는 `/session`, `/hooks`, `/internal`, `/triggers`를 외부로 전달하지 않는다.
 
 ---
 

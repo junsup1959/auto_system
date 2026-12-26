@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, renameSync, utimesSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { setTimeout } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, test } from 'vitest'
 import { eventsAfter } from '../src/db/events.ts'
 import { commitAll } from '../src/works/git.ts'
@@ -17,7 +16,7 @@ beforeEach(() => {
   env = setup()
 })
 afterEach(async () => {
-  await env.works.stop()
+  await env.works.settled()
   env.close()
 })
 
@@ -52,76 +51,6 @@ test('git 커밋에 실패해도 저장하고, 다음 저장 때 함께 커밋�
   await env.works.settled()
   expect(git('status', '--porcelain')).toBe('')
   expect(git('show', `HEAD:${id}/work.yaml`)).toContain('name: 둘')
-}, GIT_LIMIT)
-
-/** 커밋하다 죽은 git이 남긴 잠금. age초 전에 만들었다. */
-function lock(age: number, name = 'index.lock'): string {
-  const path = join(env.dirs.works, '.git', name)
-  writeFileSync(path, '')
-  const at = Date.now() / 1000 - age
-  utimesSync(path, at, at)
-  return path
-}
-
-test.each(['index.lock', 'HEAD.lock', 'refs/heads/master.lock'])('죽은 git이 남긴 오래된 %s는 지우고 커밋한다', async (name) => {
-  env.works.create(yaml(), files)
-  await env.works.settled()
-  git('branch', '-m', 'master')
-  const path = lock(31, name)
-  env.works.update(id, 1, yaml({ name: '둘' }), files)
-  await env.works.settled()
-  expect(gitFailed()).toEqual([])
-  expect(existsSync(path)).toBe(false)
-  expect(git('show', `HEAD:${id}/work.yaml`)).toContain('name: 둘')
-}, GIT_LIMIT)
-
-test('Hub가 뜰 때의 맞추기도 남은 잠금을 지우고 커밋한다', async () => {
-  env.works.create(yaml(), files)
-  await env.works.settled()
-  lock(31)
-  writeFileSync(join(env.dirs.works, id, 'work.yaml'), '도중에 꺼졌다')
-  await env.works.reconcile()
-  expect(gitFailed()).toEqual([])
-  expect(git('status', '--porcelain')).toBe('')
-}, GIT_LIMIT)
-
-test('새 잠금은 30초가 될 때까지 기다렸다 지우고, 그동안 저장을 막지 않는다', async () => {
-  env.works.create(yaml(), files)
-  await env.works.settled()
-  const path = lock(28)
-  env.works.update(id, 1, yaml({ name: '둘' }), files)
-  let settled = false
-  const done = env.works.settled().then(() => { settled = true })
-  // 잠금을 만난 뒤에도 저장은 바로 돌아온다.
-  await setTimeout(1000)
-  expect(env.works.update(id, 2, yaml({ name: '셋' }), files)).toBe(3)
-  expect([settled, existsSync(path)]).toEqual([false, true])
-  await done
-  expect([gitFailed(), existsSync(path)]).toEqual([[], false])
-  expect(git('show', `HEAD:${id}/work.yaml`)).toContain('name: 셋')
-}, GIT_LIMIT)
-
-test('기다리는 사이에 다른 git이 새로 만든 잠금은 지우지 않는다', async () => {
-  env.works.create(yaml(), files)
-  await env.works.settled()
-  lock(29)
-  env.works.update(id, 1, yaml({ name: '둘' }), files)
-  await setTimeout(500)
-  const path = lock(0)
-  await env.works.settled()
-  expect([gitFailed().length, existsSync(path)]).toEqual([1, true])
-}, GIT_LIMIT)
-
-test('stop은 잠금을 기다리지 않고, 잠금은 그대로 두고 실패를 남긴다', async () => {
-  env.works.create(yaml(), files)
-  await env.works.settled()
-  const path = lock(0)
-  env.works.update(id, 1, yaml({ name: '둘' }), files)
-  await setTimeout(500)
-  const at = Date.now()
-  await env.works.stop()
-  expect(Date.now() - at).toBeLessThan(5000)
-  expect([gitFailed().length, existsSync(path)]).toEqual([1, true])
 }, GIT_LIMIT)
 
 test('works 저장소의 hook은 실행하지 않는다', async () => {

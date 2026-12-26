@@ -7,6 +7,9 @@ import { type RunningHub, startHub } from './hub.ts'
 /** 닫는 시간의 상한. 갱신을 멈춘 lease(15초 중 10초 이상 남음)가 끝나 새 Hub가 뜨기 전에 끝낸다. */
 const CLOSE_LIMIT_MS = 10_000
 
+// 출력을 받던 창이나 프로그램이 먼저 사라져도 Hub는 계속 돈다. 듣지 않으면 EPIPE로 꺼져 lease도 내려놓지 못한다.
+for (const out of [process.stdout, process.stderr]) out.on('error', () => {})
+
 /** 이유를 다 쓴 뒤에 끝낸다. 바로 끝내면 잘릴 수 있다. */
 function exit(code: number, message: string): void {
   const out = code === 0 ? process.stdout : process.stderr
@@ -27,7 +30,11 @@ async function main(root: string): Promise<void> {
   }
   async function close(hub: RunningHub, code: number, message: string): Promise<void> {
     setTimeout(() => exit(1, `${message}\nHub를 ${CLOSE_LIMIT_MS / 1000}초 안에 닫지 못해 그대로 끝냅니다. 다시 띄우면 이어서 합니다`), CLOSE_LIMIT_MS)
-    await hub.close()
+    try {
+      await hub.close()
+    } catch (error) {
+      return exit(1, `${message}\nHub를 닫는 중에 실패했습니다. 다시 띄우면 이어서 합니다: ${(error as Error).message}`)
+    }
     exit(code, message)
   }
 
@@ -44,7 +51,8 @@ async function main(root: string): Promise<void> {
       onLost: (error) => end(1, `Hub를 끝냅니다. ${(error as Error).message}`),
     })
   } catch (error) {
-    if (ending) return exit(0, 'Hub를 껐습니다')
+    // 신호 때문에 그만둔 것만 정상이다. 그 직전에 다른 이유로 실패했을 수 있다.
+    if (ending && error instanceof Error && error.name === 'AbortError') return exit(ending.code, ending.message)
     // 사용자가 고칠 수 있는 것은 이유만, 나머지는 위치까지 보여 준다.
     const reason = error instanceof Refused ? error.message : error instanceof Error ? error.stack : String(error)
     return exit(1, `Hub를 시작할 수 없습니다: ${reason}`)

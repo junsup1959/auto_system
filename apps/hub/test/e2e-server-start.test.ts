@@ -1,6 +1,7 @@
 import { rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
 import { expect, test, vi } from 'vitest'
 import { type Db, hubPaths, openDb } from '../src/index.ts'
 import { MAIN, Proc, until } from './processes.ts'
@@ -23,8 +24,10 @@ function setup(settings?: (workspaces: string) => string) {
   return {
     root,
     db: (): Db => (reader ??= openDb(hubPaths(root).db)),
-    launch(): Proc {
-      const proc = new Proc(['--import', SIGNALS, MAIN, root])
+    /** code는 main.ts보다 먼저 실행한다. */
+    launch(code = ''): Proc {
+      const first = code ? ['--import', `data:text/javascript,${encodeURIComponent(code)}`] : []
+      const proc = new Proc(['--import', SIGNALS, ...first, MAIN, root])
       procs.push(proc)
       return proc
     },
@@ -56,6 +59,20 @@ const using = (work: (env: Env) => Promise<void>, settings?: Parameters<typeof s
 const portOf = async (hub: Proc): Promise<number> =>
   Number((await hub.wait('Hub 준비', () => /^Hub가 준비됐습니다: http:\/\/127\.0\.0\.1:(\d+)$/m.exec(hub.stdout), 30_000))[1])
 const signal = (hub: Proc, name: string) => void hub.child.send(name)
+
+/**
+ * 한 번 비운 뒤 Hub 둘이 차례로 열 포트. 다른 시험이 포트 0으로 받는 범위(49152부터) 밖에서 고르므로 그사이 빼앗기지 않는다.
+ */
+async function quietPort(): Promise<number> {
+  for (;;) {
+    const port = 20_000 + Math.floor(Math.random() * 20_000)
+    const server = createServer()
+    const free = await new Promise<boolean>((resolve) => server.once('error', () => resolve(false)).listen(port, '127.0.0.1', () => resolve(true)))
+    if (!free) continue
+    await new Promise((resolve) => server.close(resolve))
+    return port
+  }
+}
 
 /** 지금 비어 있는 포트를 붙잡는다. */
 async function holdPort(): Promise<{ port: number; release(): Promise<void> }> {
@@ -102,9 +119,58 @@ test.concurrent('lease를 잃으면 이유를 알리고 0이 아닌 코드로 �
   expect(env.db().prepare('SELECT holder FROM leases').pluck().get()).toBe('other')
 }))
 
+test.concurrent('출력을 받던 쪽이 사라져도 계속 돌고, Ctrl+C에 정리하고 끝난다', using(async (env) => {
+  const hub = env.launch()
+  const port = await portOf(hub)
+  hub.child.stdout!.destroy()
+  hub.child.stderr!.destroy()
+  for (let i = 0; i < 5; i++) {
+    expect(await internal(port, 'health')).toMatchObject({ status: 200 })
+    await setTimeout(50)
+  }
+  signal(hub, 'SIGINT')
+  expect(await hub.exit()).toBe(0)
+  expect(env.db().prepare('SELECT expires_at <= ? FROM leases').pluck().get(Date.now())).toBe(1)
+}))
+
+test.concurrent('닫는 단계가 실패하면 이유를 알리고 1로 끝난다', using(async (env) => {
+  const hub = env.launch()
+  await portOf(hub)
+  env.db().exec('ALTER TABLE leases RENAME TO leases_away')
+  signal(hub, 'SIGINT')
+  expect(await hub.exit()).toBe(1)
+  expect(hub.stderr).toContain('no such table: leases')
+  expect(hub.stdout).not.toContain('Hub를 껐습니다')
+}))
+
+test.concurrent('닫다가 멈추면 10초 뒤에 그대로 끝난다', using(async (env) => {
+  // 서버가 닫혔다는 답이 오지 않는다.
+  const hub = env.launch("import net from 'node:net'; net.Server.prototype.close = function () { return this }")
+  await portOf(hub)
+  const at = Date.now()
+  signal(hub, 'SIGINT')
+  expect(await hub.exit()).toBe(1)
+  expect(Date.now() - at).toBeGreaterThan(9500)
+  expect(hub.stderr).toContain('Hub를 10초 안에 닫지 못해')
+}))
+
+test('뜨는 중에 Ctrl+C를 눌렀어도 다른 이유로 뜨지 못했으면 그 이유를 알린다', async () => {
+  const held = await holdPort()
+  try {
+    await using(async (env) => {
+      const hub = env.launch(`import net from 'node:net'
+const { listen } = net.Server.prototype
+net.Server.prototype.listen = function (...args) { process.emit('SIGINT'); return listen.apply(this, args) }`)
+      expect(await hub.exit()).toBe(1)
+      expect(hub.stderr).toContain('hub.port')
+    }, settingsFor(held.port))()
+  } finally {
+    await held.release()
+  }
+})
+
 test('같은 폴더의 두 번째 Hub는 열지 않고 기다리다가 첫 번째가 끝나면 이어받는다', async () => {
-  const { port, release } = await holdPort()
-  await release()
+  const port = await quietPort()
   await using(async (env) => {
     const first = env.launch()
     expect(await portOf(first)).toBe(port)

@@ -82,6 +82,8 @@
 | 1-5 | snapshot의 실행과 승인은 500개까지다. `moreRuns`, `moreApprovals`면 더 있다고 보여 준다 |
 | 1-5 | WebSocket이 1006으로 끊기면 바로 다시 잇지 않고 `/api/me`로 로그인부터 확인한다([interface-spec.md](../interface-spec.md)의 "실시간 이벤트") |
 | 1-5 | 정적 파일, 정의의 모의 실행, 이름만 바꾸는 `PATCH`를 만든다. `/api/steps/:id/retry`가 필요한지 정한다. 실패한 실행은 끝난 상태라 지금은 새 실행으로 대신한다 |
+| 1-5 | 프로젝트 삭제를 만든다. 업무가 하나도 없는 프로젝트만 지울 수 있다(ARCHITECTURE.md 5장) |
+| 1-5 | 이벤트 `works.git_failed`(업무 기록을 커밋하지 못함)와 `works.purge_failed`(영구 삭제가 막히거나 일부만 됨)를 화면에 보여 준다. 지금은 DB의 이벤트로만 남는다 |
 | 1-6 | Caddy는 사이트를 주소(host)로 구분하고 `/internal`, `/session`, `/hooks`, `/triggers`를 막는다. `Host`를 `127.0.0.1`로 꾸민 요청이 밖에서 막히는지 시험한다 |
 | 1-6 | `standby`(포트를 열고 상태 확인만 받음)를 만든다. 지금 두 번째 Hub는 포트를 열지 않고 lease를 기다린다 |
 | 1-6 | 정상 종료 IPC를 만든다. Windows에서 다른 프로세스가 보내는 신호는 강제 종료라 `close()`를 부를 방법이 Ctrl+C뿐이다. 기록을 파일로 남기고 오래된 것을 지운다 |

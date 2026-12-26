@@ -279,6 +279,7 @@ test('stop은 하던 복사를 멈추고, 그 뒤의 tick은 아무것도 시작
   await stopped
   await tick
   expect([h.run(run), opens('next'), readdirSync(runsOf('w'))]).toEqual(['queued', 0, []])
+  expect(await stopped).toEqual([])
 
   const later = h.start(work('later'))
   await h.tick()
@@ -288,11 +289,11 @@ test('stop은 하던 복사를 멈추고, 그 뒤의 tick은 아무것도 시작
 test('stop은 끝나지 않는 읽기를 끝없이 기다리지 않고, 늦게 끝난 읽기는 닫은 DB를 쓰지 않는다', async () => {
   reporting()
   const release = hold('slow')
-  h.start(work('w', [source('slow'), source('next')]))
+  const run = h.start(work('w', [source('slow'), source('next')]))
   let ended = false
   void h.tick().then(() => { ended = true })
   await until(() => opens('slow') === 1)
-  await h.engine.stop()
+  expect(await h.engine.stop()).toEqual([{ runId: run, doing: '입력 복사' }])
   h.db.close()
   release()
   await until(() => ended && readdirSync(runsOf('w')).length === 0)
@@ -335,4 +336,19 @@ test('엔진의 오류는 하던 복사를 모두 기다리지 않고 멈춘 뒤
   h.db.exec('ALTER TABLE effects_away RENAME TO effects')
   await h.tick()
   expect([h.run(run), opens('next')]).toEqual(['running', 1])
+})
+
+test('stop이 기다리다 만 단계의 실행과 종류를 알린다', async () => {
+  const run = h.start(work('w'))
+  const { promise, resolve } = Promise.withResolvers<void>()
+  let asked = false
+  h.runner.start = async () => {
+    asked = true
+    await promise
+  }
+  const tick = h.tick()
+  await until(() => asked)
+  expect(await h.engine.stop()).toEqual([{ runId: run, doing: 'script' }])
+  resolve()
+  await tick
 })

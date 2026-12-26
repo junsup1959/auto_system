@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: Hub 프로세스의 명령, 출력, 종료 코드와 `startHub`, `Loop`를 더했다. lease를 잃은 Hub는 받을 수 있는 요청에도 503으로 답한다. 앞서 실시간 이벤트 `/ws`, HTTP API와 그 규격(`api.ts`), HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`을 더했다.
+변경 요약: 색인 6개, `Ctx.log`를 더했다. `close()`는 실패한 단계가 있으면 거부하고, `Engine.stop()`은 끝나지 않은 일을 돌려준다. 저장한 정의를 읽을 수 없는 복제와 없어진 버전 폴더는 409다. Hub 프로세스의 명령, 출력, 종료 코드와 `startHub`, `Loop`를 더했다. lease를 잃은 Hub는 받을 수 있는 요청에도 503으로 답한다. 앞서 실시간 이벤트 `/ws`, HTTP API와 그 규격(`api.ts`), HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`을 더했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`, HTTP 서버, 그리고 이를 묶어 띄우는 Hub 프로세스(`main.ts`)다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. 지시 보내기(`/api/works/:id/messages`), bridge 도구, hook은 아직 없다.
 
@@ -89,7 +89,7 @@
 
 | 출력 | 내용 |
 |---|---|
-| stdout, `{`로 시작하는 줄 | 기록(JSON). "본문과 응답"의 로그와 되풀이하는 일의 오류 |
+| stdout, `{`로 시작하는 줄 | 기록(JSON). "본문과 응답"의 로그, 되풀이하는 일의 오류, 커밋 뒤의 알림과 업무 폴더 커밋의 오류(`ctx.log`) |
 | stdout, `Hub가 준비됐습니다: http://127.0.0.1:<포트>` | 요청을 받는다. 포트는 실제로 연 것이다(`hub.port`가 0이면 빈 포트) |
 | stdout, `다른 Hub가 이 운영 폴더를 쓰고 있어 끝날 때까지 기다립니다` | lease를 기다린다. 포트를 열지 않았다 |
 | stdout, `Hub를 껐습니다` | 신호를 받아 정상으로 끝났다 |
@@ -97,8 +97,8 @@
 
 | 종료 코드 | 상황 |
 |---|---|
-| 0 | `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGBREAK`를 받고 10초 안에 닫음 |
-| 1 | 인자나 설정이 틀림, 포트를 열 수 없음, lease를 잃음, 10초 안에 닫지 못함, 그 밖의 시작 오류 |
+| 0 | `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGBREAK`를 받고 10초 안에 모두 닫음 |
+| 1 | 인자나 설정이 틀림, 포트를 열 수 없음, lease를 잃음, 닫는 단계가 실패함, 10초 안에 닫지 못함, 그 밖의 시작 오류 |
 
 `startHub({ root, transport?, onWaiting?, onLost?, signal?, log?, leaseMs? })`는 요청을 받을 수 있을 때 `{ port, engine, works, kick(), close() }`로 풀린다.
 
@@ -110,7 +110,7 @@
 | `signal` | 뜨기 전에 취소하면 lease를 내려놓고 거부한다 |
 | `log` | `ServerDeps.log`. 없으면 기록하지 않는다 |
 | `leaseMs` | 기본값 15000. 시험만 줄인다. 갱신 간격은 이 값의 1/3이다 |
-| `close()` | 여러 번 불러도 한 번만 닫고, 거부되지 않는다. 전체 시간의 한도는 `main.ts`가 둔다 |
+| `close()` | 여러 번 불러도 한 번만 닫는다. 한 단계가 실패해도 나머지를 모두 하고, 실패가 있었으면 그 오류(여러 건이면 `AggregateError`)로 거부한다. 전체 시간의 한도는 `main.ts`가 둔다 |
 
 `Loop({ renew, tick, housekeep, onLost, log, renewMs? })`는 만들면 바로 되풀이를 시작한다. `tick()`은 하던 것이 있으면 같은 promise를 돌려줘야 한다. `kick()`은 바로 `tick`을 부르고, `stop()`은 멈춘 뒤 하던 정리 작업이 끝나면 풀린다.
 
@@ -183,7 +183,7 @@
 - 영구 삭제한 업무와 그 아래의 것(실행, 단계, 산출물, 승인, 메시지, 버전)은 어느 주소에서 어느 id로 불러도 404이고(남은 파일을 지우는 `DELETE ?permanent=true`는 예외), 목록에 나오지 않는다. `:id`, `:v`가 없는 것이어도 404다.
 - 상태를 바꾼 요청만 답하기 전에 `deps.kick()`을 부른다. 거절한 요청, `validate`, 로그인, 로그아웃, 반영되지 않은 승인 판정(`applied: false`)은 부르지 않는다.
 - 업무의 `id`와 프로젝트의 `id`는 100자까지다.
-- 저장해 둔 정의를 쓸 수 없어서 `resume`, `restore`, `revert`, 실행 시작, 승인 판정이 안 되면 400이 아니라 409와 이유, `problems`다. `activate`만 400이다.
+- 저장해 둔 정의를 쓸 수 없어서 `resume`, `restore`, `revert`, 실행 시작, 복제, 승인 판정이 안 되면 400이 아니라 409와 이유, `problems`다. `activate`만 400이다.
 - 업무는 등록한 프로젝트의 것이어야 한다. `Works`가 저장하는 트랜잭션에서 확인하며, 아니면 409다.
 
 | 요청 | 본문 | 성공 | 거절 |
@@ -195,11 +195,11 @@
 | `POST /api/projects` | `{ id(영문, 숫자, `_`, `-`, 영문이나 숫자로 시작), name(1~100자) }` | 201, 본문 없음. 이벤트 `projects.created` | 이미 있으면 409 |
 | `GET /api/works` | | 200 `{ works }`. 우선순위 높은 것부터, 같으면 id 순 | |
 | `POST /api/works` | `{ yaml, files? }` | 201 `{ workId, version: 1 }`. 초안이다 | 정의가 틀리면 400, 쓴 적 있는 id거나 등록되지 않은 `project`면 409 |
-| `GET /api/works/:id` | | 200 `{ work, yaml, files }`(현재 버전) | 버전 폴더가 바뀌었으면 409 |
+| `GET /api/works/:id` | | 200 `{ work, yaml, files }`(현재 버전) | 버전 폴더가 없거나 바뀌었으면 409(업무와 버전을 알린다) |
 | `PUT /api/works/:id/definition` | `{ baseVersion, yaml, files? }` | 200 `{ workId, version }` | 400(위와 같음), 등록되지 않은 `project`, 다른 곳에서 먼저 저장함, 보관이나 휴지통이면 409 |
 | `POST /api/works/:id/validate` | `{ yaml, files? }` | 200 `{ problems, activation }`. 저장하지 않는다. `problems`는 저장할 수 없는 것(주소의 id와 다른 `id`, 등록되지 않은 `project` 포함), `activation`은 실행할 수 없는 것. 아직 없는 id도 받는다 | |
 | `PATCH /api/works/:id` | `{ priority(정수) }` | 204. 이벤트 `works.priority` | |
-| `POST /api/works/:id/duplicate` | `{ id, name }` | 201 `{ workId, version: 1 }`. 현재 버전의 정의에서 `id`, `name`만 바꾼 초안. 주석은 남는다 | `POST /api/works`와 같다 |
+| `POST /api/works/:id/duplicate` | `{ id, name }` | 201 `{ workId, version: 1 }`. 현재 버전의 정의에서 `id`, `name`만 바꾼 초안. 주석은 남는다 | 새 `id`, `name`이 틀리면 400, 쓴 적 있는 id거나 등록되지 않은 `project`면 409. 현재 버전의 정의를 쓸 수 없으면 409와 `problems` |
 | `POST /api/works/:id/activate` | 없음 | 204 | 검사에 걸리면 400과 `problems`, 할 수 없는 상태면 409 |
 | `POST /api/works/:id/pause` | 없음 | 204 | `active`가 아니면 409 |
 | `POST /api/works/:id/resume` | 없음 | 204 | `paused`가 아니면 409, 검사에 걸리면 409와 `problems` |
@@ -209,7 +209,7 @@
 | `DELETE /api/works/:id` | 질의 `permanent`(`true`, `false`) | 204(휴지통) | 초안이나 보관이 아니거나 기다리는 업무가 있으면 409. 모르는 질의는 400 |
 | `DELETE /api/works/:id?permanent=true` | | 200 `{ remaining: [{ path, reason }] }`. 지우지 못한 것이 있으면 영구 삭제한 뒤에도 다시 부를 수 있다 | 휴지통에 없거나 스크립트가 돌 수 있으면 409. 모두 지운 뒤에는 404 |
 | `GET /api/works/:id/versions` | | 200 `{ versions: [{ version, current }] }`. 새 것부터 | |
-| `GET /api/works/:id/versions/:v` | | 200 `{ version, yaml, files }` | 버전 폴더가 바뀌었으면 409 |
+| `GET /api/works/:id/versions/:v` | | 200 `{ version, yaml, files }` | 버전 폴더가 없거나 바뀌었으면 409(업무와 버전을 알린다) |
 | `POST /api/works/:id/versions/:v/revert` | `{ baseVersion }` | 200 `{ workId, version }` | `PUT`과 같되, 되돌릴 버전의 정의를 쓸 수 없으면 400이 아니라 409와 `problems` |
 | `POST /api/works/:id/runs` | `{ request?(1~10000자) }`와 헤더 `Idempotency-Key`(1~100자) | 201 `{ runId }`. 같은 키로 다시 보내면 실행은 하나이고 답이 같다 | 키가 없으면 400. `active`가 아니거나 키를 다른 업무나 요청에 썼으면 409 |
 | `GET /api/runs/:id` | | 200 `{ run, steps, jobs, artifacts, approvals, messages, events, moreEvents }`. 이벤트는 마지막 200개를 오래된 것부터 주고, 더 있으면 `moreEvents: true`. 지시의 본문, 작업의 명령, 서버의 파일 경로 필드는 없다(이벤트와 단계 결과의 글에는 있을 수 있다). `artifacts[].name`은 산출물 파일 이름이고 정의를 읽을 수 없으면 단계 id | |
@@ -516,7 +516,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 |---|---|
 | `startRun(workId, { request?, requestId })` | 실행 id. 같은 `requestId`로 다시 부르면 처음 만든 실행 id. 없는 업무면 `NotFound`, 활성 업무가 아니거나 `requestId`를 다른 업무나 `request`에 썼으면 `Refused`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
 | `tick()` | 할 일이 없고 시작한 입력 복사도 끝날 때까지 진행한다. 그 전에 다시 부르면 바로 한 번 더 보고 같은 promise를 돌려준다. 진행하지 못한 실행이 있으면 `onRunError`가 없을 때 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
-| `stop()` | 하던 복사를 멈추고 진행 중인 `tick`을 끝낸다. `stopMs`까지만 기다린다. 그 뒤의 `tick`은 아무것도 시작하지 않는다. 거부되지 않는다 |
+| `stop()` | 하던 복사를 멈추고 진행 중인 `tick`을 끝낸다. `stopMs`까지만 기다린다. 그 뒤의 `tick`은 아무것도 시작하지 않는다. 끝나지 않아 두고 가는 일을 `{ runId, doing }[]`로 돌려준다(`doing`은 단계의 종류, `입력 복사`, `준비나 정리`). 모두 끝났으면 빈 배열이다. 거부되지 않는다 |
 | `cancelRun(runId, reason)` | 없는 실행이면 `NotFound`, 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
 | `resolveStep(stepId, 'succeeded' \| 'failed')` | `Promise<void>`. `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Refused`. 없는 단계면 `NotFound`. 성공으로 확정하다 산출물을 읽거나 보관하지 못하면(파일이 잠김, 디스크 부족 등) 이유가 든 `StoreError`(`Refused`를 상속)이며 단계와 실행은 그대로여서 고친 뒤 다시 확정할 수 있다. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Refused`. 작업이 있는 단계의 `succeeded`는 Runner의 답이 `running`이나 `exited`이거나 연결 오류여도 `Refused`. lease를 잃었으면 `LeaseLostError` |
 | `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Refused`. 없는 실행이면 `NotFound` |
@@ -616,17 +616,17 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `sessions` | work_id, session_id, status, model, context_used, last_seen_at | 기본키 work_id(업무당 1행). → works |
 | `runs` | id, work_id, version, trigger_kind, request, status, created_at(대기 순서), started_at, ended_at, request_id(실행 시작 요청의 id) | request_id 고유. (work_id, created_at) 색인. → works |
 | `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(지난 실패. 수정 요청은 `approvals.reason`), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
-| `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | → steps |
-| `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | → runs, steps |
-| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }`(`damaged`는 이유 글) | → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | step_id, state 색인. → steps |
+| `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | step_id 색인. → runs, steps |
+| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }`(`damaged`는 이유 글) | step_id 색인. → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `effects` | key, run_id, action, target, state, result, planned_path, updated_at | key 고유. 감사 기록이라 외래 키 없음. `state`는 `EffectState`, `target`은 `targets`의 이름, `planned_path`는 저장할(저장한) 전체 경로, `result`는 `{ sha256, path?, found?, foundAt?, reason?, confirmedBy? }`(`found`는 `matched`, `differs`, `missing`, `unreachable`) |
-| `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | run_id 색인. → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `leases` | name, holder, epoch, expires_at | 기본키 name(이름당 1행) |
-| `events` | seq(자동 증가), type, work_id, run_id, payload, created_at | 추가만 한다. (run_id, seq) 색인 |
-| `users` | id, name, password_hash, created_at, totp_secret, totp_last_step(0). 아직 쓰는 코드는 없다 | name 고유 |
+| `events` | seq(자동 증가), type, work_id, run_id, payload, created_at | 추가만 한다. (run_id, seq), (work_id, type) 색인 |
+| `users` | id, name, password_hash, created_at, totp_secret, totp_last_step(0) | name 고유 |
 | `auth_sessions` | id, user_id, secret_hash, created_at, expires_at, revoked_at | secret_hash 고유. → users |
 
-`works.project_id`에 외래 키를 두지 않는 이유: 지금은 `projects` 행을 만드는 기능이 없어, 외래 키를 걸면 업무를 저장할 수 없다.
+`works.project_id`에는 외래 키가 없다. 등록된 프로젝트인지는 업무를 저장할 때 `Works`가 확인한다.
 
 `events`의 수정, 삭제, `INSERT OR REPLACE`를 통한 교체는 DB 트리거가 `RAISE(ABORT)`로 거부한다.
 

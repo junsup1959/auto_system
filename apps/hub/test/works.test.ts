@@ -13,7 +13,7 @@ import { InvalidDefinition, VersionConflict, type WorkFiles, type Works } from '
 import { type Def, files, forceStored, id, setup, yaml } from './works-fixtures.ts'
 
 // 삭제와 쓰기 실패를 흉내 낸다. 지정한 경로에서만 오류를 낸다.
-const broken = vi.hoisted(() => ({ path: '', write: '' }))
+const broken = vi.hoisted(() => ({ path: '', write: '', written: 0 }))
 /** 폴더를 지우기 직전에 일어나는 일 */
 const removing = vi.hoisted(() => ({ before: undefined as ((path: string) => void | Promise<void>) | undefined }))
 vi.mock('node:fs', async (original) => {
@@ -21,6 +21,7 @@ vi.mock('node:fs', async (original) => {
   return {
     ...fs,
     writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
+      broken.written++
       if (args[0] === broken.write) throw new Error('ENOSPC')
       fs.writeFileSync(...args)
     },
@@ -143,6 +144,14 @@ test('이미 쓴 업무 ID는 영구 삭제한 뒤에도 다시 쓸 수 없다',
   await works.purge(id)
   expect(() => create()).toThrow(/이미/)
   expect(existsSync(join(dirs.versions, id))).toBe(false)
+})
+
+test('고치면서 프로젝트를 잘못 적으면 버전 폴더에 아무것도 쓰지 않고 거절한다', () => {
+  create()
+  const before = broken.written
+  expect(() => works.update(id, 1, yaml({ project: 'none' }), files)).toThrow('등록되지 않은 프로젝트입니다: none')
+  expect(broken.written).toBe(before)
+  expect([work().current_version, readdirSync(join(dirs.versions, id))]).toEqual([1, ['1']])
 })
 
 test('나중에 저장한 쪽에 충돌을 알린다', () => {

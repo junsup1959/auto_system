@@ -1,6 +1,6 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { runnerPipe, runnerTokenPath } from '@hub/protocol'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { type Db, eventsAfter, hubPaths, LeaseLostError, openDb, startHub } from '../src/index.ts'
@@ -19,6 +19,17 @@ vi.mock('node:crypto', async (original) => {
   return { ...real, argon2 }
 })
 
+/** 닫을 때의 lease 내려놓기가 실패한다. */
+const release = vi.hoisted(() => ({ fails: false }))
+vi.mock('../src/db/lease.ts', async (original) => {
+  const real = await original<typeof import('../src/db/lease.ts')>()
+  const releaseLease: typeof real.releaseLease = (...args) => {
+    if (release.fails) throw new Error('SQLITE_BUSY')
+    real.releaseLease(...args)
+  }
+  return { ...real, releaseLease }
+})
+
 type Running = Awaited<ReturnType<typeof startHub>>
 
 let place: ReturnType<typeof makeRoot>
@@ -30,6 +41,7 @@ let pipe: Server | undefined
 
 beforeEach(async () => {
   Object.assign(argon, { held: undefined, waiting: 0 })
+  release.fails = false
   place = makeRoot()
   code = await makeUser(place.root)
   log = ''
@@ -37,7 +49,7 @@ beforeEach(async () => {
   hubs = []
 })
 afterEach(async () => {
-  for (const hub of hubs) await hub.close()
+  for (const hub of hubs) await hub.close().catch(() => {})
   pipe?.close()
   pipe = undefined
   // Hub가 DB를 닫지 않았으면 Windows에서 지울 수 없다.
@@ -142,4 +154,60 @@ test('뜰 때 끝난 로그인을 지우고 업무 폴더의 저장소를 맞춘
   await until('지운 로그인', () => read((db) => db.prepare('SELECT COUNT(*) FROM auth_sessions').pluck().get() === 0))
   // 버전 폴더가 없어 맞출 수 없다는 것까지 알린다. 맞추는 일은 works.test.ts가 확인한다.
   await until('맞춘 기록', () => read((db) => eventsAfter(db, 0).some((e) => e.type === 'works.copy_failed' && e.work_id === 'w')))
+})
+
+test('닫는 단계 하나가 실패해도 나머지를 마치고, 실패를 알린다', async () => {
+  const { close } = await start()
+  release.fails = true
+  await expect(close()).rejects.toThrow('SQLITE_BUSY')
+  expect(log).toContain('Hub를 닫는 중에 실패했습니다')
+  // DB까지 닫았으면 지울 수 있다.
+  rmSync(place.tmp, { recursive: true })
+})
+
+test('lease를 내려놓지 못해도 뜨지 못한 이유는 그대로 알리고 DB를 닫는다', async () => {
+  const held = createServer()
+  await new Promise<void>((resolve) => held.listen(0, '127.0.0.1', resolve))
+  try {
+    const { port } = held.address() as { port: number }
+    const file = join(place.root, 'config', 'settings.yaml')
+    writeFileSync(file, readFileSync(file, 'utf8').replace('port: 0', `port: ${port}`))
+    release.fails = true
+    await expect(start()).rejects.toThrow('hub.port')
+    rmSync(place.tmp, { recursive: true })
+  } finally {
+    held.close()
+  }
+})
+
+test('끝난 로그인을 지우지 못해도 휴지통은 비우고, 이유를 남긴다', async () => {
+  read((db) => {
+    db.prepare(`INSERT INTO works (id, project_id, type, lifetime, name, status, trashed_at, trashed_from, data_policy, current_version)
+                VALUES ('w', 'p', 'document', 'recurring', 'w', 'trashed', 0, 'draft', 'external_ok', 1)`).run()
+    db.exec('ALTER TABLE auth_sessions RENAME TO sessions_away')
+  })
+  await start()
+  await until('영구 삭제', () => read((db) => db.prepare('SELECT files_removed_at FROM works').pluck().get() !== null))
+  expect(log).toContain('no such table: auth_sessions')
+})
+
+test('업무 폴더의 오류는 stderr가 아니라 로그에 남는다', async () => {
+  const printed = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    const { works } = await start()
+    await works.settled()
+    read((db) => db.exec('ALTER TABLE work_versions RENAME TO versions_away'))
+    await works.reconcile()
+    expect(log).toContain('업무 폴더를 커밋하지 못했습니다')
+    expect(printed).not.toHaveBeenCalled()
+  } finally {
+    printed.mockRestore()
+  }
+})
+
+test('닫을 때 끝나지 않은 일이 있으면 무엇이었는지 로그에 남긴다', async () => {
+  const { engine, close } = await start()
+  vi.spyOn(engine, 'stop').mockResolvedValue([{ runId: 'r1', doing: 'script' }])
+  await close()
+  expect(log).toContain('끝나기를 기다리다 그만뒀습니다: r1 script')
 })

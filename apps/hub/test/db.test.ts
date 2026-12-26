@@ -256,3 +256,16 @@ test('로그인과 실행 요청, 영구 삭제에 쓸 컬럼이 있다', () => 
   expect(db.prepare('SELECT files_removed_at FROM works').pluck().get()).toBeNull()
   expect(db.prepare("SELECT name FROM pragma_index_info('runs_by_work')").pluck().all()).toEqual(['work_id', 'created_at'])
 })
+
+test.each([
+  ['1초마다 찾는 남은 작업', "SELECT j.id FROM jobs j JOIN steps s ON s.id = j.step_id JOIN runs r ON r.id = s.run_id WHERE j.state = 'running' AND r.status = 'failed'"],
+  ['실행의 작업', "SELECT j.id FROM jobs j JOIN steps s ON s.id = j.step_id WHERE s.run_id = 'x' ORDER BY j.rowid"],
+  ['단계의 산출물', "SELECT path FROM artifacts WHERE step_id = 'x' ORDER BY rowid DESC LIMIT 1"],
+  ['단계의 승인', "SELECT state FROM approvals WHERE step_id = 'x'"],
+  ['실행의 메시지', "SELECT id FROM messages WHERE run_id = 'x' ORDER BY rowid"],
+  ['업무의 삭제 실패', "SELECT 1 FROM events WHERE work_id = 'x' AND type = 'works.purge_failed'"],
+])('쌓여도 느려지지 않게 색인으로 찾는다: %s', (_, sql) => {
+  migrate(db)
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as { detail: string }[]
+  expect(plan.filter(({ detail }) => detail.startsWith('SCAN'))).toEqual([])
+})

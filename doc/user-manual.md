@@ -13,6 +13,8 @@
 # 1. 운영 폴더와 설정
 New-Item -ItemType Directory -Force "C:/hub-test/config"
 Copy-Item config/settings.yaml "C:/hub-test/config/"
+$f = "C:/hub-test/config/settings.yaml"
+[IO.File]::WriteAllText($f, [IO.File]::ReadAllText($f).Replace("C:/work/hub-workspaces", "C:/hub-test-workspaces"))
 
 # 2. 사용자 (터미널에서 직접)
 node apps/hub/src/auth/create-user.ts "C:/hub-test"
@@ -27,7 +29,7 @@ node apps/hub/src/main.ts "C:/hub-test"
 curl.exe -s http://127.0.0.1:47801/internal/ready
 ```
 
-5번이 `{"ok":true}`면 된 것이다. Runner의 폴더는 운영 폴더가 아니라 그 안의 `data`다. 다르게 적으면 둘 다 떠도 `ready`가 `runner`를 문제로 알린다. 다 써 봤으면 두 창에서 Ctrl+C를 누르고, 필요 없으면 `C:/hub-test`를 지운다.
+5번이 `{"ok":true}`면 된 것이다. Runner의 폴더는 운영 폴더가 아니라 그 안의 `data`다. 다르게 적으면 둘 다 떠도 `ready`가 `runner`를 문제로 알린다. `workspaceRoot`를 바꾸는 것은 나중에 실제로 쓸 Hub와 작업 공간(`C:/work/hub-workspaces`)을 함께 쓰지 않기 위해서다. 다 써 봤으면 두 창에서 Ctrl+C를 누르고, 필요 없으면 `C:/hub-test`와 `C:/hub-test-workspaces`를 지운다.
 
 ## 개발 환경 설치
 
@@ -136,6 +138,7 @@ node apps/hub/src/main.ts "C:/hub-test"     # 저장소 루트에서
 | `다른 Hub가 이 운영 폴더를 쓰고 있어 끝날 때까지 기다립니다`가 계속됨 | 먼저 띄운 Hub를 그대로 쓰거나 끈다. 사용자 만들기 명령이 열려 있어도 기다린다 |
 | `Hub를 끝냅니다. ...lease를 잃었습니다` | 절전이나 멈춤 사이에 다른 Hub가 이어받았다. 남은 Hub를 쓴다. 없으면 다시 띄운다 |
 | 이벤트 `works.git_failed`에 `index.lock`과 `File exists`가 나옴 | 커밋하던 git이 강제로 꺼져 남은 잠금이다. Hub가 30초를 기다렸다 지우고 다시 하므로 그대로 두면 된다. 계속 나오면 `<운영 폴더>/works`를 쓰는 다른 git 프로그램을 끄고, Hub를 끈 뒤 `works/.git/index.lock`을 지우고 다시 띄운다. 업무 저장은 그동안에도 된다 |
+| 시험용 운영 폴더에서 `이미 적용한 마이그레이션 파일이 바뀌었습니다: 0001_init.sql` | 1-6에서 처음 배포할 때까지는 DB 구조를 바꿀 수 있다. 시험용이면 `<운영 폴더>/data`를 지우고 사용자부터 다시 만든다 |
 | `Hub를 10초 안에 닫지 못해 그대로 끝냅니다` | 다시 띄우면 이어서 한다 |
 | `터미널(Windows Terminal, PowerShell)에서 직접 실행하세요` | 파이프나 리디렉션 없이 Windows Terminal이나 PowerShell에서 실행한다 |
 | `DB가 없습니다`(`--reset`) | 운영 폴더 경로를 확인한다 |

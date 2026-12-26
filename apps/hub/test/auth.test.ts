@@ -44,6 +44,8 @@ let secret: string
 beforeEach(async () => {
   tmp = mkdtempSync(join(tmpdir(), 'hub-auth-'))
   db = openDb(join(tmp, 'hub.db'))
+  // 디스크 동기화를 기다리지 않는다. 정전은 시험하지 않는다.
+  db.pragma('synchronous = OFF')
   migrate(db)
   clock = new FakeClock(1_800_000_000_000)
   ctx = { db, clock, lease: acquireLease(db, 'hub', 60_000, clock.now())! }
@@ -277,6 +279,28 @@ describe('시도 제한', () => {
     await failed({ ip: '10.0.0.3' })
     expect(events('auth.login_limited')).toHaveLength(2)
     expect(events('auth.login_failed')).toHaveLength(10)
+  })
+
+  test('이름과 /64를 바꿔 가며 틀려도 15분에 100건만 남기고, 그 뒤는 한 번만 알린다', async () => {
+    let n = 0
+    const wrong = async (times: number) => {
+      for (let i = 0; i < times; i++, n++) {
+        expect(await failed({ ip: `2001:db8:${n.toString(16)}::1`, name: `n${n}` })).toEqual({ ok: false, reason: 'invalid' })
+      }
+    }
+    const rows = () => [events('auth.login_failed').length, events('auth.login_failed_many').length]
+    await wrong(60)
+    clock.advance(WINDOW / 2)
+    await wrong(90)
+    expect(rows()).toEqual([100, 1])
+    expect(events('auth.login_failed_many')).toEqual([{ limit: 100 }])
+    // 앞의 60건만 15분이 지났다. 어느 15분을 잡아도 100건이다.
+    clock.advance(WINDOW / 2)
+    await wrong(70)
+    expect(rows()).toEqual([160, 1])
+    clock.advance(WINDOW)
+    await wrong(101)
+    expect(rows()).toEqual([260, 2])
   })
 
   /** 5번 틀린 뒤의 다음 시도 */

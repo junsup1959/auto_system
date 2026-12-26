@@ -66,7 +66,7 @@ export function workRoutes(app: FastifyInstance, { ctx, works, kick }: ServerDep
   })
   app.post<ById>('/api/works/:id/duplicate', async (request, reply) => {
     const { id, name } = parseBody(duplicateBodySchema, request.body)
-    const { yaml, files } = works.copyOf(request.params.id, id, name)
+    const { yaml, files } = onStored(() => works.copyOf(request.params.id, id, name))
     return create(reply, yaml, files)
   })
 

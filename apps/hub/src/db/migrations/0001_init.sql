@@ -100,6 +100,10 @@ CREATE TABLE jobs (
   ended_at    INTEGER
 );
 
+CREATE INDEX jobs_by_step ON jobs (step_id);
+-- 엔진이 1초마다 끝난 실행에 남은 작업을 찾는다.
+CREATE INDEX jobs_by_state ON jobs (state);
+
 CREATE TABLE artifacts (
   id       TEXT PRIMARY KEY NOT NULL,
   run_id   TEXT NOT NULL REFERENCES runs (id),
@@ -109,6 +113,8 @@ CREATE TABLE artifacts (
   sha256   TEXT NOT NULL,
   version  INTEGER NOT NULL DEFAULT 1
 );
+
+CREATE INDEX artifacts_by_step ON artifacts (step_id);
 
 -- 실행과 단계가 없는 승인(정의 변경 등)이 있어 run_id, step_id는 비울 수 있다.
 CREATE TABLE approvals (
@@ -127,6 +133,8 @@ CREATE TABLE approvals (
   decided_at     INTEGER,
   created_at     INTEGER NOT NULL
 );
+
+CREATE INDEX approvals_by_step ON approvals (step_id);
 
 -- 감사 기록이라 업무나 실행을 지워도 남는다. 그래서 외래 키를 두지 않는다.
 CREATE TABLE effects (
@@ -151,6 +159,8 @@ CREATE TABLE messages (
   sent_at    INTEGER
 );
 
+CREATE INDEX messages_by_run ON messages (run_id);
+
 CREATE TABLE leases (
   name        TEXT PRIMARY KEY NOT NULL,
   holder      TEXT NOT NULL,
@@ -168,6 +178,7 @@ CREATE TABLE events (
 );
 
 CREATE INDEX events_by_run ON events (run_id, seq);
+CREATE INDEX events_by_work ON events (work_id, type);
 
 CREATE TRIGGER events_no_update BEFORE UPDATE ON events
 BEGIN

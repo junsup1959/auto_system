@@ -49,6 +49,8 @@ export const files: WorkFiles = {
 export function setup(commit?: ConstructorParameters<typeof Works>[3]) {
   const tmp = mkdtempSync(join(tmpdir(), 'hub 업무 '))
   const db = openDb(join(tmp, 'hub.db'))
+  // 디스크 동기화를 기다리지 않는다. 정전은 시험하지 않는다.
+  db.pragma('synchronous = OFF')
   migrate(db)
   db.prepare("INSERT INTO projects (id, name) VALUES ('p', 'p'), ('q', 'q')").run()
   const clock = new FakeClock(1000)
@@ -67,10 +69,10 @@ export function setup(commit?: ConstructorParameters<typeof Works>[3]) {
  * update를 거치지 않고 현재 버전의 정의를 바꾼다.
  * 새 버전의 Hub가 저장한 뒤 되돌린 상황처럼, 저장 때의 검사를 통과하지 않은 내용을 만든다.
  */
-export function forceStored(env: ReturnType<typeof setup>, text: string, stored: WorkFiles = files): void {
-  const version = env.db.prepare('SELECT current_version FROM works WHERE id = ?').pluck().get(id) as number
-  writeFileSync(join(env.works.versionDir(id, version), 'work.yaml'), text)
+export function forceStored(env: Pick<ReturnType<typeof setup>, 'db' | 'works'>, text: string, stored: WorkFiles = files, workId = id): void {
+  const version = env.db.prepare('SELECT current_version FROM works WHERE id = ?').pluck().get(workId) as number
+  writeFileSync(join(env.works.versionDir(workId, version), 'work.yaml'), text)
   const entries = Object.entries(stored).sort(([a], [b]) => (a < b ? -1 : 1))
   const hash = createHash('sha256').update(JSON.stringify([text, entries])).digest('hex')
-  env.db.prepare('UPDATE work_versions SET files_hash = ? WHERE work_id = ? AND version = ?').run(hash, id, version)
+  env.db.prepare('UPDATE work_versions SET files_hash = ? WHERE work_id = ? AND version = ?').run(hash, workId, version)
 }

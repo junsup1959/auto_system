@@ -3,10 +3,11 @@ import {
   versionSchema, versionsSchema, workDetailSchema, worksSchema,
 } from '@hub/protocol'
 import { createHash } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { type Api, refused, setupApi, shaped } from './api-helpers.ts'
+import { forceStored } from './works-fixtures.ts'
 
 /** 지우지 못하게 할 경로 */
 const broken = vi.hoisted(() => ({ path: '' }))
@@ -179,6 +180,20 @@ describe('정의 고치기', () => {
     refused(await api.post('/api/works/w/duplicate', { id: 'copy', name: 'x' }), 409)
     refused(await api.post('/api/works/w/duplicate', { id: 'Bad Id', name: 'x' }), 400)
     refused(await api.post('/api/works/none/duplicate', { id: 'c2', name: 'x' }), 404)
+  })
+
+  test('저장한 정의를 읽을 수 없으면 복제를 409와 이유로 거절한다', async () => {
+    await create()
+    forceStored(api.h, 'id: w\nsteps: 새 버전의 형식\n', files, 'w')
+    const { problems } = refused(await api.post('/api/works/w/duplicate', { id: 'copy', name: 'x' }), 409)
+    expect(problems!.length).toBeGreaterThan(0)
+  })
+
+  test('버전 폴더가 없으면 읽기와 되돌리기를 409로 거절하고 업무와 버전을 알린다', async () => {
+    await create()
+    rmSync(api.h.works.versionDir('w', 1), { recursive: true })
+    refused(await api.get('/api/works/w'), 409, '버전 폴더가 없습니다: w 1')
+    refused(await api.post('/api/works/w/versions/1/revert', { baseVersion: 1 }), 409, '버전 폴더가 없습니다: w 1')
   })
 })
 

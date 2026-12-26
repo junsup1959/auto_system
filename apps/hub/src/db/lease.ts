@@ -13,6 +13,8 @@ export interface Ctx {
   clock: Clock
   /** writeTx가 커밋한 뒤 부른다. 동기 함수여야 한다. promise는 기다리지 않아 거부가 잡히지 않는다. */
   onCommit?: () => void
+  /** 던질 수도, 이벤트로 남길 수도 없는 오류를 받는다. 없으면 stderr에 쓴다. */
+  log?: (what: string, error: unknown) => void
 }
 
 export class LeaseLostError extends Error {
@@ -103,7 +105,7 @@ export function writeTx<F extends () => unknown>(ctx: Ctx, fn: Sync<F>): ReturnT
     ctx.onCommit?.()
   } catch (error) {
     // 이미 커밋했으므로 던지면 부른 쪽이 실패로 안다. 이벤트로 남기면 그 쓰기가 다시 onCommit을 부른다.
-    console.error('커밋 뒤의 알림에 실패했습니다', error)
+    ;(ctx.log ?? console.error)('커밋 뒤의 알림에 실패했습니다', error)
   }
   return result
 }

@@ -8,7 +8,7 @@ import { buildServer, type ServerDeps } from './api/server.ts'
 import { ArtifactStore } from './artifacts/store.ts'
 import { Auth } from './auth/auth.ts'
 import { hubPaths, loadSettings, type Settings } from './config.ts'
-import { acquireLease, assertLease, type Ctx, type Lease, releaseLease, renewLease } from './db/lease.ts'
+import { acquireLease, assertLease, type Ctx, type Lease, LeaseLostError, releaseLease, renewLease } from './db/lease.ts'
 import { migrate } from './db/migrate.ts'
 import { type Db, openDb } from './db/open.ts'
 import { Engine } from './engine/engine.ts'
@@ -48,7 +48,7 @@ export interface RunningHub {
   works: Works
   /** 엔진이 바로 다음 일을 하게 한다. */
   kick(): void
-  /** 하던 일을 멈추고 lease를 내려놓는다. 여러 번 불러도 한 번만 한다. 거부되지 않는다. */
+  /** 하던 일을 멈추고 lease를 내려놓는다. 여러 번 불러도 한 번만 한다. 실패한 단계가 있으면 나머지를 모두 한 뒤 거부한다. */
   close(): Promise<void>
 }
 
@@ -75,7 +75,11 @@ export async function startHub(opts: HubOptions): Promise<RunningHub> {
     try {
       return await assemble(opts, settings, { db, lease, clock: { now: () => Date.now() } }, leaseMs)
     } catch (error) {
-      releaseLease(db, lease, Date.now())
+      try {
+        releaseLease(db, lease, Date.now())
+      } catch {
+        // 뜨지 못한 이유가 더 중요하다. 다음 Hub가 lease의 기한까지 기다릴 뿐이다.
+      }
       throw error
     }
   } catch (error) {
@@ -92,12 +96,13 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const works = new Works(ctx, { works: paths.works, versions: paths.versions, workspaces: workspaceRoot, jobs: paths.jobs }, artifacts)
   const auth = new Auth(ctx)
   const runner = new RunnerClient({ dataDir: paths.dataDir })
-  const logRunError = withoutRepeats((what, err) => app.log.error({ err }, what))
+  const logRunError = withoutRepeats((what, err) => log(what, err))
   const engine = new Engine({
     ctx, works, artifacts, runner, workspaceRoot, limits, transport: opts.transport ?? OFFLINE,
     onRunError: (id, error) => logRunError(`실행을 진행하지 못했습니다: ${id}`, error),
   })
   let loop: Loop | undefined
+  const log = (what: string, err: unknown) => app.log.error({ err }, what)
   let lost = false
   const kick = () => loop?.kick()
   const app = buildServer({
@@ -114,6 +119,8 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
     },
   })
 
+  if (opts.log) ctx.log = log
+
   try {
     await app.listen({ host: '127.0.0.1', port: settings.hub.port })
     opts.signal?.throwIfAborted()
@@ -129,14 +136,21 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
     renew: () => renewLease(db, lease, leaseMs, ctx.clock.now()),
     tick: () => engine.tick(),
     async housekeep() {
-      auth.deleteEnded()
-      await works.purgeExpired()
+      // 하나가 계속 실패해도 다른 것은 한다.
+      for (const [what, work] of [['끝난 로그인', () => auth.deleteEnded()], ['휴지통', () => works.purgeExpired()]] as const) {
+        try {
+          await work()
+        } catch (error) {
+          if (error instanceof LeaseLostError) throw error
+          log(`정리 작업에 실패했습니다: ${what}`, error)
+        }
+      }
     },
     onLost(error) {
       lost = true
       opts.onLost?.(error)
     },
-    log: (what, err) => app.log.error({ err }, what),
+    log,
     renewMs: leaseMs / 3,
   })
   void works.reconcile()
@@ -144,16 +158,25 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   let closing: Promise<void> | undefined
   async function shutdown(running: Loop): Promise<void> {
     const cleaned = running.stop()
+    const errors: unknown[] = []
+    const stopEngine = async () => {
+      for (const { runId, doing } of await engine.stop()) app.log.warn(`끝나기를 기다리다 그만뒀습니다: ${runId} ${doing}`)
+    }
     // 하나가 실패해도 lease는 내려놓는다. 답을 못 받고 남은 요청은 닫힌 DB를 만나 오류로 끝나고 기록만 남는다.
-    const steps = [() => app.close(), () => engine.stop(), () => works.stop(), () => cleaned, () => releaseLease(db, lease, ctx.clock.now())]
+    const steps = [
+      () => app.close(), stopEngine, () => works.stop(), () => cleaned,
+      () => releaseLease(db, lease, ctx.clock.now()), () => db.close(),
+    ]
     for (const step of steps) {
       try {
         await step()
       } catch (err) {
-        app.log.error({ err }, 'Hub를 닫는 중에 실패했습니다')
+        log('Hub를 닫는 중에 실패했습니다', err)
+        errors.push(err)
       }
     }
-    db.close()
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) throw new AggregateError(errors, errors.map(String).join('\n'))
   }
 
   const { port } = app.server.address() as AddressInfo

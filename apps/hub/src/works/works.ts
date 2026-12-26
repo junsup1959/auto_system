@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -263,7 +263,9 @@ export class Works {
       .pluck()
       .get(workId, version)
     if (hash === undefined) throw new NotFound(`없는 버전입니다: ${workId} ${version}`)
-    const stored = readFolder(this.versionDir(workId, version))
+    const dir = this.versionDir(workId, version)
+    if (!existsSync(dir)) throw new Refused(`버전 폴더가 없습니다: ${workId} ${version}`)
+    const stored = readFolder(dir)
     if (hashContent(stored) !== hash) throw new Refused(`버전 폴더의 내용이 바뀌었습니다: ${workId} ${version}`)
     return stored
   }
@@ -280,9 +282,9 @@ export class Works {
     }
   }
 
-  /** 현재 버전을 id와 이름만 바꾼 내용 */
+  /** 현재 버전을 id와 이름만 바꾼 내용. 저장한 정의를 쓸 수 없으면 InvalidDefinition */
   copyOf(workId: string, id: string, name: string): { yaml: string; files: WorkFiles } {
-    const { yaml, files } = this.read(workId, this.work(workId).current_version)
+    const { yaml, files } = this.readVersion(workId, this.work(workId).current_version)
     return { yaml: renameDefinition(yaml, id, name), files }
   }
 
@@ -691,7 +693,7 @@ export class Works {
       }
     } catch (error) {
       // 기다리지 않고 DB를 닫았으면 Hub가 꺼진 것과 같다. 다음 저장이 맞춘다.
-      if (this.ctx.db.open) console.error('업무 폴더를 커밋하지 못했습니다', error)
+      if (this.ctx.db.open) (this.ctx.log ?? console.error)('업무 폴더를 커밋하지 못했습니다', error)
     }
   }
 

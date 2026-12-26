@@ -128,3 +128,15 @@ test('onCommit이 던져도 커밋한 쓰기의 결과를 돌려주고, 오류�
   expect(writeTx(h.ctx, () => 7)).toBe(7)
   expect(logged).toHaveBeenCalledWith(expect.any(String), failure)
 })
+
+test('ctx.log가 있으면 커밋 뒤의 오류를 거기에만 남긴다', () => {
+  const printed = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const failure = new Error('알림 실패')
+  h.ctx.log = vi.fn()
+  h.ctx.onCommit = () => {
+    throw failure
+  }
+  writeTx(h.ctx, () => {})
+  expect(h.ctx.log).toHaveBeenCalledExactlyOnceWith('커밋 뒤의 알림에 실패했습니다', failure)
+  expect(printed).not.toHaveBeenCalled()
+})
