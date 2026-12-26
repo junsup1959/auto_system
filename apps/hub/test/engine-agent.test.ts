@@ -5,7 +5,8 @@ import { dirname, join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { LeaseLostError, writeTx } from '../src/db/lease.ts'
-import { currentInstruction, queueMessage } from '../src/engine/messages.ts'
+import { currentInstruction } from '../src/engine/messages.ts'
+import { queueMessage } from '../src/engine/queue.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
 let h: Hub

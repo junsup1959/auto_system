@@ -1,26 +1,12 @@
 // 세션과 주고받는 메시지의 조회, 보내기, 수신 확인(9.3). 지시를 언제 보낼지는 steps/agent.ts가, 이어서 진행은 turns.ts가 정한다.
-import { randomUUID } from 'node:crypto'
-import type { MessageKind, MessageState, OutboundMessage } from '@hub/protocol'
+import type { MessageKind, OutboundMessage } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
-import { type Ctx, inWriteTx, writeTx } from '../db/lease.ts'
+import { type Ctx, writeTx } from '../db/lease.ts'
 import { NotFound, Refused } from '../errors.ts'
 import type { ToolResult } from './engine.ts'
+import { deliveredInstruction, INSTRUCTION_SQL, type MessageRow } from './queue.ts'
 import { type Deps, unreadable } from './steps/handler.ts'
 import { ENDED_SQL, ForbiddenTransition, isEnded, transition } from './transition.ts'
-
-export interface MessageRow {
-  id: string
-  work_id: string
-  run_id: string | null
-  step_id: string | null
-  kind: MessageKind
-  body: string
-  state: MessageState
-  sent_at: number | null
-  /** ack한 세션 */
-  session_key: string | null
-  nudged_at: number | null
-}
 
 const OK: ToolResult = { ok: true }
 export const NO_SESSION = '세션이 연결되어 있지 않습니다'
@@ -28,9 +14,6 @@ export const MALFORMED = '요청의 형식이 맞지 않습니다'
 
 /** 단계를 시키는 메시지. 보고가 와야 끝난다. */
 const isInstruction = (kind: string): boolean => kind === 'instruction' || kind === 'continue'
-/** 단계를 시키는 메시지만 고르는 조건. 보낸 것만 본다. */
-export const INSTRUCTION_SQL = `direction = 'out' AND kind IN ('instruction', 'continue')`
-
 /** 보고가 뒤따르지 않아 수신 확인으로 끝나는 메시지 */
 const SIDE_KINDS: readonly string[] = ['cancel', 'note', 'answer', 'nudge'] satisfies MessageKind[]
 const SIDE_SQL = `direction = 'out' AND kind IN (${SIDE_KINDS.map((k) => `'${k}'`).join(', ')})`
@@ -48,29 +31,30 @@ export function currentInstruction({ db }: Ctx, stepId: string): MessageRow | un
     .get(stepId) as MessageRow | undefined
 }
 
-/** 이 단계의 지시를 하나라도 보냈는가. 이어서 진행이 아직 나가지 않았어도 세션은 앞의 지시로 일하고 있을 수 있다. */
-export function wasDelivered({ db }: Ctx, stepId: string): boolean {
-  return db.prepare(`SELECT 1 FROM messages WHERE step_id = ? AND ${INSTRUCTION_SQL} AND sent_at IS NOT NULL`).get(stepId) !== undefined
+/** 지시를 받은 세션이 아닌 다른 세션이 열려 있다. 새 세션은 앞의 내용을 모를 수 있다. */
+export function reopened({ transport }: Deps, message: MessageRow): boolean {
+  const key = transport.sessionKey(message.work_id)
+  return message.state === 'acked' && key !== undefined && key !== message.session_key
 }
 
-/** 보낼 메시지를 저장하고 id를 돌려준다. 보내는 것은 tick이 한다. writeTx 안에서만 부른다. */
-export function queueMessage(
-  { db, clock }: Ctx,
-  m: { workId: string; runId?: string; stepId?: string; kind: Exclude<MessageKind, 'reply'>; body: string; requestId?: string },
-): string {
-  if (!inWriteTx(db)) throw new Error('queueMessage는 writeTx 안에서만 부를 수 있습니다')
-  const id = randomUUID()
-  db.prepare(
-    `INSERT INTO messages (id, work_id, run_id, step_id, kind, direction, body, state, request_id, created_at)
-     VALUES (?, ?, ?, ?, ?, 'out', ?, 'queued', ?, ?)`,
-  ).run(id, m.workId, m.runId ?? null, m.stepId ?? null, m.kind, m.body, m.requestId ?? null, clock.now())
-  return id
+/** 이어서 진행이 먼저 가야 하는 메시지인가. 새 세션이 지시보다 답이나 메모를 먼저 받으면 무슨 일인지 모른다. */
+function mustFollow(deps: Deps, { kind, step_id: stepId }: MessageRow): boolean {
+  if (kind === 'cancel' || stepId === null) return false
+  const current = currentInstruction(deps.ctx, stepId)
+  return current !== undefined && (reopened(deps, current) || (current.kind === 'continue' && current.state === 'queued'))
 }
 
-/** 끝낸 실행의 일을 아직 하고 있을 수 있는 세션에 멈추라고 알린다. ack가 올 때까지 도구도 막힌다. writeTx 안에서만 부른다. */
-export function queueCancel(ctx: Ctx, m: { workId: string; runId: string; stepId: string }): void {
-  const body = `사용자가 실행을 끝냈다 (run_id: ${m.runId}). 이 실행의 일을 멈추고 더 하지 않는다. 이 메시지에 \`ack\`한 뒤에 다른 도구를 쓸 수 있다.`
-  queueMessage(ctx, { ...m, kind: 'cancel', body })
+/** 보고하거나 질문한 세션이 받은 지시로 일하는지 확인하고 지금 지시를 돌려준다. 아니면 던진다. */
+export function requireInstructed({ ctx, transport }: Deps, workId: string, stepId: string): MessageRow {
+  const current = currentInstruction(ctx, stepId)
+  const delivered = deliveredInstruction(ctx, stepId)
+  if (!current || !delivered) throw new Refused(`아직 보내지 않은 지시입니다: ${stepId}`)
+  const key = transport.sessionKey(workId)
+  // ack가 없으면 어느 세션이 받았는지 모르므로 받는다.
+  if (key !== undefined && delivered.session_key !== null && delivered.session_key !== key) {
+    throw new Refused(`새로 열린 세션은 아직 이 단계의 지시를 받지 않았습니다: ${stepId}. 채널로 오는 지시를 기다리세요`)
+  }
+  return current
 }
 
 /** sent로 저장한 뒤에 부른다. 실패해도 나갔을 수 있으므로 기록만 하고 다시 보내지 않는다. */
@@ -109,7 +93,7 @@ export async function deliverQueued(deps: Deps, stopped: () => boolean = () => f
   for (const message of inState.all('queued') as MessageRow[]) {
     if (stopped()) return
     // 앞의 메시지를 보내는 사이에 세션이 끊기거나 상태가 바뀌었을 수 있어 하나마다 다시 본다.
-    if (!connected(deps, message.work_id) || !mayReceive.get(message.id)) continue
+    if (!connected(deps, message.work_id) || !mayReceive.get(message.id) || mustFollow(deps, message)) continue
     writeTx(ctx, () => transition(ctx, 'message', message.id, 'sent'))
     await sendMessage(deps, message)
   }
@@ -181,6 +165,7 @@ export function resendMessage(deps: Deps, messageId: string): void {
     const work = ctx.db.prepare('SELECT status FROM works WHERE id = ?').pluck().get(found.work_id)
     if (work !== 'active' && !always) throw cannot('활성 업무가 아님')
     if (!connected(deps, found.work_id)) throw cannot(NO_SESSION)
+    if (mustFollow(deps, found)) throw cannot('새로 열린 세션이 지시를 받은 뒤에 보낼 수 있음')
     transition(ctx, 'message', messageId, 'sent', { reason: '사용자가 다시 보냄' })
     return found
   })

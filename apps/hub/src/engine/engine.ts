@@ -9,8 +9,9 @@ import { settleLeftover } from '../effects/publish.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
 import { readySteps, type StepRow } from './graph.ts'
-import { ackMessage, deliverQueued, queueCancel, resendMessage, wasDelivered } from './messages.ts'
+import { ackMessage, deliverQueued, resendMessage } from './messages.ts'
 import { isPrepared, prepareRun, runDir } from './prepare.ts'
+import { deliveredInstruction, queueCancel } from './queue.ts'
 import {
   type Deps, insertStep, latestSteps, needsCheck, RUN_SQL, type RunRow, type Step, type StepHandler, storeOutput, type Task,
   unreadable, UnsupportedStep,
@@ -207,7 +208,7 @@ export class Engine {
       if (outcome === 'failed') {
         reopenJobs(ctx, run)
         // 보고하지 않은 세션은 이 일을 아직 하고 있을 수 있다.
-        if (wasDelivered(ctx, stepId)) queueCancel(ctx, { workId: run.work_id, runId: run.id, stepId })
+        if (deliveredInstruction(ctx, stepId)) queueCancel(ctx, { workId: run.work_id, runId: run.id, stepId })
       }
     })
   }

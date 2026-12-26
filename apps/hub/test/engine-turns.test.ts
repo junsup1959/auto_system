@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { writeTx } from '../src/db/lease.ts'
-import { queueMessage } from '../src/engine/messages.ts'
+import { queueMessage } from '../src/engine/queue.ts'
 import { NotFound, Refused } from '../src/errors.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
@@ -104,8 +104,13 @@ test('이어서 진행에 이 단계의 질문과 답이 들어간다', async ()
   reply('4분기')
   reopen()
   await h.tick()
-  expect(last('continue').body).toContain('어느 분기를 쓸까요?')
-  expect(last('continue').body).toContain('답: 4분기')
+  // 답이 본문에 있으므로 따로 보내지 않는다. 지시보다 답이 먼저 가면 새 세션은 무슨 답인지 모른다.
+  expect(sentKinds()).toEqual(['instruction', 'continue'])
+  expect(shape()).toEqual([['instruction', 'cancelled'], ['answer', 'cancelled'], ['continue', 'sent']])
+  const { body } = h.transport.sent.at(-1)!.msg
+  expect(body).toContain('어느 분기를 쓸까요?')
+  expect(body).toContain('답: 4분기')
+  expect(body).toBe(last('continue').body)
 })
 
 test('같은 세션이 다시 연결되면 이어서 진행을 보내지 않는다', async () => {
@@ -532,6 +537,7 @@ test('답하지 못한 질문은 이어서 진행에 답이 없다고 적는다'
   expect([h.run(), questions()[0]!.state]).toEqual(['needs_check', 'invalidated'])
   h.db.prepare('UPDATE work_versions SET definition = ?').run(definition)
   h.engine.resumeRun(run)
+  await h.tick()
   expect(last('continue').body).toMatch(/어느 분기를 쓸까요\?[\s\S]*답을 받지 못했다/)
 })
 
@@ -635,4 +641,102 @@ test('한도를 기다리는 실행은 세션 자리를 차지한다', async () 
   h.start(work('w2'))
   await h.tick()
   expect(sentKinds()).toEqual(['instruction'])
+})
+
+/** 자리가 하나뿐이고 w2가 그 자리를 쓰고 있다. */
+async function crowded(prepare: () => void | Promise<void>): Promise<string> {
+  h.close()
+  h = setupHub({ limits: { maxActiveSessions: 1, ackTimeoutSec: 120 } })
+  const run = await working()
+  await prepare()
+  h.start(work('w2'))
+  await h.tick()
+  expect(h.transport.sent.at(-1)!.workId).toBe('w2')
+  h.follow(run)
+  return run
+}
+/** w2의 일이 끝나 자리가 난다. */
+async function freeSlot(): Promise<void> {
+  const { runId, stepId } = h.transport.sent.find((s) => s.workId === 'w2')!.msg
+  expect(h.engine.failStep('w2', { runId: runId!, stepId: stepId!, reason: '그만' })).toEqual(OK)
+  await h.tick()
+}
+const sentToW = () => h.transport.sent.filter((s) => s.workId === 'w').map((s) => s.msg)
+
+test('새로 열린 세션에는 자리가 없어도 답만 먼저 보내지 않고, 지시를 받기 전의 보고와 질문은 거절한다', async () => {
+  await crowded(() => { ask() })
+  reopen()
+  reply()
+  await h.tick()
+  await h.tick()
+  expect(sentToW().map((m) => m.kind)).toEqual(['instruction'])
+  expect(shape().filter(([kind]) => kind !== 'instruction')).toEqual([['answer', 'cancelled'], ['continue', 'queued']])
+  write('쓰다 만 것')
+  const before = [eventCount(), both(), shape()]
+  expect(complete()).toEqual(refused('지시를 기다리'))
+  expect(fail()).toEqual(refused('지시를 기다리'))
+  expect(ask({ callId: 'c2' })).toEqual(refused('지시를 기다리'))
+  expect([eventCount(), both(), shape()]).toEqual(before)
+
+  await freeSlot()
+  expect(sentToW().map((m) => m.kind)).toEqual(['instruction', 'continue'])
+  expect(sentToW()[1]!.body).toContain('답: 3분기')
+  // 이어서 진행을 받은 세션은 ack하기 전이라도 받는다.
+  expect(complete()).toEqual(OK)
+})
+
+test('이어서 진행을 넣기 전이라도 지시를 받은 세션이 아니면 보고를 거절한다', async () => {
+  await working()
+  reopen()
+  write()
+  expect(complete()).toEqual(refused('지시를 기다리'))
+  h.engine.sessionChanged('w')
+  await h.tick()
+  expect(complete()).toEqual(OK)
+})
+
+test.each(['같은', '새로 열린'])('이어서 진행이 자리를 기다리는 동안의 질문과 답도 %s 세션이 받는 본문에 들어간다', async (who) => {
+  const run = await crowded(() => h.engine.turnFailed('w', 'server_error'))
+  h.engine.resumeRun(run)
+  await h.tick()
+  expect(last('continue').state).toBe('queued')
+  expect(ask()).toEqual(OK)
+  reply('4분기')
+  await h.tick()
+  expect(sentToW().map((m) => m.kind)).toEqual(['instruction'])
+  if (who === '새로 열린') reopen()
+  await freeSlot()
+  await h.tick()
+  expect(sentToW().map((m) => m.kind)).toEqual(['instruction', 'continue'])
+  const [first, next] = sentToW()
+  for (const part of [first!.body, '어느 분기를 쓸까요?', '답: 4분기']) expect(next!.body).toContain(part)
+  expect(last('answer').state).toBe('cancelled')
+
+  // 다시 보낼 때는 처음 보낸 글 그대로다.
+  h.clock.advance(120_000)
+  await h.tick()
+  h.engine.resend(next!.messageId)
+  expect(sentToW()[2]).toEqual(next)
+})
+
+test('메모와 확인되지 않은 답은 새로 열린 세션이 지시를 받은 뒤에 보낸다', async () => {
+  await crowded(async () => {
+    ask()
+    reply()
+    await h.tick()
+    h.clock.advance(120_000)
+    await h.tick()
+    ask({ callId: 'c2' })
+  })
+  expect(last('answer').state).toBe('unconfirmed')
+  const { runId, stepId } = at()
+  reopen()
+  writeTx(h.ctx, () => queueMessage(h.ctx, { workId: 'w', runId, stepId, kind: 'note', body: '메모' }))
+  reply()
+  await h.tick()
+  expect(sentToW().map((m) => m.kind)).toEqual(['instruction', 'answer'])
+  expect(() => h.engine.resend(messages('answer')[0]!.id)).toThrow('지시를 받은 뒤')
+  await freeSlot()
+  await h.tick()
+  expect(sentToW().slice(2).map((m) => m.kind)).toEqual(['continue', 'note'])
 })

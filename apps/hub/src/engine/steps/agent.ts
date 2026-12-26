@@ -7,11 +7,12 @@ import { Refused } from '../../errors.ts'
 import type { ToolResult } from '../engine.ts'
 import type { StepRow } from '../graph.ts'
 import {
-  answer, connected, currentInstruction, endedReason, expireAck, INSTRUCTION_SQL, MALFORMED, markAcked, NO_SESSION,
-  queueMessage, runStatus, sendMessage, wasDelivered,
+  answer, connected, currentInstruction, endedReason, expireAck, MALFORMED, markAcked, NO_SESSION, reopened,
+  requireInstructed, runStatus, sendMessage,
 } from '../messages.ts'
+import { INSTRUCTION_SQL, queueMessage } from '../queue.ts'
 import { isKnownStatus, transition } from '../transition.ts'
-import { ANSWER_FIRST, nudgeQuiet, ownStep, queueContinue, reopened } from '../turns.ts'
+import { ANSWER_FIRST, nudgeQuiet, ownStep, queueContinue, writeContinue } from '../turns.ts'
 import {
   type Deps, failStep, latestSteps, needsCheck, outputOf, outputPath, type RunRow, type Step, type StepHandler,
   storeOutput, type Task, UnsupportedStep,
@@ -70,11 +71,12 @@ export const agentHandler: StepHandler = {
       // 저장한 뒤에 세션이 끊겼거나 꺼졌으면 그사이 다른 업무가 자리를 썼을 수 있다.
       if (activeSessions(deps, { sentOnly: true }) >= limits.maxActiveSessions) return false
       const sending = writeTx(ctx, () => {
-        if (!mayReceive(ctx, row.id)) return false
+        if (!mayReceive(ctx, row.id)) return undefined
+        const body = message.kind === 'continue' ? writeContinue(ctx, message.id, row.id) : message.body
         transition(ctx, 'message', message.id, 'sent')
-        return true
+        return { ...message, body }
       })
-      if (sending) await sendMessage(deps, message)
+      if (sending) await sendMessage(deps, sending)
     }
     return false
   },
@@ -314,8 +316,7 @@ export function acceptReport(
     if (!open || !(late || status === 'running' || status === 'waiting_session')) {
       throw new Refused(`보고를 받을 수 있는 단계가 아닙니다: ${stepId} (단계 ${step.status}, 실행 ${status})`)
     }
-    const message = currentInstruction(ctx, stepId)
-    if (!message || !wasDelivered(ctx, stepId)) throw new Refused(`아직 보내지 않은 지시입니다: ${stepId}`)
+    const message = requireInstructed(deps, workId, stepId)
     if (!isKnownStatus('message', message.state)) throw new Refused(unknownMessage(message.state))
 
     const why = { reason: '세션이 보고했습니다' }

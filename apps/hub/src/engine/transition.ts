@@ -2,8 +2,7 @@ import type { ApprovalState, EffectState, MessageState, RunStatus, StepStatus, W
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, inWriteTx } from '../db/lease.ts'
 import { Refused } from '../errors.ts'
-// 서로 가져오지만 함수 안에서만 쓴다.
-import { INSTRUCTION_SQL, queueCancel } from './messages.ts'
+import { deliveredInstruction, queueCancel } from './queue.ts'
 
 export class ForbiddenTransition extends Refused {
   constructor(kind: string, id: string, from: string, to: string) {
@@ -117,7 +116,12 @@ export function isKnownStatus(kind: Kind, status: string): boolean {
   return Object.hasOwn(TABLE[kind], status)
 }
 
-/** 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 실패나 취소로 끝나면 끝나지 않은 단계와 메시지를 취소하고, 취소면 일하던 세션에 알릴 메시지를 넣는다. 기다리던 승인은 그때와 needs_check가 될 때 무효로 한다. */
+/**
+ * 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 바뀌면 딸린 것도 함께 바꾼다.
+ * - 실패나 취소로 끝나면 끝나지 않은 단계와 메시지를 취소한다. 취소면 일하던 세션에 알릴 메시지를 넣는다.
+ * - 성공으로 끝나면 보내지 않은 메모, 답, 묻기를 취소한다.
+ * - 실패, 취소, needs_check가 되면 기다리던 승인을 무효로 한다.
+ */
 export function transition(
   ctx: Ctx,
   kind: Kind,
@@ -168,14 +172,6 @@ export function transition(
     if (kind !== 'run') return
     const ended = `실행이 끝났습니다 (${to})`
     if (to === 'failed' || to === 'cancelled') {
-      // 이 실행의 일을 아직 하고 있을 수 있는 세션이 있는가. 단계와 메시지를 취소하기 전에 본다.
-      const instructed = db
-        .prepare(
-          `SELECT step_id FROM messages WHERE run_id = ? AND ${INSTRUCTION_SQL} AND sent_at IS NOT NULL AND state <> 'done'
-           AND step_id IN (SELECT id FROM steps WHERE run_id = ? AND status NOT IN ${ENDED_SQL}) LIMIT 1`,
-        )
-        .pluck()
-        .get(id, id) as string | undefined
       const steps = db
         .prepare(`SELECT id, status FROM steps WHERE run_id = ? AND status NOT IN ${ENDED_SQL} ORDER BY rowid`)
         .all(id) as { id: string; status: string }[]
@@ -190,9 +186,9 @@ export function transition(
         .pluck()
         .all(id) as string[]
       for (const message of open) transition(ctx, 'message', message, 'cancelled', { reason: ended })
-      if (to === 'cancelled' && instructed !== undefined) {
-        queueCancel(ctx, { workId: row.work_id, runId: id, stepId: instructed })
-      }
+      // 끝나지 않았던 단계의 일을 세션이 아직 하고 있을 수 있다.
+      const instructed = steps.find((step) => deliveredInstruction(ctx, step.id))
+      if (to === 'cancelled' && instructed) queueCancel(ctx, { workId: row.work_id, runId: id, stepId: instructed.id })
     } else if (to === 'succeeded') {
       // 보내지 않은 메모와 답은 받을 일이 없어졌다.
       const unsent = db

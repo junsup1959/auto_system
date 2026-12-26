@@ -7,9 +7,9 @@ import { NotFound, Refused } from '../errors.ts'
 import type { ToolResult } from './engine.ts'
 import type { StepRow } from './graph.ts'
 import {
-  answer, connected, currentInstruction, endedReason, INSTRUCTION_SQL, MALFORMED, type MessageRow, markAcked, queueMessage,
-  runStatus, wasDelivered,
+  answer, connected, currentInstruction, endedReason, MALFORMED, markAcked, reopened, requireInstructed, runStatus,
 } from './messages.ts'
+import { deliveredInstruction, type MessageRow, queueMessage } from './queue.ts'
 import { type Deps, latestSteps, needsCheck, RUN_SQL, type RunRow } from './steps/handler.ts'
 import { isKnownStatus, transition } from './transition.ts'
 
@@ -44,12 +44,6 @@ export function ownStep({ db }: Ctx, workId: string, runId: string, stepId: stri
 
 // 이어서 진행
 
-/** 지시를 받은 세션이 아닌 다른 세션이 열려 있다. 새 세션은 앞의 내용을 모를 수 있다. */
-export function reopened({ transport }: Deps, message: MessageRow): boolean {
-  const key = transport.sessionKey(message.work_id)
-  return message.state === 'acked' && key !== undefined && key !== message.session_key
-}
-
 /** 이 단계의 질문과 답. 확인으로 넘어가면서 무효가 된 질문은 답이 없다. */
 function answered({ db }: Ctx, stepId: string): string {
   const rows = db
@@ -63,17 +57,37 @@ function answered({ db }: Ctx, stepId: string): string {
     .join('\n\n')
 }
 
-/** 지금 지시를 "이어서 진행"으로 바꾼다. 취소와 넣기를 한 트랜잭션에서 해야 하므로 writeTx 안에서만 부른다. */
+/** 이어서 진행의 본문에 답이 있으므로 따로 보내지 않는다. */
+function cancelAnswers(ctx: Ctx, stepId: string): void {
+  const queued = ctx.db
+    .prepare(`SELECT id FROM messages WHERE step_id = ? AND direction = 'out' AND kind = 'answer' AND state = 'queued' ORDER BY rowid`)
+    .pluck()
+    .all(stepId) as string[]
+  for (const id of queued) transition(ctx, 'message', id, 'cancelled', { reason: '이어서 진행에 넣습니다' })
+}
+
+/**
+ * 지금 지시를 "이어서 진행"으로 바꾼다. 취소와 넣기를 한 트랜잭션에서 해야 하므로 writeTx 안에서만 부른다.
+ * 본문은 보낼 때 쓴다. 자리를 기다리는 동안 질문과 답이 더 생길 수 있다.
+ */
 export function queueContinue(ctx: Ctx, run: Pick<RunRow, 'id' | 'work_id'>, stepId: string, reason: string): void {
   const current = currentInstruction(ctx, stepId)
+  if (!current) throw new Error(`이어서 진행할 지시가 없습니다: ${stepId}`)
+  // done이면 취소할 것이 없다.
+  if (current.state !== 'done') transition(ctx, 'message', current.id, 'cancelled', { reason })
+  cancelAnswers(ctx, stepId)
+  queueMessage(ctx, { workId: run.work_id, runId: run.id, stepId, kind: 'continue', body: '' })
+}
+
+/** 이어서 진행의 본문을 지금까지의 질문과 답으로 쓰고 돌려준다. sent로 바꾸는 트랜잭션에서 부른다. 다시 보낼 때는 저장한 글을 쓴다. */
+export function writeContinue(ctx: Ctx, messageId: string, stepId: string): string {
   // 이어서 진행을 또 이어 가도 원래 지시는 한 번만 들어간다.
   const original = ctx.db
     .prepare(`SELECT body FROM messages WHERE step_id = ? AND direction = 'out' AND kind = 'instruction' ORDER BY rowid LIMIT 1`)
     .pluck()
     .get(stepId) as string | undefined
-  if (!current || original === undefined) throw new Error(`이어서 진행할 지시가 없습니다: ${stepId}`)
-  // done이면 취소할 것이 없다.
-  if (current.state !== 'done') transition(ctx, 'message', current.id, 'cancelled', { reason })
+  if (original === undefined) throw new Error(`원래 지시가 없습니다: ${stepId}`)
+  cancelAnswers(ctx, stepId)
   const answers = answered(ctx, stepId)
   const body = [
     '# 이어서 진행',
@@ -81,7 +95,8 @@ export function queueContinue(ctx: Ctx, run: Pick<RunRow, 'id' | 'work_id'>, ste
     ...(answers ? [`## 이 단계의 질문과 답\n${answers}`] : []),
     `## 원래 지시\n${original}`,
   ].join('\n\n')
-  queueMessage(ctx, { workId: run.work_id, runId: run.id, stepId, kind: 'continue', body })
+  ctx.db.prepare('UPDATE messages SET body = ? WHERE id = ?').run(body, messageId)
+  return body
 }
 
 /** 사용자가 멈춘 실행을 이어 갈 때 agent 단계에 할 일. writeTx 안에서만 부른다. */
@@ -91,7 +106,7 @@ export function resumeInstruction(ctx: Ctx, run: Pick<RunRow, 'id' | 'work_id'>,
   // 모르는 상태면 다음 tick이 다시 확인으로 넘긴다.
   if (!isKnownStatus('message', current.state)) return
   // 보낸 적이 없는 지시는 그대로 보내면 된다.
-  if (current.state === 'queued' && !wasDelivered(ctx, stepId)) return
+  if (current.state === 'queued' && !deliveredInstruction(ctx, stepId)) return
   queueContinue(ctx, run, stepId, reason)
 }
 
@@ -212,8 +227,7 @@ export function askDecision(
     if (stepStatus !== 'running' || (status !== 'running' && status !== 'waiting_session')) {
       throw new Refused(`질문을 받을 수 있는 단계가 아닙니다: ${stepId} (단계 ${stepStatus}, 실행 ${status})`)
     }
-    const message = currentInstruction(ctx, stepId)
-    if (!message || !wasDelivered(ctx, stepId)) throw new Refused(`아직 보내지 않은 지시입니다: ${stepId}`)
+    const message = requireInstructed(deps, workId, stepId)
     if (message.state === 'sent' || message.state === 'unconfirmed') markAcked(deps, message)
 
     if (status === 'waiting_session') transition(ctx, 'run', runId, 'running', { reason: '세션이 질문했습니다' })
