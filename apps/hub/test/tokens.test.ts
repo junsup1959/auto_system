@@ -1,20 +1,24 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { eventsAfter } from '../src/db/events.ts'
-import { writeTx } from '../src/db/lease.ts'
+import { LeaseLostError, writeTx } from '../src/db/lease.ts'
 import { Refused } from '../src/errors.ts'
 import { type TokenKind, WorkTokens } from '../src/session/tokens.ts'
 import { InvalidDefinition, VersionConflict } from '../src/works/works.ts'
 import { forceStored, id, setup } from './works-fixtures.ts'
 
-/** 이름을 바꾸기 직전에 부른다. 던지면 저장에 실패한 것이다. */
-const disk = vi.hoisted(() => ({ renaming: undefined as ((to: string) => void) | undefined, removing: undefined as ((path: string) => void) | undefined }))
+/** 파일을 다루기 직전에 부른다. 던지면 그 일에 실패한 것이다. */
+const disk = vi.hoisted(() => ({ reading: undefined as ((path: string) => void) | undefined, renaming: undefined as ((to: string) => void) | undefined, removing: undefined as ((path: string) => void) | undefined }))
 vi.mock('node:fs', async (original) => {
   const fs = await original<typeof import('node:fs')>()
   return {
     ...fs,
+    readFileSync: ((path: string, options: BufferEncoding) => {
+      disk.reading?.(String(path))
+      return fs.readFileSync(path, options)
+    }) as typeof fs.readFileSync,
     renameSync: (from: string, to: string) => {
       disk.renaming?.(to)
       fs.renameSync(from, to)
@@ -40,7 +44,7 @@ beforeEach(() => {
   env = setup(async () => {})
 })
 afterEach(async () => {
-  Object.assign(disk, { renaming: undefined, removing: undefined })
+  Object.assign(disk, { reading: undefined, renaming: undefined, removing: undefined })
   await env.works.settled()
   env.close()
   printed.mockRestore()
@@ -68,6 +72,12 @@ function active(steps = AGENT, workId = id): void {
 const failOn = (name: string) => {
   disk.renaming = (to) => {
     if (to.endsWith(name)) throw Object.assign(new Error('secret-detail'), { code: 'ENOSPC' })
+  }
+}
+
+const lock = (name: string) => {
+  disk.reading = (path) => {
+    if (path.endsWith(name)) throw Object.assign(new Error('x'), { code: 'EBUSY' })
   }
 }
 
@@ -278,6 +288,81 @@ describe('파일을 저장하지 못함', () => {
     const failed = eventsAfter(env.db, 0).filter((e) => e.type === 'works.token_failed')
     expect(failed.map((e) => [e.work_id, e.payload])).toEqual([[id, expect.stringContaining('EPERM')]])
     expect(printed).toHaveBeenCalledTimes(1)
+  })
+
+  test('agent 단계를 없앤 업무가 두 파일을 잃고 다시 쓰지도 못했어도, 막던 것이 풀리면 다시 만든다', () => {
+    active()
+    update(SCRIPT)
+    for (const kind of KINDS) rmSync(file(kind))
+    failOn('.token')
+    env.tokens.ensureAll()
+    expect(live()).toEqual([])
+    disk.renaming = undefined
+    env.tokens.ensureAll()
+    expect(owners()).toEqual([id, id])
+  })
+
+  test('한 파일을 읽지 못해도 없어진 다른 파일의 토큰은 통하지 않는다', () => {
+    active()
+    const [bridge, hook] = [token('bridge'), token('hook')]
+    rmSync(file('hook'))
+    lock('bridge.token')
+    expect(() => env.tokens.ensure(id)).toThrow(/읽을 수 없습니다.*EBUSY/)
+    // 잠긴 것은 잠깐일 수 있어 그대로 둔다.
+    expect([env.tokens.check(bridge, 'bridge'), env.tokens.check(hook, 'hook')]).toEqual([id, undefined])
+  })
+
+  test('Hub가 뜰 때: 실패를 이벤트로 남기지 못해도 다른 업무는 하고, lease를 잃었으면 멈춘다', () => {
+    active()
+    active(AGENT, 'zeta')
+    for (const workId of [id, 'zeta']) rmSync(file('bridge', workId))
+    disk.renaming = (to) => {
+      if (to.includes(id)) throw new Error('x')
+    }
+    env.db.exec("CREATE TRIGGER broken BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'SQLITE_FULL'); END")
+    env.tokens.ensureAll()
+    expect(env.tokens.check(token('bridge', 'zeta'), 'bridge')).toBe('zeta')
+    expect(printed.mock.calls.map((call: unknown[]) => String(call[1])).join()).toContain('SQLITE_FULL')
+
+    env.db.exec('DROP TRIGGER broken')
+    // 마지막 업무라 뒤의 업무가 대신 알아채지 못한다.
+    rmSync(file('bridge', 'zeta'))
+    disk.renaming = (to) => {
+      if (to.includes('zeta')) throw new Error('x')
+    }
+    // 실패를 로그에 남긴 뒤 이벤트로 남기기 전에 다른 Hub가 이어받았다.
+    env.ctx.log = () => void env.db.prepare("UPDATE leases SET holder = 'other'").run()
+    expect(() => env.tokens.ensureAll()).toThrow(LeaseLostError)
+  })
+
+  /** 토큰이 든 업무 폴더를 쓸 수 없게 만든다. */
+  const obstacles: [string, () => void][] = [
+    ['파일이 없고 쓸 수도 없음', () => { rmSync(file('hook')); failOn('.token') }],
+    ['파일을 읽을 수 없음', () => lock('.token')],
+    ['폴더가 링크임', () => { renameSync(folder(), join(env.tmp, 'moved')); symlinkSync(join(env.tmp, 'moved'), folder(), 'junction') }],
+  ]
+
+  test.each(obstacles)('일시정지는 토큰 때문에 거절되지 않고 토큰도 그대로다: %s', (_name, block) => {
+    active()
+    const tokens = KINDS.map((kind) => token(kind))
+    block()
+    env.works.setStatus(id, 'paused')
+    expect(statusOf()).toBe('paused')
+    expect(KINDS.map((kind, i) => env.tokens.check(tokens[i]!, kind))).toEqual([id, id])
+  })
+
+  test.each([...obstacles, ['파일을 지울 수 없음', () => {}] as [string, () => void]])('보관과 삭제는 파일을 읽거나 지우지 못해도 되고, 남은 토큰은 통하지 않는다: %s', (_name, block) => {
+    active()
+    const tokens = KINDS.map((kind) => token(kind))
+    block()
+    disk.removing = (path) => {
+      if (path.includes('.token')) throw new Error('EBUSY')
+    }
+    env.works.setStatus(id, 'archived')
+    expect(printed).toHaveBeenCalled()
+    env.works.setStatus(id, 'trashed')
+    expect([statusOf(), live()]).toEqual(['trashed', []])
+    expect(KINDS.map((kind, i) => env.tokens.check(tokens[i]!, kind))).toEqual([undefined, undefined])
   })
 
   test('다른 이유로 거절한 저장은 토큰을 건드리지 않는다', () => {

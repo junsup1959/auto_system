@@ -422,7 +422,7 @@ export class Works {
       return
     }
     const { db } = this.ctx
-    this.tokens.during(workId, () => {
+    const write = () => {
       if (to === 'archived') {
         // 모르는 상태도 진행 중으로 본다.
         const open = db
@@ -435,7 +435,10 @@ export class Works {
         if (waiting.length > 0) throw new Refused(`이 업무를 기다리는 업무가 있어 삭제할 수 없습니다: ${waiting.join(', ')}`)
       }
       transition(this.ctx, 'work', workId, to)
-    })
+    }
+    // 토큰을 그대로 두는 일시정지는 토큰 파일 때문에 거절되면 안 된다.
+    if (to === 'paused') writeTx(this.ctx, write)
+    else this.tokens.during(workId, write)
   }
 
   /** 휴지통의 업무는 지우기 전 상태로, 보관한 업무는 검사를 거쳐 활성으로 되돌린다. */

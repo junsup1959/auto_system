@@ -15,7 +15,7 @@ import { NotFound, Refused } from '../errors.ts'
 import { withoutRepeats } from '../loop.ts'
 import type { WorkTokens } from '../session/tokens.ts'
 import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
-import { answerSocket, checkRequest, clientIp, HEADERS, sessionCookie, TAKEN_OVER, tokenKindOf, type Verdict } from './boundary.ts'
+import { answerSocket, checkRequest, clientIp, HEADERS, pathOf, sessionCookie, TAKEN_OVER, tokenKindOf, type Verdict } from './boundary.ts'
 import { attachEvents, CLOSE_MS } from './events.ts'
 import { BadRequest, parseBody, StoredDefinition } from './parse.ts'
 import { runRoutes } from './runs.ts'
@@ -131,7 +131,7 @@ function attachUpgrades(app: FastifyInstance, deps: ServerDeps, check: Check, ev
     if (deps.lost?.()) return answerSocket(socket, 503, TAKEN_OVER, { 'retry-after': '30' })
     // 표를 통과했어도 여기서 열 수 있는 것은 이 둘뿐이다.
     const { session, work } = verdict
-    const path = (req.url ?? '').split('?', 1)[0]
+    const path = pathOf(req.url)
     const open = path === '/ws' && session ? () => events.upgrade(req, socket, head, session)
       : path === '/session' && work !== undefined && deps.session ? () => deps.session!(req, socket, head, work)
       : undefined

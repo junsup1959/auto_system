@@ -49,7 +49,12 @@ export class WorkTokens {
         if (error instanceof LeaseLostError) throw error
         ;(log ?? console.error)(`업무 토큰을 준비하지 못했습니다: ${id}`, error)
         const message = error instanceof Refused ? error.message : '업무 토큰을 준비하지 못했습니다'
-        writeTx(this.ctx, () => appendEvent(db, { type: 'works.token_failed', workId: id, payload: { message } }, clock.now()))
+        try {
+          writeTx(this.ctx, () => appendEvent(db, { type: 'works.token_failed', workId: id, payload: { message } }, clock.now()))
+        } catch (failure) {
+          if (failure instanceof LeaseLostError) throw failure
+          ;(log ?? console.error)(`업무 토큰의 실패를 이벤트로 남기지 못했습니다: ${id}`, failure)
+        }
       }
     }
   }
@@ -104,18 +109,20 @@ export class WorkTokens {
       )
       .get(workId) as { status: string; purged_at: number | null; definition: string } | undefined
     if (!work || work.purged_at !== null || (work.status !== 'active' && work.status !== 'paused')) return 'none'
-    const issued = this.ctx.db.prepare('SELECT 1 FROM work_tokens WHERE work_id = ? AND revoked_at IS NULL').get(workId)
+    // 폐기한 것도 센다. 저장하지 못해 폐기한 토큰은 다음에 다시 만들어야 한다.
+    const issued = this.ctx.db.prepare('SELECT 1 FROM work_tokens WHERE work_id = ?').get(workId)
     return issued || (work.status === 'active' && hasAgentStep(work.definition)) ? 'issue' : 'idle'
   }
 
   private match(workId: string): void {
     const wanted = this.wanted(workId)
     if (wanted === 'idle') return
+    if (wanted === 'none') {
+      // 행이 없어야 다시 켤 때 토큰이 있던 업무로 보지 않는다. 파일은 읽지 않으므로 파일 때문에 실패하지 않는다.
+      this.ctx.db.prepare('DELETE FROM work_tokens WHERE work_id = ?').run(workId)
+      return
+    }
     for (const kind of KINDS) {
-      if (wanted === 'none') {
-        this.revokeOthers(workId, kind)
-        continue
-      }
       let hash = this.savedHash(workId, kind)
       if (hash === undefined || !this.accepts(workId, kind, hash)) {
         hash = sha256(this.writeNew(workId, kind))
@@ -133,7 +140,7 @@ export class WorkTokens {
       .get(hash, workId, kind) !== undefined
   }
 
-  /** keep만 남긴다. */
+  /** keep만 통하게 둔다. */
   private revokeOthers(workId: string, kind: TokenKind, keep = ''): void {
     this.ctx.db
       .prepare('UPDATE work_tokens SET revoked_at = ? WHERE work_id = ? AND kind = ? AND revoked_at IS NULL AND token_hash <> ?')
@@ -142,30 +149,35 @@ export class WorkTokens {
 
   /** 아무도 읽을 수 없게 된 토큰이 통하지 않게 한다. 여기서 또 실패해도 먼저 난 오류를 알리는 것이 중요하다. */
   private afterFailure(workId: string): void {
-    try {
-      writeTx(this.ctx, () => {
-        for (const kind of KINDS) this.revokeOthers(workId, kind, this.savedHash(workId, kind))
+    // 하나를 읽지 못해도 다른 것은 폐기한다.
+    for (const kind of KINDS) {
+      this.attempt(`업무 토큰을 확인하지 못해 그대로 둡니다: ${workId} ${kind}`, () => {
+        const hash = this.savedHash(workId, kind)
+        writeTx(this.ctx, () => this.revokeOthers(workId, kind, hash))
       })
-    } catch (error) {
-      // DB를 닫았으면 Hub가 꺼진 것과 같다. 다음 Hub가 맞춘다.
-      if (this.ctx.db.open) (this.ctx.log ?? console.error)(`업무 토큰을 폐기하지 못했습니다: ${workId}`, error)
-      return
     }
     this.removeUnused(workId)
   }
 
+  /** 실패하면 남기기만 한다. DB를 닫았으면 Hub가 꺼진 것과 같아 남기지 않는다. 다음 Hub가 맞춘다. */
+  private attempt(what: string, act: () => void): void {
+    try {
+      act()
+    } catch (error) {
+      if (this.ctx.db.open) (this.ctx.log ?? console.error)(what, error)
+    }
+  }
+
   /** 폐기한 토큰의 파일을 지운다. 이미 통하지 않으므로 실패해도 남기기만 한다. Hub가 뜰 때 다시 지운다. */
   private removeUnused(workId: string): void {
-    try {
-      if (this.wanted(workId) !== 'none') return
-      // 커밋한 뒤 다른 Hub가 이어받아 새로 만들었을 수 있다.
-      assertLease(this.ctx)
-      for (const kind of KINDS) {
+    for (const kind of KINDS) {
+      this.attempt(`폐기한 업무 토큰의 파일을 지우지 못했습니다: ${workId} ${kind}`, () => {
+        if (this.wanted(workId) !== 'none') return
+        // 커밋한 뒤 다른 Hub가 이어받아 새로 만들었을 수 있다.
+        assertLease(this.ctx)
         const file = this.file(workId, kind)
         for (const path of [file, `${file}.tmp`]) rmSync(path, { force: true })
-      }
-    } catch (error) {
-      if (this.ctx.db.open) (this.ctx.log ?? console.error)(`폐기한 업무 토큰의 파일을 지우지 못했습니다: ${workId}`, error)
+      })
     }
   }
 

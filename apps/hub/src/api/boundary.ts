@@ -77,7 +77,8 @@ export function clientIp(req: RequestHead): string {
   return isIP(last) ? last : peer
 }
 
-const pathOf = (url: string | undefined): string => (url ?? '').split('?', 1)[0]!
+/** 질의를 뺀 경로 */
+export const pathOf = (url: string | undefined): string => (url ?? '').split('?', 1)[0]!
 
 /** 업무 세션의 bridge나 hook이 부르는 경로면 그 토큰의 종류 */
 export function tokenKindOf(url: string | undefined): TokenKind | undefined {
