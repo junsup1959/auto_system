@@ -78,6 +78,12 @@ function exists(path: string): boolean {
   }
 }
 
+/** 둘 다 실제 경로여야 한다. path.relative는 Windows에서 대소문자를 구분하지 않는다. */
+export function contains(folder: string, path: string): boolean {
+  const rel = relative(folder, path)
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
 /** base 안의 절대 경로를 돌려준다. base 밖이거나 링크로 빠져나가면 오류다. */
 export function resolveInside(base: string, rel: string): string {
   const root = resolve(base)
@@ -89,8 +95,7 @@ export function resolveInside(base: string, rel: string): string {
   let found = full
   while (found !== root && !exists(found)) found = dirname(found)
   if (found !== root) {
-    const real = relative(realpathSync.native(root), realpathSync.native(found))
-    if (real === '..' || real.startsWith(`..${sep}`) || isAbsolute(real)) throw outside()
+    if (!contains(realpathSync.native(root), realpathSync.native(found))) throw outside()
   }
   return full
 }

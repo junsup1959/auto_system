@@ -94,6 +94,7 @@ test('틀린 코드, 취소, 짧거나 다른 비밀번호는 저장하지 않�
     [{ code: wrong }, /코드/],
     [{ passwords: [] }, /취소/],
     [{ passwords: ['short pass!', 'short pass!'] }, /12자/],
+    [{ passwords: ['x'.repeat(1025), 'x'.repeat(1025)] }, /1024자/],
     [{ passwords: [PASSWORD, `${PASSWORD}!`] }, /다릅니다/],
   ]
   for (const [script, message] of cases) {
@@ -118,18 +119,20 @@ test('있는 이름은 --reset 없이 바꾸지 않고, 비밀번호를 묻기 �
   expect(users()[0]!.password_hash).not.toBe(before[0]!.password_hash)
 })
 
-test('마지막 코드를 넣은 뒤 저장하기 전에 Ctrl+C를 누르면 저장하지 않는다', async () => {
+test('마지막 코드를 넣은 뒤 저장하기 전에 Ctrl+C를 누르면 저장하지 않는다', { timeout: 30_000 }, async () => {
+  // 전체 시험이 함께 돌면 기본값 1초를 넘길 수 있다.
+  const WAIT = { interval: 5, timeout: 20_000 }
   const tty = fakeTty()
   const done = runEnrolment(root, 'create', () => tty.terminal)
   const outcome = done.then(() => 'saved', (error: unknown) => error)
   const answer = async (prompt: string, text: string) => {
-    await vi.waitFor(() => expect(tty.shown).toContain(prompt), { interval: 5 })
+    await vi.waitFor(() => expect(tty.shown).toContain(prompt), WAIT)
     tty.input.write(text)
   }
   await answer('사용자 이름', 'me\r')
   await answer('비밀번호(', `${PASSWORD}\r`)
   await answer('한 번 더', `${PASSWORD}\r`)
-  await vi.waitFor(() => expect(tty.shown).toContain('6자리'), { interval: 5 })
+  await vi.waitFor(() => expect(tty.shown).toContain('6자리'), WAIT)
   // 코드를 넣고 곧바로 누른다. 해시를 만드는 동안이다.
   tty.input.write(`${rightCode(/키: ([A-Z2-7]+)/.exec(tty.shown)![1]!)}\r\x03`)
   expect(await outcome).toBeInstanceOf(Cancelled)

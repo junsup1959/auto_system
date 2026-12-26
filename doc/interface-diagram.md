@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: 로그인 모듈(`auth/`), 사용자 만들기 명령, `config.ts`를 더했다.
+변경 요약: HTTP 서버의 경계(`api/`), 설정 파일, 로그인 모듈(`auth/`), 사용자 만들기 명령, `config.ts`를 더했다.
 
 실행할 수 있는 것은 Runner 프로세스와 사용자 만들기 명령뿐이고 Hub 쪽은 아직 라이브러리다(시험용 Hub 프로세스는 아래 "실제 프로세스로 하는 시험"). 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -11,7 +11,7 @@
 
 ```mermaid
 flowchart TB
-  host["엔진을 띄우고 tick을 부르는 Hub 프로세스, API, 화면<br/>아직 없음"]:::missing
+  host["엔진과 서버를 띄우고 tick을 부르는 Hub 프로세스, 화면<br/>아직 없음"]:::missing
 
   subgraph protocol["packages/protocol (@hub/protocol)"]
     definition["definition.ts<br/>work.yaml 검증, showSource, publishSource"]
@@ -37,7 +37,8 @@ flowchart TB
     client["runner/client.ts<br/>RunnerClient"]
     createUser["auth/create-user.ts, enrol.ts<br/>PC에서 사용자 만들기"]
     auth["auth/auth.ts, password.ts, totp.ts<br/>로그인, 세션, 시도 제한"]
-    config["config.ts<br/>운영 폴더의 경로"]
+    config["config.ts<br/>설정, 운영 폴더의 경로"]
+    api["api/server.ts, boundary.ts<br/>Host, Origin, 로그인 확인, 오류 응답<br/>로그인, 상태 확인 주소"]
   end
 
   subgraph runnerPkg["apps/runner (@hub/runner): Runner 프로세스"]
@@ -53,6 +54,7 @@ flowchart TB
   jobFiles[("runner/jobs/작업<br/>job.json, output.log, result.json<br/>runner/runner.log")]
   tokenFile[("runner/token")]
 
+  settings[/"config/settings.yaml"/]
   sqlite[("SQLite 파일<br/>상태와 이벤트")]
   copies[("산출물 사본<br/>이름이 sha256")]
   versions[("업무 버전 폴더와 works/ git 저장소")]
@@ -67,10 +69,13 @@ flowchart TB
   fakeTransport["FakeTransport<br/>테스트용"]
 
   host -.-> works
-  host -.-> auth
+  host -.-> api
+  host -.-> auth & config
+  api --> auth & db & errors & works & handler
   createUser --> auth & config & db
   auth --> db & errors
-  config --> wire
+  config --> wire & definition & store & errors
+  config -- "읽기만" --> settings
   host -.-> engine
   engine --> prepare & job & agent & approval & action
   engine --> works & graphs & handler & transition & db & definition

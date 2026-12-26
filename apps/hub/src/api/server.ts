@@ -1,0 +1,197 @@
+// Hub의 HTTP 서버. 경로를 부르기 전의 검사와 오류의 답을 한곳에서 한다.
+import { randomUUID } from 'node:crypto'
+import { STATUS_CODES } from 'node:http'
+import type { Problem } from '@hub/protocol'
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
+import { z } from 'zod'
+import type { ArtifactStore } from '../artifacts/store.ts'
+import { type Auth, MAX_NAME, MAX_PASSWORD, type Session } from '../auth/auth.ts'
+import type { Settings } from '../config.ts'
+import { type Ctx, LeaseLostError } from '../db/lease.ts'
+import type { Engine } from '../engine/engine.ts'
+import { UnsupportedStep } from '../engine/steps/handler.ts'
+import { NotFound, Refused } from '../errors.ts'
+import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
+import { checkRequest, clientIp, sessionCookie } from './boundary.ts'
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    /** 로그인이 필요한 경로에는 항상 있다. */
+    session?: Session
+  }
+}
+
+/** 일을 시작할 수 없는 이유. 비어 있으면 준비된 것이다. path는 문제가 있는 곳(예: runner)이다. */
+export interface Ready {
+  problems: Problem[]
+}
+
+export interface ServerDeps {
+  ctx: Ctx
+  auth: Auth
+  works: Works
+  engine: Engine
+  artifacts: ArtifactStore
+  settings: Settings
+  /** 상태를 바꾼 뒤 부른다. 엔진이 바로 다음 일을 한다. */
+  kick(): void
+  ready(): Promise<Ready>
+  /** 기록을 JSON 한 줄씩 받는다. 없으면 남기지 않는다. */
+  log?: { write(line: string): void }
+}
+
+interface ErrorBody {
+  error: string
+  problems?: Problem[]
+}
+
+const BODY_LIMIT = 1024 * 1024
+/** 요청 하나를 다 받는 시간. Fastify의 기본값은 제한이 없는 것이다. */
+const REQUEST_TIMEOUT_MS = 60_000
+const MAX_PROBLEMS = 20
+const HEADERS = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' }
+
+/** 요청의 형식이 틀렸다. */
+class BadRequest extends Error {
+  readonly problems: Problem[]
+
+  constructor(problems: Problem[]) {
+    super('요청 형식이 맞지 않습니다')
+    this.problems = problems
+  }
+}
+
+/** 받은 값과 모르는 키의 이름은 답에 옮기지 않는다. 비밀번호를 잘못 넣은 것일 수 있다. */
+function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
+  const parsed = schema.safeParse(body, { error: z.locales.ko().localeError })
+  if (parsed.success) return parsed.data
+  throw new BadRequest(parsed.error.issues.slice(0, MAX_PROBLEMS).map((issue) => ({
+    path: issue.path.join('.'),
+    message: issue.code === 'unrecognized_keys' ? '모르는 키가 있습니다' : issue.message,
+  })))
+}
+
+/** 이모지도 한 글자로 센다. Auth가 세는 방법과 같다. */
+const chars = (max: number) => z.string().min(1).refine((s) => [...s].length <= max, `${max}자까지 쓸 수 있습니다`)
+const loginSchema = z.strictObject({
+  name: chars(MAX_NAME),
+  password: chars(MAX_PASSWORD),
+  code: z.string().regex(/^[0-9]{6}$/, '숫자 6자리여야 합니다'),
+})
+
+/** 사용자가 고치거나 기다릴 수 있는 오류의 답. 나머지는 undefined이고 내부 오류다. */
+function explain(error: unknown): { status: number; body: ErrorBody } | undefined {
+  if (error instanceof NotFound) return { status: 404, body: { error: error.message } }
+  // UnsupportedStep은 새 버전이 남긴 단계를 이 버전이 다룰 수 없는 것이라 지금 상태의 거절과 같다.
+  if (error instanceof Refused || error instanceof VersionConflict || error instanceof UnsupportedStep) {
+    return { status: 409, body: { error: error.message } }
+  }
+  if (error instanceof InvalidDefinition || error instanceof BadRequest) {
+    return { status: 400, body: { error: error.message, problems: error.problems } }
+  }
+  // Fastify가 본문을 읽다가 낸 오류. statusCode만 보면 다른 라이브러리의 오류도 요청의 잘못이 된다.
+  const { code, statusCode = 500 } = (error ?? {}) as { code?: unknown; statusCode?: number }
+  if (typeof code !== 'string' || !code.startsWith('FST_') || statusCode < 400 || statusCode >= 500) return undefined
+  if (statusCode === 413) return { status: 413, body: { error: '본문이 너무 큽니다' } }
+  if (statusCode === 415) return { status: 415, body: { error: '본문은 application/json이어야 합니다' } }
+  return { status: statusCode, body: { error: '요청을 읽을 수 없습니다' } }
+}
+
+function answerError(error: unknown, request: FastifyRequest, reply: FastifyReply): FastifyReply {
+  const known = explain(error)
+  if (known) return reply.code(known.status).send(known.body)
+  // 본문을 보내던 쪽이 끊었다. 받을 사람이 없고 Hub의 문제도 아니다.
+  if (request.raw.destroyed && request.raw.complete === false) return reply.code(400).send({ error: '요청이 끊겼습니다' })
+  request.log.error({ err: error }, '요청을 처리하지 못했습니다')
+  if (error instanceof LeaseLostError) return reply.code(503).send({ error: '다른 Hub가 일을 넘겨받았습니다. 잠시 뒤 다시 하세요' })
+  return reply.code(500).send({ error: `내부 오류입니다 (요청 번호 ${request.id})` })
+}
+
+/** stack만 남긴다. 오류에 붙은 값에는 요청의 내용이 있을 수 있다. */
+function errorText(error: unknown): string {
+  if (!(error instanceof Error)) return typeof error
+  const cause = error.cause === undefined ? '' : `\n원인: ${errorText(error.cause)}`
+  return `${error.stack ?? error.message}${cause}`
+}
+
+/** 표를 통과했으면 true. 아니면 거절을 보낸다. */
+function admit(request: FastifyRequest, reply: FastifyReply, deps: ServerDeps): boolean {
+  reply.headers(HEADERS)
+  const verdict = checkRequest(request.raw, deps)
+  if (verdict.ok) {
+    request.session = verdict.session
+    return true
+  }
+  reply.code(verdict.status).send({ error: verdict.error })
+  return false
+}
+
+/** 열지는 않는다. */
+export function buildServer(deps: ServerDeps): FastifyInstance {
+  const { auth, ctx } = deps
+  const app = Fastify({
+    bodyLimit: BODY_LIMIT,
+    requestTimeout: REQUEST_TIMEOUT_MS,
+    // Host가 없는 요청도 Node 대신 표가 거절해 답의 모양이 같다.
+    http: { requireHostHeader: false },
+    genReqId: () => randomUUID(),
+    logger: deps.log
+      ? {
+          stream: deps.log,
+          serializers: {
+            // 헤더, 쿠키, 질의는 남기지 않는다.
+            req: (request) => ({ method: request.method, path: (request.url ?? '').split('?', 1)[0] }),
+            res: (reply) => ({ statusCode: reply.statusCode }),
+            err: (error) => errorText(error) as never,
+          },
+        }
+      : false,
+    // 읽을 수 없는 주소는 hook과 setErrorHandler를 거치지 않으므로 여기서 같은 표를 본다.
+    frameworkErrors: (error, request, reply) => {
+      try {
+        if (admit(request, reply, deps)) answerError(error, request, reply)
+      } catch (failure) {
+        answerError(failure, request, reply)
+      }
+    },
+    // HTTP로 읽을 수 없는 요청. 오류에 받은 내용(rawPacket)이 붙어 있어 기록하지 않는다.
+    clientErrorHandler: (error, socket) => {
+      if (error.code === 'ECONNRESET' || !socket.writable) return void socket.destroy()
+      const status = error.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? 408 : error.code === 'HPE_HEADER_OVERFLOW' ? 431 : 400
+      const body = JSON.stringify({ error: '요청을 읽을 수 없습니다' } satisfies ErrorBody)
+      const headers = {
+        ...HEADERS, 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), connection: 'close',
+      }
+      const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}`)
+      socket.end([`HTTP/1.1 ${status} ${STATUS_CODES[status]}`, ...lines, '', body].join('\r\n'), () => socket.destroy())
+    },
+  })
+  // 다른 사이트의 양식은 text/plain으로 JSON 모양의 본문을 보낼 수 있다.
+  app.removeContentTypeParser('text/plain')
+  app.decorateRequest('session', undefined)
+
+  app.addHook('onRequest', async (request, reply) => {
+    if (!admit(request, reply, deps)) return reply
+  })
+  app.setErrorHandler(answerError)
+  app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: '없는 주소입니다' }))
+
+  app.get('/internal/health', async () => ({ ok: true }))
+  app.get('/internal/ready', async (_request, reply) => {
+    const { problems } = await deps.ready()
+    if (problems.length === 0) return { ok: true }
+    return reply.code(503).send({ error: 'Hub가 준비되지 않았습니다', problems })
+  })
+
+  app.post('/api/auth/login', async (request, reply) => {
+    const credentials = parseBody(loginSchema, request.body)
+    const result = await auth.login({ ...credentials, ip: clientIp(request.raw) })
+    if (result.ok) {
+      const maxAgeSec = Math.floor((result.expiresAt - ctx.clock.now()) / 1000)
+      return reply.header('set-cookie', sessionCookie(result.cookie, maxAgeSec)).code(204).send()
+    }
+    if (result.reason === 'invalid') return reply.code(401).send({ error: '이름, 비밀번호, 코드 중에 맞지 않는 것이 있습니다' })
+    return reply.header('retry-after', result.retryAfterSec ?? 1).code(429).send({ error: '로그인 시도가 많습니다. 잠시 뒤 다시 하세요' })
+  })
+  return app
+}

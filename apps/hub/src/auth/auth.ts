@@ -9,7 +9,9 @@ import { DUMMY_HASH, hashPassword, verifyPassword } from './password.ts'
 import { base32Decode, matchTotp } from './totp.ts'
 
 export const MIN_PASSWORD = 12
-const MAX_NAME = 100
+/** 로그인 요청이 받는 길이. 더 긴 것을 저장하면 로그인할 수 없다. */
+export const MAX_PASSWORD = 1024
+export const MAX_NAME = 100
 const SESSION_MS = 14 * 24 * 3600_000
 /** 실패를 세는 시간 */
 const WINDOW_MS = 15 * 60_000
@@ -58,7 +60,9 @@ function network(ip: string): string {
 }
 
 export function assertPassword(password: string): void {
-  if ([...password].length < MIN_PASSWORD) throw new Refused(`비밀번호는 ${MIN_PASSWORD}자 이상이어야 합니다`)
+  const { length } = [...password]
+  if (length < MIN_PASSWORD) throw new Refused(`비밀번호는 ${MIN_PASSWORD}자 이상이어야 합니다`)
+  if (length > MAX_PASSWORD) throw new Refused(`비밀번호는 ${MAX_PASSWORD}자 이하여야 합니다`)
 }
 
 export class Auth {

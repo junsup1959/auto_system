@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { join } from 'node:path'
 import type { WorkDefinition } from '@hub/protocol'
-import { resolveInside } from '../artifacts/store.ts'
+import { contains, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, writeTx } from '../db/lease.ts'
 import type { Deps, RunRow } from './steps/handler.ts'
@@ -105,12 +105,6 @@ async function copyTree({ from, dirs, files }: Tree, to: string, guard: Guard): 
 
 /** Windows와 Office가 스스로 만드는 파일. 이것만 있으면 자료가 없는 것이다. */
 const isSystemFile = (path: string): boolean => /^(desktop\.ini|thumbs\.db|~\$.*)$/i.test(path.split('/').at(-1)!)
-
-/** 둘 다 실제 경로여야 한다. path.relative는 Windows에서 대소문자를 구분하지 않는다. */
-function contains(folder: string, path: string): boolean {
-  const rel = relative(folder, path)
-  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
-}
 
 /** 작업 공간을 품은 입력은 복사가 자기 사본을 다시 복사해 끝나지 않는다. 자기 업무의 폴더도 입력으로 받지 않는다. */
 async function assertOutsideWorkspace(input: string, workspaceRoot: string, workDir: string): Promise<void> {

@@ -28,7 +28,7 @@ export function isInsidePath(p: string): boolean {
 
 const insidePath = text.refine(isInsidePath, '업무 폴더 안의 상대 경로만 쓸 수 있고, Windows에서 못 쓰는 이름과 문자는 뺍니다')
 // '/x'처럼 드라이브가 없는 경로는 현재 드라이브에 따라 달라지므로 받지 않는다.
-const absolutePath = z.string().regex(/^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/, '드라이브나 공유 이름이 있는 절대 경로를 적어야 합니다')
+export const absolutePath = z.string().regex(/^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])/, '드라이브나 공유 이름이 있는 절대 경로를 적어야 합니다')
 
 const retry = z.strictObject({ retryStep: name, max: z.int().positive().default(1) })
 const base = { id: name, needs: z.array(name).default([]) }
@@ -226,29 +226,46 @@ export const workDefinitionSchema = z
 
 export type WorkDefinition = z.infer<typeof workDefinitionSchema>
 
-export function parseDefinition(
-  yamlText: string,
-): { ok: true; value: WorkDefinition } | { ok: false; problems: Problem[] } {
-  // 경고를 stderr에 쓰지 않고 문제로 돌려준다.
+type Parsed<T> = { ok: true; value: T } | { ok: false; problems: Problem[] }
+
+/** YAML을 읽는다. 경고도 stderr에 쓰지 않고 문제로 돌려준다. */
+function readYaml(yamlText: string): Parsed<unknown> {
   const yamlProblem = (message: string): Problem => ({ path: '', message: `YAML 문법 오류: ${message}` })
-  let data: unknown
   try {
     const doc = YAML.parseDocument(yamlText, { logLevel: 'error' })
     const found = [...doc.errors, ...doc.warnings]
     if (found.length > 0) return { ok: false, problems: found.map((e) => yamlProblem(e.message)) }
-    data = doc.toJS()
+    return { ok: true, value: doc.toJS() }
   } catch (error) {
     return { ok: false, problems: [yamlProblem((error as Error).message)] }
   }
+}
 
-  const result = workDefinitionSchema.safeParse(data, { error: z.locales.ko().localeError })
-  const problems = result.success
-    ? []
-    : result.error.issues.flatMap((issue) =>
-        issue.code === 'unrecognized_keys'
-          ? issue.keys.map((key) => ({ path: [...issue.path, key].join('.'), message: '모르는 키입니다' }))
-          : [{ path: issue.path.join('.'), message: issue.message }],
-      )
+/** 규격과 다른 곳을 경로와 한국어 이유로 돌려준다. */
+function validate<T>(schema: z.ZodType<T>, data: unknown): Parsed<T> {
+  const result = schema.safeParse(data, { error: z.locales.ko().localeError })
+  if (result.success) return { ok: true, value: result.data }
+  const problems = result.error.issues.flatMap((issue) =>
+    issue.code === 'unrecognized_keys'
+      ? issue.keys.map((key) => ({ path: [...issue.path, key].join('.'), message: '모르는 키입니다' }))
+      : [{ path: issue.path.join('.'), message: issue.message }],
+  )
+  return { ok: false, problems }
+}
+
+/** YAML로 적은 설정을 규격대로 읽는다. 예외를 던지지 않는다. 빈 파일은 빈 설정이다. */
+export function parseYaml<T>(yamlText: string, schema: z.ZodType<T>): Parsed<T> {
+  const yaml = readYaml(yamlText)
+  return yaml.ok ? validate(schema, yaml.value ?? {}) : yaml
+}
+
+export function parseDefinition(yamlText: string): Parsed<WorkDefinition> {
+  const yaml = readYaml(yamlText)
+  if (!yaml.ok) return yaml
+  const data = yaml.value
+
+  const result = validate(workDefinitionSchema, data)
+  const problems = result.ok ? [] : result.problems
 
   // z.record는 __proto__ 키를 오류 없이 버린다.
   const targets = (data as { targets?: unknown } | null)?.targets
@@ -256,7 +273,7 @@ export function parseDefinition(
     problems.push({ path: 'targets.__proto__', message: '쓸 수 없는 대상 이름입니다' })
   }
 
-  return result.success && problems.length === 0 ? { ok: true, value: result.data } : { ok: false, problems }
+  return result.ok && problems.length === 0 ? result : { ok: false, problems }
 }
 
 /**

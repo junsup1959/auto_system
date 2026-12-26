@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: 로그인 함수 `Auth`와 사용자 만들기 명령, `hubPaths`, `releaseLease`를 더했다.
+변경 요약: HTTP 공통 규칙(Host, Origin, 로그인, 오류 응답)과 로그인, 내부 상태 확인 주소, 설정 파일 `settings.yaml`을 더했다. 로그인 함수 `Auth`와 사용자 만들기 명령, `hubPaths`, `releaseLease`도 이번 단계에서 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. HTTP 서버를 만드는 `buildServer`는 있지만 이를 여는 프로세스는 없고, 주소는 로그인과 상태 확인뿐이다. 나머지 API, WebSocket, bridge 도구, hook은 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -78,6 +78,67 @@
 ### 아직 실행할 수 없는 기능 (`activationProblems`)
 
 `manual` 이외의 트리거, `workspace`, `collab` 단계, `command`를 쓰는 `check` 단계, `by: mergePolicy` 승인, `file.publish` 이외의 `action`, 같은 산출물을 보여 준 선행 승인이 없는 `file.publish`(`steps.N.artifact`)
+
+### YAML 설정 읽기 (`parseYaml`)
+
+`parseYaml(yamlText, schema)`는 `parseDefinition`과 같은 모양으로 돌려준다. YAML 오류와 경고, 모르는 키, 틀린 값이 모두 `problems`에 들어가고 예외를 던지지 않는다. 빈 파일은 빈 설정(`{}`)이다.
+
+## HTTP 공통 규칙
+
+원본은 `apps/hub/src/api/boundary.ts`(받을지 정하는 표)와 `server.ts`(`buildServer`)다. `buildServer(deps)`는 Fastify 서버를 만들기만 하고 열지 않는다.
+
+### 받는 요청
+
+본문을 읽기 전에 Host, Origin, 로그인의 순서로 확인하고, 처음 틀린 것으로 거절한다.
+
+| 경로 | Host | Origin | 로그인 |
+|---|---|---|---|
+| `POST /api/auth/login` | 웹 주소 | 필수 | 없음 |
+| 그 밖의 `/api`, `/api/*`, `/ws` | 웹 주소 | `GET`, `HEAD`가 아닌 요청과 `/ws`는 필수. 읽기는 있으면 확인 | 필수 |
+| `/internal/*` | `127.0.0.1:<요청이 들어온 포트>` | 있으면 거절 | 없음 |
+| 나머지 | | | 모두 404 |
+
+- 웹 주소는 설정의 `web.origins`다. Origin은 그 값과 글자 그대로 같아야 하고, Host는 그 값의 이름과 포트여야 한다(대소문자는 구분하지 않는다).
+- Host나 Origin이 두 번 오면 거절한다. 읽기에서도 `Origin: null`은 거절한다.
+- 경로는 적힌 글자 그대로 본다. `/%61pi/me`, `//api/me`, `/API/me`, 주소 전체를 적은 요청은 "나머지"다. 표에 없는 경로는 코드에 등록돼 있어도 404다.
+- 로그인하지 않으면 있는 `/api/` 경로와 없는 경로, 읽을 수 없는 경로(`/api/%zz`)의 답이 모두 같다(401).
+- `/ws`는 아직 없다. 로그인하지 않은 요청은 위 표로 거절하고, 로그인했으면 404다.
+
+| 함수 | 결과 |
+|---|---|
+| `checkRequest(req, { settings, auth })` | `{ ok: true, session? }` 또는 `{ ok: false, status: 401 \| 403 \| 404, error }`. `req`는 `http.IncomingMessage`에서 `method`, `url`, `rawHeaders`, `socket`만 쓴다 |
+| `hostAllowed(req, hosts)`, `originAllowed(req, origins, required)`, `sessionOf(req, auth)` | 위 검사를 하나씩 한다 |
+| `clientIp(req)` | 연결한 쪽이 `127.0.0.1`이면 `X-Forwarded-For`의 마지막 값(IP일 때만), 아니면 연결한 쪽의 주소. 로그인 시도 제한이 쓴다 |
+| `sessionCookie(value, maxAgeSec)` | `Set-Cookie`의 값 |
+
+### 본문과 응답
+
+- 본문은 `application/json`만, 1 MiB까지 받는다. 모르는 키가 있으면 거절한다.
+- 모든 응답에 `X-Content-Type-Options: nosniff`와 `Cache-Control: no-store`가 있다. 예외는 서버를 닫는 동안 이미 열려 있던 연결로 온 요청에 Fastify가 보내는 503이다.
+- 오류의 본문은 `{ "error": "<이유>", "problems"?: [{ "path", "message" }] }`다. 받은 값과 모르는 키의 이름은 옮기지 않는다.
+
+| 상태 | 뜻 |
+|---|---|
+| 400 | JSON이 아니거나 형식이 틀림, 업무 정의가 틀림(`InvalidDefinition`). 틀린 곳은 `problems` |
+| 401 | 로그인하지 않았거나 기한이 지남, 로그인 정보가 틀림 |
+| 403 | 받지 않는 Host나 Origin |
+| 404 | 없는 주소나 대상(`NotFound`) |
+| 408, 431 | 요청을 60초 안에 다 보내지 않음, 헤더가 너무 큼 |
+| 409 | 지금 할 수 없음(`Refused`), 다른 곳에서 먼저 저장함(`VersionConflict`), 이 버전이 다룰 수 없는 단계(`UnsupportedStep`). 이유를 그대로 보여 준다 |
+| 413, 415 | 본문이 1 MiB를 넘음, `application/json`이 아님 |
+| 429 | 로그인 시도가 많음. `Retry-After`(초) |
+| 500 | 내부 오류. 요청 번호만 알려 주고 자세한 내용은 로그에 그 번호(`reqId`)와 함께 남긴다 |
+| 503 | lease를 잃음(`LeaseLostError`), 준비되지 않음(`/internal/ready`) |
+
+로그는 `deps.log`로 받은 곳에 JSON 한 줄씩 쓰고, 주지 않으면 남기지 않는다. 요청마다 요청 번호, 방식, 질의를 뺀 경로, 상태 코드, 걸린 시간을 남기고, 헤더, 쿠키, 본문, 질의는 남기지 않는다. 오류는 `stack`과 원인의 `stack`만 남긴다.
+
+### 주소
+
+| 요청 | 본문 | 성공 | 거절 |
+|---|---|---|---|
+| `POST /api/auth/login` | `{ name(1~100자), password(1~1024자), code(숫자 6자리) }` | 204와 `Set-Cookie: __Host-hub=<값>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<남은 초>` | 형식이 틀리면 400(시도로 세지 않음), 정보가 틀리면 401, 막혔으면 429 |
+| `GET /internal/health` | | 200 `{ "ok": true }`. 프로세스가 요청에 답할 수 있다는 뜻이다 | |
+| `GET /internal/ready` | | 200 `{ "ok": true }` | `deps.ready()`가 문제를 알리면 503과 `problems`(`path`는 `runner` 같은 문제의 위치) |
 
 ## 내부 인터페이스 (`@hub/protocol`)
 
@@ -254,9 +315,11 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 `transition`은 `<kind>.status` 이벤트(`payload`: `{ id, from, to, reason, data }`)를 남긴다.
 
-### 운영 폴더의 경로 (`config.ts`)
+### 설정과 운영 폴더의 경로 (`config.ts`)
 
-`hubPaths(root)`는 `{ db, artifacts, versions, works, workspaces, dataDir, jobs }`를 절대 경로로 돌려준다. `dataDir`은 `<root>/data`, `db`는 `data/hub.db`, `artifacts`와 `versions`는 `data/` 아래, `works`는 `<root>/works`, `jobs`는 `dataDir`에서 `@hub/protocol`의 `jobDir`로 만든 `data/runner/jobs`다. `workspaces`는 작업 공간을 운영 폴더 밖에 두어야 하므로 `<root>-workspaces`다. 설정 파일로 바꾸는 기능은 아직 없다.
+`loadSettings(root)`는 `<root>/config/settings.yaml`을 읽는다. 적지 않은 키는 기본값이다. 파일이 없거나, 모르는 키나 틀린 값이 있으면 파일과 키, 이유를 모두 적은 `Refused`를 던진다. 저장소의 `config/settings.yaml`은 기본값과 설명을 적은 예시이며 운영 폴더로 복사해 쓴다. 키와 근거는 아래 "설정과 스크립트의 근거"에 있다.
+
+`hubPaths(root)`는 `{ db, artifacts, versions, works, dataDir, jobs }`를 절대 경로로 돌려준다. `dataDir`은 `<root>/data`, `db`는 `data/hub.db`, `artifacts`와 `versions`는 `data/` 아래, `works`는 `<root>/works`, `jobs`는 `dataDir`에서 `@hub/protocol`의 `jobDir`로 만든 `data/runner/jobs`다. 이 경로들은 설정으로 바꿀 수 없다. 작업 공간은 운영 폴더 밖이라 여기에 없고 설정의 `workspaceRoot`다.
 
 ### 로그인 (`auth/`)
 
@@ -448,7 +511,32 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | Hub와 Runner를 `child.kill('SIGKILL')`로 끝냄 | 정리할 틈 없이 죽은 것을 흉내 낸다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#subprocesskillsignal | Windows에는 POSIX 신호가 없어 `SIGKILL`, `SIGTERM` 등은 프로세스를 강제로 바로 끝낸다. |
 | 자식의 `stdio`에 `ipc`를 넣고, 시험용 Hub는 `disconnect`에서 끝남 | 시험이 실행과 승인을 요청한다. 시험이 먼저 죽어도 Hub가 남지 않는다. Runner는 이 연결을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#optionsstdio | `ipc`는 부모와 자식이 메시지를 주고받는 통로를 만들고, 자식이 Node.js면 `process.send()`와 `message`, `disconnect` 이벤트를 쓸 수 있다. |
 
-아래는 `limits`의 기본값이다(`apps/hub/src/engine/engine.ts`). `Engine`에 `limits`를 넘기면 바뀐다. PC 설정은 바꾸지 않는다.
+아래는 `<운영 폴더>/config/settings.yaml`의 설정이다(`apps/hub/src/config.ts`). Hub는 읽기만 하고 파일, 레지스트리, 권한을 바꾸지 않는다. 되돌리려면 그 키를 지워 기본값으로 둔다. `limits`는 그 아래 표에 있다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `hub.port: 47801` (자체 결정) | Caddy가 연결할 포트다. 0단계에서 쓴 47800과 겹치지 않게 골랐다. 0이면 빈 포트를 쓰며 시험용이다. 부작용은 다른 프로그램이 이 포트를 쓰면 바꿔야 하는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `web.origins: [http://localhost:47801]` | 이 주소로 연 화면의 요청만 받는다. 브라우저가 보내는 모양과 글자 그대로 비교하므로 소문자로 적고 끝의 `/`, 경로, 기본 포트를 빼야 하며, 다르면 거절한다. 공인 IP나 포트가 바뀌면 고쳐야 하고, 안 고치면 모든 요청이 403이다 | https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Origin | `Origin`은 방식, 이름, 포트만 담고 경로는 없다. 브라우저는 같은 출처의 `GET`, `HEAD`에는 보내지 않고 `POST`, `PUT`, `PATCH`, `DELETE`에는 보낸다. 격리된 화면 등에서는 `null`이다. |
+| `workspaceRoot: C:/work/hub-workspaces` (자체 결정, ARCHITECTURE.md 8장) | 업무의 작업 공간이다. 드라이브나 공유 이름이 있는 절대 경로여야 한다. 링크를 푼 경로가 운영 폴더의 안이거나 운영 폴더를 품으면 거절한다. 안이면 업무가 운영 파일을 건드릴 수 있고, 품으면 운영 폴더와 이름이 같은 업무를 지울 때 함께 지워진다. 부작용은 바꿔도 이전 폴더의 파일을 옮겨 주지 않는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다. `apps/hub/test/config.test.ts`가 검사한다 |
+| 파일이 없거나 모르는 키가 있으면 거절 (자체 결정) | 운영 폴더나 키를 잘못 적었는데 기본값으로 뜨면 정상으로 보인다. 부작용은 처음에 파일을 복사해야 하는 것이다 | 공식 문서에 없음 | 자체 결정한 동작이다 |
+
+아래는 HTTP 서버의 설정이다(`apps/hub/src/api/server.ts`, `boundary.ts`). 이 프로세스에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 지운다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `apps/hub`의 의존성 `fastify: 5.12.10`(버전 고정) | 경계의 동작이 버전에 따라 달라지지 않게 한다. 부작용은 보안 수정도 직접 올려야 하는 것이다. 되돌리려면 지우고 `pnpm install` | https://pnpm.io/cli/add | `--save-exact`는 범위 대신 정확한 버전을 적는다. |
+| `removeContentTypeParser('text/plain')` | 다른 사이트의 양식은 `text/plain`으로 JSON 모양의 본문을 보낼 수 있다. 없애면 415로 거절한다 | https://fastify.dev/docs/latest/Reference/ContentTypeParser/ | 기본으로 `application/json`과 `text/plain`을 읽고, 해석기가 없는 종류는 `FST_ERR_CTP_INVALID_MEDIA_TYPE` 오류다. 기본 해석기는 지울 수 있다. |
+| `bodyLimit: 1048576`(1 MiB) | 큰 본문이 메모리를 채우지 않게 한다. Fastify의 기본값과 같지만 기준을 적어 둔다. 부작용은 업무 정의와 파일을 합쳐 1 MiB를 넘게 보낼 수 없는 것이다 | https://fastify.dev/docs/latest/Reference/Server/#bodylimit | 받을 본문의 최대 크기이며 기본값은 1 MiB다. 넘으면 `FST_ERR_CTP_BODY_TOO_LARGE`다. |
+| `requestTimeout: 60000` (값은 자체 결정) | 끝나지 않는 요청이 연결을 붙잡지 않게 한다. Fastify의 기본값은 제한이 없는 것이다. 부작용은 60초 안에 다 보내지 못하는 느린 요청이 끊기는 것이다 | https://fastify.dev/docs/latest/Reference/Server/#requesttimeout | 요청 전체를 받는 시간이고 기본값 0은 제한 없음이다. 앞에 프록시가 없으면 0이 아닌 값을 권한다. |
+| `http.requireHostHeader: false` | Host가 없는 요청도 표가 403으로 거절해 답의 모양과 헤더가 같다. 켜 두면 Node가 본문 없는 400을 보낸다. 받아들이는 요청이 늘지는 않는다 | https://nodejs.org/docs/latest-v24.x/api/http.html#httpcreateserveroptions-requestlistener | 기본값 `true`는 Host가 없는 HTTP/1.1 요청에 400으로 답하게 한다. |
+| Host와 Origin을 `rawHeaders`에서 셈 | 두 번 온 Host를 알아낸다. 앞의 프로그램과 Hub가 서로 다른 값을 보면 검사를 피할 수 있다 | https://nodejs.org/docs/latest-v24.x/api/http.html#messageheaders , https://nodejs.org/docs/latest-v24.x/api/http.html#messagerawheaders | `headers`에서는 두 번째 `host`를 버리고, `rawHeaders`에는 받은 그대로 합치지 않고 남긴다. |
+| `frameworkErrors`와 `clientErrorHandler` | 읽을 수 없는 주소와 HTTP도 같은 표를 거치고 같은 모양으로 답한다. 없으면 Fastify가 받은 주소를 답에 옮긴다. HTTP 오류에는 받은 내용이 붙어 있어 기록하지 않는다 | https://fastify.dev/docs/latest/Reference/Server/#frameworkerrors , https://nodejs.org/docs/latest-v24.x/api/http.html#event-clienterror | 라우터의 오류를 처리하는 함수를 바꿀 수 있다. `clientError`의 오류 객체에는 받은 요청이 `rawPacket`으로 들어 있다. |
+| 로그의 `req`, `res`, `err` 직렬화를 바꿈 | 기본값은 질의가 든 주소를 남긴다. 오류에 붙은 값에도 요청의 내용이 있을 수 있어 `stack`만 남긴다. 부작용은 로그만으로 보낸 내용을 알 수 없는 것이다 | https://fastify.dev/docs/latest/Reference/Logging/ | 기록은 기본으로 꺼져 있다. `serializers`로 남길 내용을 바꿀 수 있고, 헤더를 남기면 인증 정보가 드러날 수 있다고 경고한다. |
+| `X-Forwarded-For`는 `127.0.0.1`에서 온 것의 마지막 값만 쓰고 Fastify의 `trustProxy`는 켜지 않음 | 로그인 시도를 실제 IP로 센다. Caddy를 거치지 않은 요청이 IP를 꾸며 제한을 피하지 못한다. 부작용은 이 PC의 프로그램은 꾸밀 수 있는 것이다 | https://caddyserver.com/docs/caddyfile/directives/reverse_proxy | 기본으로 클라이언트가 보낸 `X-Forwarded-For`는 무시하고 새로 적으며, HTTP로 넘길 때 `Host`는 그대로 넘긴다. |
+| 쿠키 `__Host-hub`의 `HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age` | 스크립트가 읽지 못하고, 다른 사이트의 요청에 붙지 않고, 다른 주소가 덮어쓰지 못한다. `Max-Age`는 휴대폰의 시계가 틀려도 맞다. 부작용은 HTTPS가 아니면 `localhost`에서만 로그인되는 것이다 | https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie | `__Host-`로 시작하면 `Secure`, `Path=/`가 있고 `Domain`이 없어야 받는다. `localhost`는 HTTPS 조건에서 빠진다. `Max-Age`는 만료까지의 초다. |
+| `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` | 응답을 다른 종류로 해석해 실행하거나, 로그인해야 볼 수 있는 내용을 기기에 남기지 않게 한다. 부작용은 같은 내용도 매번 다시 받는 것이다 | https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Content-Type-Options , https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control | `nosniff`는 브라우저가 내용을 보고 종류를 짐작하지 않게 한다. `no-store`는 어떤 캐시에도 저장하지 않게 한다. |
+
+아래는 `limits`의 기본값이다(`apps/hub/src/config.ts`, `engine/engine.ts`). 설정 파일의 `limits`로 바꾸고, `Engine`에는 `limits`로 넘긴다. PC 설정은 바꾸지 않는다.
 
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|
