@@ -16,22 +16,22 @@
 | 쓰기 `writeTx` | `BEGIN IMMEDIATE`로 시작해 holder와 번호를 확인한 뒤 함수를 실행한다. 다르면 함수를 부르지 않고 `LeaseLostError` |
 
 - 만료는 **다른 Hub가 가져갈 수 있는 시점**일 뿐이다. 만료됐어도 가져간 Hub가 없으면 계속 쓰고 갱신할 수 있다. 절전에서 깨어난 Hub가 멈추지 않게 하기 위해서다.
-- 마이그레이션, 얻기, 갱신 말고는 모든 쓰기가 `writeTx`를 거쳐야 한다.
+- 마이그레이션, 얻기, 갱신, 만료(`releaseLease`) 말고는 모든 쓰기가 `writeTx`를 거쳐야 한다.
 - `ctx.onCommit`이 있으면 `writeTx`가 커밋한 뒤에 부른다. 되돌린 트랜잭션에서는 부르지 않는다. 이 함수가 던져도 커밋한 쓰기의 결과는 그대로 돌려주고, 오류는 `console.error`로 남긴다. 이벤트로 남기지 않는 것은 그 쓰기가 `onCommit`을 다시 부르기 때문이다.
 - `writeTx`에 넘기는 함수는 동기 함수다. async 함수는 부르기 전에 거부한다(첫 `await` 뒤의 쓰기는 lease 확인 없이 커밋되기 때문이다). async가 아닌데 promise를 돌려주는 함수는 실행한 뒤 오류를 던지고 되돌린다. 두 경우 모두 타입 검사에서도 거부한다.
 - `acquireLease`, `renewLease`, `writeTx`는 이미 열린 트랜잭션 안에서 부르면 오류다. `writeTx`는 겹쳐 쓸 수 없다.
-- 사용자 만들기 명령(`auth/create-user.ts`)은 DB를 연 뒤 lease를 10초로 얻고 3초마다 갱신하며, 어떻게 끝나든 `releaseLease`로 바로 만료시킨다. 다른 holder의 lease가 유효하면 묻기 전에 거절한다.
+- 사용자 만들기 명령(`auth/create-user.ts`)은 DB를 연 뒤 만료 전인 lease가 있으면(`leaseHeld`) 마이그레이션도 하지 않고 거절한다. 없으면 마이그레이션한 뒤 lease를 10초로 얻고 3초마다 갱신하며, 어떻게 끝나든 `releaseLease`로 바로 만료시킨다. 묻기 전에 확인한다.
 - Hub가 lease를 언제 얻고 얼마마다 갱신할지(`ttlMs`)를 정하는 코드는 아직 없다.
 
 ## 로그인 확인 순서
 
 원본은 `apps/hub/src/auth/auth.ts`다.
 
-1. IP와 이름의 실패 횟수, 대기 중인 시도 수를 본다. 넘었으면 계산 없이 `limited`다.
+1. IP(IPv6는 /64)와 이름의 실패 횟수, 대기 중인 시도 수를 본다. 넘었으면 계산 없이 `limited`이고, 15분에 한 번 `auth.login_limited`를 남긴다.
 2. 두 횟수를 먼저 올리고 차례를 기다린다. Argon2 계산은 한 번에 하나다.
 3. 이름으로 사용자를 찾아, 없으면 고정한 가짜 해시로 계산한다.
 4. `writeTx` 안에서 사용자를 다시 읽고 코드를 확인한다. 맞으면 쓴 칸(`totp_last_step`), 세션, `auth.logged_in`을 함께 저장한다. 틀리면 `auth.login_failed`를 남긴다.
-5. 성공하면 올렸던 횟수를 되돌린다.
+5. 성공하면 그 IP의 횟수는 지우고, 이름의 횟수에서는 이 시도가 올린 것만 뺀다.
 
 ## 상태 전이
 

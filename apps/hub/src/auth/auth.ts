@@ -1,5 +1,7 @@
 // 사용자, 로그인, 세션, 시도 제한. 비밀번호, 코드, 쿠키 원문은 저장하지 않고 이벤트에도 남기지 않는다.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { isIPv6 } from 'node:net'
+import { setImmediate } from 'node:timers/promises'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, writeTx } from '../db/lease.ts'
 import { NotFound, Refused } from '../errors.ts'
@@ -36,6 +38,25 @@ interface UserRow {
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex')
 
+/**
+ * 시도를 세는 단위. IPv6는 한 기기가 /64 안의 주소를 마음대로 바꿀 수 있어 앞 64비트로 센다.
+ * IPv4를 담은 주소(::ffff:a.b.c.d)는 그 IPv4다. 읽을 수 없는 글자는 그대로 쓴다.
+ */
+function network(ip: string): string {
+  const [address] = ip.split('%') as [string]
+  if (!isIPv6(address)) return ip
+  // 끝의 점 표기를 두 묶음으로 바꾼다.
+  const hex = address.replace(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/, (_, a, b, c, d) =>
+    `${((+a << 8) | +b).toString(16)}:${((+c << 8) | +d).toString(16)}`)
+  const [head, tail] = hex.split('::').map((part) => (part ? part.split(':').map((group) => parseInt(group, 16)) : []))
+  const groups = tail ? [...head!, ...Array<number>(8 - head!.length - tail.length).fill(0), ...tail] : head!
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) {
+    const [high, low] = groups.slice(6) as [number, number]
+    return [high >> 8, high & 0xff, low >> 8, low & 0xff].join('.')
+  }
+  return `${groups.slice(0, 4).map((g) => g.toString(16)).join(':')}::/64`
+}
+
 export function assertPassword(password: string): void {
   if ([...password].length < MIN_PASSWORD) throw new Refused(`비밀번호는 ${MIN_PASSWORD}자 이상이어야 합니다`)
 }
@@ -65,21 +86,21 @@ export class Auth {
     if (mode === 'reset' && !exists) throw new NotFound(`없는 사용자입니다: ${name}`)
   }
 
-  /** secret은 newEnrolment가 만든 값이다. 인증 앱의 코드 하나가 맞아야 저장한다. */
-  createUser(name: string, password: string, secret: string, code: string): Promise<void> {
-    return this.save('create', name, password, secret, code)
+  /** secret은 newEnrolment가 만든 값이다. 인증 앱의 코드 하나가 맞아야 저장한다. signal이 취소되면 저장하지 않는다. */
+  createUser(name: string, password: string, secret: string, code: string, signal?: AbortSignal): Promise<void> {
+    return this.save('create', name, password, secret, code, signal)
   }
 
   /** 모든 로그인을 끊는다. */
-  resetUser(name: string, password: string, secret: string, code: string): Promise<void> {
-    return this.save('reset', name, password, secret, code)
+  resetUser(name: string, password: string, secret: string, code: string, signal?: AbortSignal): Promise<void> {
+    return this.save('reset', name, password, secret, code, signal)
   }
 
   async login(a: { name: string; password: string; code: string; ip: string }): Promise<LoginResult> {
     const now = this.ctx.clock.now()
-    const ipKey = `ip ${a.ip}`
-    // 더 긴 이름은 사용자일 수 없으므로 잘라 세도 된다.
-    const nameKey = `name ${a.name.slice(0, MAX_NAME + 1)}`
+    const ipKey = `ip ${network(a.ip)}`
+    // 더 긴 이름은 사용자일 수 없으므로 잘라 세도 된다. checkName처럼 코드 포인트로 센다.
+    const nameKey = `name ${[...a.name].slice(0, MAX_NAME + 1).join('')}`
     const waits = [this.retryAfter(ipKey, IP_LIMIT, now), this.retryAfter(nameKey, ACCOUNT_LIMIT, now)]
     const wait = Math.max(...waits.map((w) => w ?? 0))
     if (wait > 0 || this.pending >= QUEUE_LIMIT) {
@@ -137,13 +158,18 @@ export class Auth {
       .get(name) as UserRow | undefined
   }
 
-  private async save(mode: 'create' | 'reset', name: string, password: string, secret: string, code: string): Promise<void> {
+  private async save(
+    mode: 'create' | 'reset', name: string, password: string, secret: string, code: string, signal?: AbortSignal,
+  ): Promise<void> {
     const { ctx } = this
     this.checkName(name, mode)
     assertPassword(password)
     const step = matchTotp(base32Decode(secret), code, ctx.clock.now(), 0)
     if (step === undefined) throw new Refused('인증 앱의 코드가 맞지 않아 저장하지 않았습니다. 휴대폰과 PC의 시각을 확인하고 다시 하세요')
     const hash = await hashPassword(password)
+    // 해시를 만드는 동안 누른 Ctrl+C가 아직 읽히지 않았을 수 있다. 입력을 한 번 처리하고 확인한다.
+    await setImmediate()
+    signal?.throwIfAborted()
     writeTx(ctx, () => {
       const now = ctx.clock.now()
       // 해시를 만드는 동안 달라졌을 수 있다.
@@ -175,7 +201,7 @@ export class Auth {
         ? matchTotp(base32Decode(current.totp_secret), a.code, now, current.totp_last_step)
         : undefined
       if (step === undefined) {
-        this.noteFailure(a, ctx.clock.now())
+        this.note('auth.login_failed', a, ctx.clock.now())
         return { ok: false, reason: 'invalid' }
       }
       const createdAt = ctx.clock.now()
@@ -191,14 +217,16 @@ export class Auth {
     })
   }
 
-  private noteFailure(a: { name: string; ip: string }, now: number): void {
-    appendEvent(this.ctx.db, { type: 'auth.login_failed', payload: { ip: a.ip, name: a.name.slice(0, MAX_NAME) } }, now)
+  /** 이름은 있는 사용자일 때만 남긴다. 이름 칸에 잘못 넣은 비밀번호가 지울 수 없는 기록에 들어가면 안 된다. */
+  private note(type: 'auth.login_failed' | 'auth.login_limited', a: { name: string; ip: string }, now: number): void {
+    const name = this.findUser(a.name) ? a.name : undefined
+    appendEvent(this.ctx.db, { type, payload: { ip: a.ip, name } }, now)
   }
 
   /** 막힌 시도는 누가 얼마나 보내든 15분에 한 번만 남긴다. 이벤트는 지울 수 없다. */
   private noteBlocked(a: { name: string; ip: string }, now: number): void {
     if (now - this.blockedLoggedAt < WINDOW_MS) return
-    writeTx(this.ctx, () => this.noteFailure(a, now))
+    writeTx(this.ctx, () => this.note('auth.login_limited', a, now))
     this.blockedLoggedAt = now
   }
 

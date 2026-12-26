@@ -31,6 +31,12 @@ function immediate<T>(db: Db, fn: () => T): T {
   return db.transaction(fn).immediate()
 }
 
+/** 만료 전인 lease가 있는지. 마이그레이션 전의 DB에서도 읽기만 한다. */
+export function leaseHeld(db: Db, now: number): boolean {
+  const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'leases'").get()
+  return !!table && !!db.prepare('SELECT 1 FROM leases WHERE name = ? AND expires_at > ?').get(NAME, now)
+}
+
 /** 다른 holder의 lease가 만료 전이면 null. 얻을 때마다 번호가 오른다. */
 export function acquireLease(db: Db, holder: string, ttlMs: number, now: number): Lease | null {
   return immediate(db, () => {

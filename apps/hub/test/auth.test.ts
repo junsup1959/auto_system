@@ -200,14 +200,19 @@ describe('로그인과 세션', () => {
       expect(await login(over)).toEqual({ ok: false, reason: 'invalid' })
       expect(argon.calls).toBe(1)
     }
-    await login({ name: 'n'.repeat(500), ip: '10.0.0.9' })
     expect(events('auth.login_failed')).toEqual([
-      { ip: '10.0.0.1', name: 'nobody' },
+      { ip: '10.0.0.1' },
       { ip: '10.0.0.1', name: 'me' },
       { ip: '10.0.0.1', name: 'me' },
-      { ip: '10.0.0.9', name: 'n'.repeat(100) },
     ])
     expect(count('auth_sessions')).toBe(0)
+  })
+
+  test('이름 칸에 잘못 넣은 비밀번호는 이벤트에 남지 않는다', async () => {
+    for (let i = 0; i < 6; i++) await login({ name: PASSWORD, password: 'me' })
+    expect(events('auth.login_failed')).toHaveLength(5)
+    expect(events('auth.login_limited')).toEqual([{ ip: '10.0.0.1' }])
+    expect(JSON.stringify(db.prepare('SELECT * FROM events').all())).not.toContain(PASSWORD)
   })
 })
 
@@ -250,30 +255,78 @@ describe('시도 제한', () => {
     expect(await failed({ name: 'nobody', ip: '10.2.0.1' })).toMatchObject({ reason: 'limited' })
   })
 
-  test('막힌 시도의 이벤트는 15분에 한 번만 남긴다', async () => {
+  test('막힌 시도는 실패와 다른 이벤트로 15분에 한 번만 남긴다', async () => {
     for (let i = 0; i < 5; i++) await failed()
     for (let i = 0; i < 10; i++) await failed()
-    expect(events('auth.login_failed')).toHaveLength(6)
+    expect(events('auth.login_failed')).toHaveLength(5)
+    expect(events('auth.login_limited')).toEqual([{ ip: '10.0.0.1', name: 'me' }])
     clock.advance(WINDOW - 1)
-    await failed({ ip: '10.0.0.3' })
-    for (let i = 0; i < 5; i++) await failed({ ip: '10.0.0.3' })
-    expect(events('auth.login_failed')).toHaveLength(11)
+    for (let i = 0; i < 6; i++) await failed({ ip: '10.0.0.3' })
+    expect(events('auth.login_limited')).toHaveLength(1)
     clock.advance(1)
-    for (let i = 0; i < 2; i++) await failed({ ip: '10.0.0.3' })
-    expect(events('auth.login_failed')).toHaveLength(12)
+    await failed({ ip: '10.0.0.3' })
+    expect(events('auth.login_limited')).toHaveLength(2)
+    expect(events('auth.login_failed')).toHaveLength(10)
   })
 
+  /** 5번 틀린 뒤의 다음 시도 */
+  const sixth = async (ips: string[]) => {
+    for (const ip of ips.slice(0, 5)) expect(await failed({ ip })).toEqual({ ok: false, reason: 'invalid' })
+    return failed({ ip: ips[5]! })
+  }
+
+  test('IPv6는 /64 안에서 주소를 바꿔도 같은 곳으로 세고, 이벤트에는 전체 주소를 남긴다', async () => {
+    const ips = [
+      '2001:db8:1:2::1', '2001:DB8:1:2::2', '2001:0db8:0001:0002:0000:0000:0000:0003',
+      '2001:db8:1:2:ffff:ffff:ffff:ffff', '2001:db8:1:2::5%eth0', '2001:db8:1:2:a:0:1.2.3.4',
+    ]
+    expect(await sixth(ips)).toMatchObject({ reason: 'limited' })
+    expect(events('auth.login_failed').map((e) => e.ip)).toEqual(ips.slice(0, 5))
+    expect(events('auth.login_limited').map((e) => e.ip)).toEqual([ips[5]])
+    // 다른 /64
+    expect(await failed({ ip: '2001:db8:1:3::1' })).toEqual({ ok: false, reason: 'invalid' })
+    expect(await failed({ ip: '2001:db8::1' })).toEqual({ ok: false, reason: 'invalid' })
+  })
+
+  test('::는 어디에 있어도 같은 /64다', async () => {
+    expect(await sixth(['2001:db8::1', '2001:db8:0:0::2', '2001:db8::0:0:3', '2001:0DB8:0:0:1::', '2001:db8::', '2001:db8:0:0:9:9:9:9']))
+      .toMatchObject({ reason: 'limited' })
+  })
+
+  test('IPv4를 담은 IPv6 주소는 그 IPv4로 센다', async () => {
+    expect(await sixth(['192.0.2.7', '::ffff:192.0.2.7', '::FFFF:c000:207', '0:0:0:0:0:ffff:192.0.2.7', '::ffff:c000:0207', '192.0.2.7']))
+      .toMatchObject({ reason: 'limited' })
+    // 다른 IPv4가 한 /64로 묶이지 않는다.
+    expect(await failed({ ip: '::ffff:192.0.2.8' })).toEqual({ ok: false, reason: 'invalid' })
+  })
+
+  test('주소로 읽을 수 없는 글자는 그대로 센다', async () => {
+    expect(await sixth(Array(6).fill('unix:socket'))).toMatchObject({ reason: 'limited' })
+    for (const ip of ['unix:other', '2001:db8:::1', '']) expect(await failed({ ip })).toEqual({ ok: false, reason: 'invalid' })
+  })
+
+  test('이름은 글자 수로 잘라 센다. 긴 이모지 이름끼리 횟수를 나누지 않는다', async () => {
+    const name = '\u{1F600}'.repeat(60)
+    for (let i = 0; i < 20; i++) await failed({ name: `${name}a`, ip: `10.1.0.${i}` })
+    expect(await failed({ name: `${name}a`, ip: '10.2.0.1' })).toMatchObject({ reason: 'limited' })
+    expect(await failed({ name: `${name}b`, ip: '10.2.0.2' })).toEqual({ ok: false, reason: 'invalid' })
+  })
+
+  // 계정은 앞선 실패 15번을 두고 시작한다. 남은 5번이 대기열 상한(20)과 달라야 늦게 센 것이 드러난다.
   test.each([
-    ['한 IP', 5, (i: number) => ({ ip: '10.0.0.1', name: `n${i}` })],
-    ['한 계정', 20, (i: number) => ({ ip: `10.3.0.${i}`, name: 'me' })],
-    ['모두 다른 IP와 이름(대기열 상한)', 20, (i: number) => ({ ip: `10.3.0.${i}`, name: `n${i}` })],
-  ])('동시에 100개를 보내도 하나씩만 계산하고 제한을 넘지 않는다: %s', async (_label, limit, who) => {
+    ['한 IP', 0, 5, (i: number) => ({ ip: '10.0.0.1', name: `n${i}` })],
+    ['한 계정', 15, 5, (i: number) => ({ ip: `10.3.0.${i}`, name: 'me' })],
+    ['모두 다른 IP와 이름(대기열 상한)', 0, 20, (i: number) => ({ ip: `10.3.0.${i}`, name: `n${i}` })],
+  ])('동시에 100개를 보내도 하나씩만 계산하고 제한을 넘지 않는다: %s', async (_label, before, limit, who) => {
+    for (let i = 0; i < before; i++) await failed({ ip: `10.4.0.${i}` })
+    Object.assign(argon, { calls: 0, peak: 0 })
     const results = await Promise.all(Array.from({ length: 100 }, (_, i) => failed(who(i))))
     expect(argon.calls).toBe(limit)
     expect(argon.peak).toBe(1)
     expect(results.filter((r) => !r.ok && r.reason === 'invalid')).toHaveLength(limit)
     expect(results.every((r) => r.ok || r.reason === 'invalid' || r.retryAfterSec! > 0)).toBe(true)
-    expect(events('auth.login_failed')).toHaveLength(limit + 1)
+    expect(events('auth.login_failed')).toHaveLength(before + limit)
+    expect(events('auth.login_limited')).toHaveLength(1)
     // 대기열이 비면 다시 받는다.
     expect(await failed({ ip: '10.9.0.1', name: 'later' })).toEqual({ ok: false, reason: 'invalid' })
   })

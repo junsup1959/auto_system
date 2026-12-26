@@ -3,7 +3,7 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { createInterface } from 'node:readline/promises'
 import { Writable } from 'node:stream'
 import { hubPaths } from '../config.ts'
-import { acquireLease, type Ctx, releaseLease, renewLease } from '../db/lease.ts'
+import { acquireLease, type Ctx, leaseHeld, releaseLease, renewLease } from '../db/lease.ts'
 import { migrate } from '../db/migrate.ts'
 import { openDb } from '../db/open.ts'
 import { Refused } from '../errors.ts'
@@ -20,6 +20,8 @@ export interface Terminal {
   /** 입력한 글자를 화면에 보이지 않는다. */
   askHidden(question: string): Promise<string>
   say(line: string): void
+  /** 사용자가 취소하면 켜진다. 저장하기 전에 확인한다. */
+  readonly cancelled: AbortSignal
   close(): void
 }
 
@@ -39,19 +41,21 @@ export function openTerminal(input: NodeJS.ReadableStream, output: NodeJS.Writab
   // historySize 0: 숨겨 받은 비밀번호를 위쪽 화살표로 다시 꺼낼 수 없게 한다.
   const rl = createInterface({ input, output: echo, terminal: true, historySize: 0 })
   const cancel = new AbortController()
-  rl.on('SIGINT', () => cancel.abort())
-  rl.on('close', () => cancel.abort())
+  const stop = () => cancel.abort(new Cancelled('취소했습니다'))
+  rl.on('SIGINT', stop)
+  rl.on('close', stop)
 
   const question = async (text: string): Promise<string> => {
     try {
       return await rl.question(text, { signal: cancel.signal })
     } catch (error) {
-      if (cancel.signal.aborted) throw new Cancelled('취소했습니다')
+      cancel.signal.throwIfAborted()
       throw error
     }
   }
 
   return {
+    cancelled: cancel.signal,
     async ask(text) {
       visible = true
       try {
@@ -86,8 +90,8 @@ async function enrol(auth: Auth, terminal: Terminal, mode: 'create' | 'reset'): 
   terminal.say(`  주소: ${otpauthUrl}`)
   const code = (await terminal.ask('인증 앱에 보이는 6자리 코드: ')).replace(/\s/g, '')
 
-  if (mode === 'create') await auth.createUser(name, password, secret, code)
-  else await auth.resetUser(name, password, secret, code)
+  if (mode === 'create') await auth.createUser(name, password, secret, code, terminal.cancelled)
+  else await auth.resetUser(name, password, secret, code, terminal.cancelled)
   terminal.say(mode === 'create' ? `사용자를 만들었습니다: ${name}` : `비밀번호와 인증 앱 값을 다시 정하고 모든 로그인을 끊었습니다: ${name}`)
 }
 
@@ -107,10 +111,13 @@ export async function runEnrolment(
   mkdirSync(paths.dataDir, { recursive: true })
   const db = openDb(paths.db)
   try {
-    migrate(db)
     const clock = { now: () => Date.now() }
+    const busy = 'Hub가 이 운영 폴더를 쓰고 있습니다. Hub를 끄고 다시 실행하세요(방금 껐다면 잠시 뒤에 다시 하세요)'
+    // 새 버전의 명령이 떠 있는 이전 Hub의 DB를 바꾼 뒤에 거절하면 안 된다.
+    if (leaseHeld(db, clock.now())) throw new Refused(busy)
+    migrate(db)
     const lease = acquireLease(db, `create-user-${process.pid}`, LEASE_MS, clock.now())
-    if (!lease) throw new Refused('Hub가 이 운영 폴더를 쓰고 있습니다. Hub를 끄고 다시 실행하세요(방금 껐다면 잠시 뒤에 다시 하세요)')
+    if (!lease) throw new Refused(busy)
     let released = false
     const release = () => {
       if (released) return

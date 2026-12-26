@@ -246,6 +246,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 |---|---|
 | `acquireLease(db, holder, ttlMs, now)` | `Lease`, 다른 holder의 lease가 유효하면 `null` |
 | `renewLease(db, lease, ttlMs, now)` | 잃었으면 `LeaseLostError` |
+| `leaseHeld(db, now)` | 만료 전인 lease가 있는지. `leases` 테이블이 없으면 `false`. 쓰지 않는다 |
 | `releaseLease(db, lease, now)` | 내 lease면 바로 만료시킨다. 다른 holder가 가져갔으면 아무것도 하지 않는다 |
 | `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`. `fn`이 async 함수면 부르지 않고 `TypeError`, promise를 돌려주면 되돌리고 `TypeError` |
 | `assertLease(ctx)` | 쓰지 않고 확인만 한다. 잃었으면 `LeaseLostError` |
@@ -268,7 +269,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `totpCode(secret, step)` | 6자리 코드. `step`은 초를 30으로 나눈 몫 |
 | `matchTotp(secret, code, nowMs, lastStep)` | 맞는 코드의 칸(앞뒤 1칸, `lastStep`보다 뒤), 없으면 `undefined` |
 | `newEnrolment(name)` | `{ otpauthUrl, secret }`(base32). 저장하지 않는다 |
-| `new Auth(ctx).createUser(name, password, secret, code)`, `resetUser(...)` | 저장하면 끝. 이름, 비밀번호, 코드가 맞지 않으면 `Refused`, 다시 정할 사용자가 없으면 `NotFound` |
+| `new Auth(ctx).createUser(name, password, secret, code, signal?)`, `resetUser(...)` | 저장하면 끝. 이름, 비밀번호, 코드가 맞지 않으면 `Refused`, 다시 정할 사용자가 없으면 `NotFound`, 저장하기 전에 `signal`이 취소되면 그 이유를 던진다 |
 | `Auth.checkName(name, 'create' \| 'reset')` | 저장할 수 없는 이름이면 `Refused`나 `NotFound` |
 | `Auth.login({ name, password, code, ip })` | `{ ok: true, cookie, expiresAt }` 또는 `{ ok: false, reason: 'invalid' \| 'limited', retryAfterSec? }` |
 | `Auth.check(cookie)` | `{ userId, name, sessionId, expiresAt }` 또는 `undefined` |

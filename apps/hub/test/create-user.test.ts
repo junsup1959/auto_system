@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { Cancelled, openTerminal, runEnrolment, type Terminal } from '../src/auth/enrol.ts'
 import { base32Decode, stepAt, totpCode } from '../src/auth/totp.ts'
 import { hubPaths } from '../src/config.ts'
@@ -40,6 +40,7 @@ function scripted({ name = 'me', passwords = [PASSWORD, PASSWORD], code = rightC
   const left = [...passwords]
   let closed = false
   const terminal: Terminal = {
+    cancelled: new AbortController().signal,
     async ask(q) {
       asked.push(q)
       if (q.startsWith('사용자')) return name
@@ -115,6 +116,36 @@ test('있는 이름은 --reset 없이 바꾸지 않고, 비밀번호를 묻기 �
   await expect(run('reset', { name: 'nobody' }).done).rejects.toThrow(/없는 사용자/)
   await run('reset', { passwords: ['another long password', 'another long password'] }).done
   expect(users()[0]!.password_hash).not.toBe(before[0]!.password_hash)
+})
+
+test('마지막 코드를 넣은 뒤 저장하기 전에 Ctrl+C를 누르면 저장하지 않는다', async () => {
+  const tty = fakeTty()
+  const done = runEnrolment(root, 'create', () => tty.terminal)
+  const outcome = done.then(() => 'saved', (error: unknown) => error)
+  const answer = async (prompt: string, text: string) => {
+    await vi.waitFor(() => expect(tty.shown).toContain(prompt), { interval: 5 })
+    tty.input.write(text)
+  }
+  await answer('사용자 이름', 'me\r')
+  await answer('비밀번호(', `${PASSWORD}\r`)
+  await answer('한 번 더', `${PASSWORD}\r`)
+  await vi.waitFor(() => expect(tty.shown).toContain('6자리'), { interval: 5 })
+  // 코드를 넣고 곧바로 누른다. 해시를 만드는 동안이다.
+  tty.input.write(`${rightCode(/키: ([A-Z2-7]+)/.exec(tty.shown)![1]!)}\r\x03`)
+  expect(await outcome).toBeInstanceOf(Cancelled)
+  expect(users()).toEqual([])
+  expect(hubCanStart()).toBe(true)
+})
+
+test('lease를 가진 Hub가 있으면 마이그레이션도 하지 않는다', async () => {
+  // 이전 버전의 Hub가 쓰는 DB: lease 표는 있고 새 버전의 마이그레이션은 적용되지 않았다.
+  mkdirSync(hubPaths(root).dataDir, { recursive: true })
+  inDb((db) => {
+    db.exec('CREATE TABLE leases (name TEXT PRIMARY KEY NOT NULL, holder TEXT NOT NULL, epoch INTEGER NOT NULL, expires_at INTEGER NOT NULL)')
+    db.prepare("INSERT INTO leases VALUES ('hub', 'hub', 1, ?)").run(Date.now() + 60_000)
+  })
+  await expect(run('create').done).rejects.toThrow(/Hub를 끄고/)
+  expect(inDb((db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all())).toEqual(['leases'])
 })
 
 test('DB가 없는 폴더의 --reset은 아무것도 만들지 않는다', async () => {
