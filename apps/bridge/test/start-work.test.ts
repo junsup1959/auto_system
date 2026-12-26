@@ -233,7 +233,7 @@ test('다른 프로그램이 잠금의 이름을 쓰고 있으면 열린 창으�
   addWork('b')
   const key = JSON.stringify([realpathSync.native(root).toLowerCase(), 'a'])
   const greet = ['', 'hello\n']
-  const pipe = createPipe((socket) => void socket.on('error', () => {}).end(greet.shift()))
+  const pipe = createPipe((socket) => void socket.on('error', () => {}).end(greet.shift() ?? ''))
   await new Promise<void>((resolve) => pipe.listen(`\\\\.\\pipe\\hub-work-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`, resolve))
   try {
     await expect(startWork('a', options())).rejects.toThrow('다른 프로그램')

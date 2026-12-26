@@ -141,15 +141,20 @@ export function buildLaunch(input: LaunchInput): { args: string[]; settings: Set
     WORK_ID: workId,
     WORK_TOKEN_FILE: join(dir, 'bridge.token'),
     // 저장소의 설정 파일에 적은 OTEL_*는 무시되므로 환경 변수로 준다.
-    CLAUDE_CODE_ENABLE_TELEMETRY: '1',
-    OTEL_LOGS_EXPORTER: 'otlp',
-    OTEL_METRICS_EXPORTER: 'none',
-    OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: 'http/json',
-    OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: `${hub}/hooks/usage`,
+    ...usageEnv(`${hub}/hooks/usage`),
     OTEL_EXPORTER_OTLP_HEADERS: `Authorization=Bearer ${hookToken},X-Hub-Window=${windowId}`,
   }
   return { args, settings, env }
 }
+
+/** 토큰 사용량만 endpoint로 보내게 하는 환경 변수. 지시문과 도구의 내용은 기본으로 빠진다. scripts/measure-cli.ts도 쓴다. */
+export const usageEnv = (endpoint: string): Record<string, string> => ({
+  CLAUDE_CODE_ENABLE_TELEMETRY: '1',
+  OTEL_LOGS_EXPORTER: 'otlp',
+  OTEL_METRICS_EXPORTER: 'none',
+  OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: 'http/json',
+  OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: endpoint,
+})
 
 /** Node가 만드는 명령줄의 글자 수. Node(libuv)와 같은 규칙으로 감싼다. */
 export function commandLength(file: string, args: string[]): number {

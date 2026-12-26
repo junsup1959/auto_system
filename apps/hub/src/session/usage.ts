@@ -19,7 +19,7 @@ const MAX_NAME = 200
 /** 같은 PC의 시각이라 앞서지 않는다. 이보다 앞선 것은 잘못된 값이다. */
 const MAX_AHEAD_MS = 86_400_000
 
-interface Call extends Tokens {
+export interface Call extends Tokens {
   requestId: string
   at: number
   source: string
@@ -49,7 +49,7 @@ export class Usage {
   store(workId: string, body: unknown, windowId?: string): number {
     const now = this.ctx.clock.now()
     const window = knownWindow(windowId)
-    const { calls, numbered, holes, rejected, unnumbered, span } = read(body, now)
+    const { calls, numbered, holes, rejected, unnumbered, span } = readUsage(body, now)
     // 어느 창인지 모르면 빠진 번호를 찾을 수 없다. 숫자는 저장하고 모두 받았다고는 하지 않는다.
     if (window === undefined && span) holes.push(span)
     if (calls.length + numbered.length + holes.length === 0) return 0
@@ -158,21 +158,22 @@ export function runUsage(db: Db, runId: string): RunDetail['usage'] {
   const none = (): Tokens => ({ input: 0, output: 0, cacheRead: 0, cacheCreation: 0 })
   const sums = { main: none(), subagents: none(), other: none() }
   for (const { source, ...tokens } of rows) {
-    const sum = sums[groupOf(source)]
+    const sum = sums[usageGroup(source)]
     for (const key of Object.keys(sum) as (keyof Tokens)[]) sum[key] += tokens[key]
   }
   return { ...sums, partial: db.prepare('SELECT usage_partial FROM runs WHERE id = ?').pluck().get(runId) === 1 }
 }
 
 /** 실제 값은 공식 문서와 다르다(repl_main_thread, agent:builtin:Explore, quota_check). 문서의 main과 subagent도 받고, 모르는 것은 other다. */
-function groupOf(source: string): 'main' | 'subagents' | 'other' {
+export function usageGroup(source: string): 'main' | 'subagents' | 'other' {
   if (source === 'repl_main_thread' || source === 'main') return 'main'
   return source === 'subagent' || source.startsWith('agent:') ? 'subagents' : 'other'
 }
 
 // OTLP 읽기. 기록 하나가 틀려도 나머지는 읽는다.
 
-function read(body: unknown, now: number): { calls: Call[]; numbered: Numbered[]; holes: Hole[]; rejected: number; unnumbered: boolean; span: Hole | undefined } {
+/** 한 묶음에서 요청과 번호를 꺼낸다. 본문을 읽을 수 없으면 BadRequest다. scripts/measure-cli.ts도 쓴다. */
+export function readUsage(body: unknown, now: number): { calls: Call[]; numbered: Numbered[]; holes: Hole[]; rejected: number; unnumbered: boolean; span: Hole | undefined } {
   const calls: Call[] = []
   const numbered: Numbered[] = []
   const holes: Hole[] = []
