@@ -1,9 +1,45 @@
 # 기능 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: 실행 시작의 요청 id(다시 보내도 실행은 하나)와 거절 오류의 구분을 더했다. 업무 폴더의 커밋을 뒤에서 하는 것, 30일이 지난 휴지통 업무의 영구 삭제, 남은 파일의 정리를 더했다.
+변경 요약: 로그인(비밀번호와 일회용 코드, 세션, 시도 제한)과 PC에서 사용자를 만드는 명령을 더했다.
 
-지금은 `apps/hub`의 라이브러리 함수와 스크립트를 실행하는 Runner 프로세스(`apps/runner`)만 있고, 이를 부르는 Hub 프로세스, 화면, API는 없다. 호출하는 쪽이 사용자인지 확인하는 권한 검사도 아직 없다.
+지금은 `apps/hub`의 라이브러리 함수, PC에서 사용자를 만드는 명령, 스크립트를 실행하는 Runner 프로세스(`apps/runner`)가 있고, 이를 부르는 Hub 프로세스, 화면, API는 없다. 로그인 함수(`Auth`)는 있지만 업무 관리와 실행의 함수는 호출하는 쪽이 사용자인지 확인하지 않는다.
+
+## 로그인
+
+원본은 `apps/hub/src/auth/`다. 이를 부르는 API는 아직 없다. 명령의 사용법은 [user-manual.md](user-manual.md)에 있다.
+
+### 사용자 만들기와 비밀번호 다시 정하기
+
+| 항목 | 내용 |
+|---|---|
+| 목적 | 첫 사용자를 만들고, 비밀번호나 인증 앱을 잃었을 때 다시 정한다 |
+| 권한 | PC에서 명령으로만. Hub가 운영 폴더의 lease를 가지고 있지 않을 때만 |
+| 입력 | 사용자 이름(앞뒤 공백과 제어 문자 없이 1~100자), 비밀번호(12자 이상, 화면에 보이지 않게 두 번), 인증 앱의 6자리 코드 |
+| 처리 | 20바이트 비밀값을 만들어 터미널에 한 번 보여 주고, 코드가 맞으면 저장한다. 그 코드의 시간 칸은 쓴 것으로 적는다. 다시 정하면 그 사용자의 모든 로그인을 끊는다 |
+| 출력 | `auth.user_created` 또는 `auth.user_reset` 이벤트(`name`) |
+| 예외 | 틀린 코드, 짧은 비밀번호, 만들 때 이미 있는 이름, 다시 정할 때 없는 이름, 취소(Ctrl+C)는 아무것도 저장하지 않는다 |
+
+### 로그인, 세션, 로그아웃
+
+| 항목 | 내용 |
+|---|---|
+| 입력 | 이름, 비밀번호, 6자리 코드, 접속한 IP |
+| 처리 | 비밀번호는 Argon2id, 코드는 TOTP(30초, 6자리, SHA-1, 앞뒤 1칸)로 확인한다. 한 번 받은 시간 칸과 그 앞의 코드는 받지 않는다. 코드를 쓴 것과 세션을 만드는 것은 한 트랜잭션이라, 같은 코드로 동시에 두 번 보내도 세션은 하나다 |
+| 출력 | 쿠키 값(32바이트 무작위)과 만료 시각(14일, 늘어나지 않음). DB에는 쿠키 값의 sha256만 둔다 |
+| 실패 | 이름, 비밀번호, 코드 중 무엇이 틀렸는지 알리지 않고 모두 `invalid`다. 없는 이름도 같은 Argon2 계산을 한 번 한다 |
+| 로그아웃 | 그 세션만 끊는다. `check`는 만료됐거나, 로그아웃했거나, 비밀번호를 다시 정한 세션을 받지 않는다 |
+
+### 시도 제한
+
+| 항목 | 내용 |
+|---|---|
+| 제한 | 15분 안의 실패가 IP마다 5번, 이름마다 20번이면 계산 없이 `limited`와 풀릴 때까지의 초를 돌려준다. 없는 이름도 똑같이 센다 |
+| 세는 때 | 계산을 기다리기 전에 센다. 성공하면 그 IP의 횟수를 지우고, 이름의 횟수에서는 그 시도만 뺀다 |
+| 계산 | 한 번에 하나만 한다. 계산 중이거나 기다리는 시도가 20개면 그다음은 `limited`(1초)다. 이때는 횟수에 넣지 않는다 |
+| 보관 | 메모리에만 둔다. Hub를 다시 켜면 풀린다. 계산을 받아 준 시도만 세므로 15분에 쌓이는 양에 한도가 있다 |
+| 이벤트 | 성공은 `auth.logged_in`(`ip`, `name`, `sessionId`), 로그아웃은 `auth.logged_out`, 실패는 `auth.login_failed`(`ip`, 100자까지의 `name`). 막힌 시도는 누가 보내든 15분에 한 번만 `auth.login_failed`를 남긴다 |
+| 이미 로그인한 기기 | 제한은 새 로그인에만 걸린다. 다만 다른 곳에서 내 이름으로 계속 틀리면 새 로그인이 막힌다 |
 
 ## 업무 관리
 
@@ -157,3 +193,17 @@
 | `fs/promises`의 `copyFile`에 `COPYFILE_EXCL` (`apps/hub/src/effects/publish.ts`) | 이름을 정한 뒤 다른 프로그램이 같은 이름을 만들어도 덮어쓰지 않는다. `rename`은 기존 파일을 덮어쓰므로 쓰지 않는다. 대상 폴더에 새 파일 1개를 만들며, 되돌리려면 그 파일을 지운다. 부작용: 복사하다 꺼지면 일부만 써진 파일이 남을 수 있어 `needs_check`로 확인받고, 복사하다 오류가 나면 Node가 쓰던 파일을 지우려 할 수 있다. 지웠고 폴더의 목록에 없으면 `failed`, 남았으면 `needs_check`라 결과는 사실과 같다. 이미 있던 남의 파일은 열기 전에 실패한다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisescopyfilesrc-dest-mode, https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesrenameoldpath-newpath | `COPYFILE_EXCL`이면 대상이 이미 있을 때 실패한다. 복사가 원자적이라는 보장은 없고, 대상을 연 뒤 오류가 나면 대상을 지우려고 시도한다. `COPYFILE_EXCL`을 예외로 두지 않으므로 이때도 적용된다고 본다. `fsPromises.rename`의 설명에는 덮어쓰기가 없고, 직접 시험한 결과 Windows 11, Node 24에서 기존 파일을 덮어쓴다 |
 | 저장할 이름을 대소문자 구분 없이 비교 (`nextVersionName`) | 대소문자만 다른 이름은 Windows에서 같은 파일이다 | https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file | 이름의 대소문자가 구분된다고 가정하지 말라고 안내한다. `OSCAR`, `Oscar`, `oscar`는 같은 이름으로 본다 |
 | 영구 삭제의 `fs/promises` `rm(recursive, force)`가 junction을 따라가지 않음 | 작업 공간이나 작업 폴더(`runner/jobs/<jobId>/`)에 만든 junction으로 다른 폴더가 지워지면 안 된다. 큰 폴더를 지우는 동안에도 Hub가 다른 일을 하게 비동기로 지운다. `maxRetries`는 기본값(0)이라 막힌 파일은 바로 남은 것으로 돌려주고 다음에 다시 한다. 확인 날짜 2026-12-26 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesrmpath-options | `force`면 없는 경로를 무시하고 `recursive`면 폴더 안까지 지운다. 링크와 junction 처리는 공식 문서에 없음. 직접 시험: Windows 11, Node 24에서 안쪽 junction과 대상 자체가 junction인 경우 모두 링크만 지워졌다. `apps/hub/test/works.test.ts`가 검사한다 |
+
+### 로그인
+
+확인 날짜: 2026-12-26. 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. 사용자와 세션은 `<운영 폴더>/data/hub.db`의 `users`, `auth_sessions`에만 저장한다. 되돌리려면 그 행을 지우는 코드가 없으므로 DB 파일을 지워야 하며 업무 기록도 함께 사라진다.
+
+| 내용 | 이유, 없을 때, 부작용 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `crypto.argon2('argon2id')`, `memory` 65536(KiB), `passes` 3, `parallelism` 4, 16바이트 salt, 32바이트 결과 (`password.ts`, 값은 자체 결정) | 네이티브 패키지 없이 해시한다. 값이 낮으면 DB를 얻은 사람이 비밀번호를 더 빨리 맞춘다. 부작용: 계산마다 64 MiB와 0.1초쯤이 든다. 값을 바꿔도 저장한 해시는 그 안의 값으로 확인한다 | https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptoargon2algorithm-parameters-callback | 24.7.0에 추가됐다. `memory`는 1 KiB 블록 수이고 `nonce`는 무작위 16바이트 이상을 권한다 |
+| 위 값의 세기 | 권장 최소보다 강해야 한다 | https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#argon2id | Argon2id는 최소 19 MiB, 2회, 병렬 1을 권한다 |
+| TOTP 30초, 6자리, SHA-1, 앞뒤 1칸, 한 번 쓴 코드 거부 (`totp.ts`) | 인증 앱의 공통 규격이다. 1칸이 없으면 시계가 조금 다르거나 늦게 입력하면 실패한다. 부작용: 코드 하나가 최대 90초 동안 맞는다 | https://www.rfc-editor.org/rfc/rfc6238.txt | 기본 시간 칸은 30초이고 지연은 1칸까지 받기를 권한다. 성공한 코드는 두 번째로 받지 않아야 한다 |
+| `otpauth://totp/...` 주소, 발급자 `나의 업무 자동화 구축`(자체 결정), 비밀값은 채움 문자 없는 base32 | 인증 앱에 넣는 값이다. 없으면 앱이 계정을 구분해 보여 주지 못한다 | https://github.com/google/google-authenticator/wiki/Key-Uri-Format | 라벨은 `발급자:계정`이고 `issuer` 인자와 같아야 하며, `secret`은 base32다 |
+| 비밀번호 12자 이상, 로그인 14일, IP 5번, 이름 20번, 15분, 대기 20개 (`auth.ts`, 자체 결정) | 설계 14장의 시도 제한이다. 대기 상한이 없으면 요청을 쏟아부어 메모리를 늘릴 수 있다. 부작용: 여러 IP의 공격 중에는 새 로그인이 막힌다 | 공식 문서에 없음 | 자체 결정. `apps/hub/test/auth.test.ts`가 검사한다 |
+| `node:crypto`의 `timingSafeEqual`, `randomBytes` | 코드와 해시를 비교하는 시간으로 값을 알아내지 못하게 하고, 비밀값을 추측하지 못하게 만든다 | https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptotimingsafeequala-b , https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptorandombytessize-callback | `timingSafeEqual`은 길이가 같은 두 값을 일정한 시간에 비교한다. `randomBytes`는 암호학적으로 강한 난수를 만든다 |
+

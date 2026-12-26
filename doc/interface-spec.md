@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: `startRun`의 `requestId`, `NotFound`와 `Refused` 오류, `Ctx.onCommit`, `0001_init.sql`에 더한 컬럼과 색인을 반영했다. `Works.settled`, `purgeExpired`와 `purge`의 결과, 비동기 `commit`, `tick`이 끝나는 때를 반영했다.
+변경 요약: 로그인 함수 `Auth`와 사용자 만들기 명령, `hubPaths`, `releaseLease`를 더했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
 
@@ -246,11 +246,35 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 |---|---|
 | `acquireLease(db, holder, ttlMs, now)` | `Lease`, 다른 holder의 lease가 유효하면 `null` |
 | `renewLease(db, lease, ttlMs, now)` | 잃었으면 `LeaseLostError` |
+| `releaseLease(db, lease, now)` | 내 lease면 바로 만료시킨다. 다른 holder가 가져갔으면 아무것도 하지 않는다 |
 | `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`. `fn`이 async 함수면 부르지 않고 `TypeError`, promise를 돌려주면 되돌리고 `TypeError` |
 | `assertLease(ctx)` | 쓰지 않고 확인만 한다. 잃었으면 `LeaseLostError` |
 | `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`, `approval`, `effect`(`id`는 `effects.key`). 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
 
 `transition`은 `<kind>.status` 이벤트(`payload`: `{ id, from, to, reason, data }`)를 남긴다.
+
+### 운영 폴더의 경로 (`config.ts`)
+
+`hubPaths(root)`는 `{ db, artifacts, versions, works, workspaces, dataDir, jobs }`를 절대 경로로 돌려준다. `dataDir`은 `<root>/data`, `db`는 `data/hub.db`, `artifacts`와 `versions`는 `data/` 아래, `works`는 `<root>/works`, `jobs`는 `dataDir`에서 `@hub/protocol`의 `jobDir`로 만든 `data/runner/jobs`다. `workspaces`는 작업 공간을 운영 폴더 밖에 두어야 하므로 `<root>-workspaces`다. 설정 파일로 바꾸는 기능은 아직 없다.
+
+### 로그인 (`auth/`)
+
+규칙은 [functional-spec.md](functional-spec.md)의 "로그인"에 있다.
+
+| 함수 | 결과와 오류 |
+|---|---|
+| `hashPassword(password)` | `$argon2id$v=19$m=65536,t=3,p=4$<salt>$<hash>` |
+| `verifyPassword(password, hash)` | 맞는지. 해시를 읽을 수 없으면 `Error` |
+| `totpCode(secret, step)` | 6자리 코드. `step`은 초를 30으로 나눈 몫 |
+| `matchTotp(secret, code, nowMs, lastStep)` | 맞는 코드의 칸(앞뒤 1칸, `lastStep`보다 뒤), 없으면 `undefined` |
+| `newEnrolment(name)` | `{ otpauthUrl, secret }`(base32). 저장하지 않는다 |
+| `new Auth(ctx).createUser(name, password, secret, code)`, `resetUser(...)` | 저장하면 끝. 이름, 비밀번호, 코드가 맞지 않으면 `Refused`, 다시 정할 사용자가 없으면 `NotFound` |
+| `Auth.checkName(name, 'create' \| 'reset')` | 저장할 수 없는 이름이면 `Refused`나 `NotFound` |
+| `Auth.login({ name, password, code, ip })` | `{ ok: true, cookie, expiresAt }` 또는 `{ ok: false, reason: 'invalid' \| 'limited', retryAfterSec? }` |
+| `Auth.check(cookie)` | `{ userId, name, sessionId, expiresAt }` 또는 `undefined` |
+| `Auth.logout(sessionId)` | 그 세션을 끊는다 |
+
+명령 `node apps/hub/src/auth/create-user.ts <운영 폴더> [--reset]`의 종료 코드는 성공 0, 거절 1, 인자가 틀리면 2, 취소 130이다. 비밀번호는 인자나 표준 입력의 파이프로 받지 않고, 틀린 인자를 다시 출력하지 않는다.
 
 ### 업무 관리와 산출물 사본
 

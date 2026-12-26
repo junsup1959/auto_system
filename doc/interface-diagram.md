@@ -1,9 +1,9 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: `startRun`의 `requestId`와 오류 모듈(`errors.ts`)을 반영했다. 업무 관리의 함수를 더했다.
+변경 요약: 로그인 모듈(`auth/`), 사용자 만들기 명령, `config.ts`를 더했다.
 
-실행할 수 있는 프로세스는 Runner뿐이고 Hub 쪽은 아직 라이브러리다(시험용 Hub 프로세스는 아래 "실제 프로세스로 하는 시험"). 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
+실행할 수 있는 것은 Runner 프로세스와 사용자 만들기 명령뿐이고 Hub 쪽은 아직 라이브러리다(시험용 Hub 프로세스는 아래 "실제 프로세스로 하는 시험"). 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
 ## 모듈 연결
 
@@ -35,6 +35,9 @@ flowchart TB
     store["artifacts/store.ts<br/>ArtifactStore, resolveInside"]
     errors["errors.ts<br/>NotFound, Refused (works, engine, approvals, transition이 던짐)"]
     client["runner/client.ts<br/>RunnerClient"]
+    createUser["auth/create-user.ts, enrol.ts<br/>PC에서 사용자 만들기"]
+    auth["auth/auth.ts, password.ts, totp.ts<br/>로그인, 세션, 시도 제한"]
+    config["config.ts<br/>운영 폴더의 경로"]
   end
 
   subgraph runnerPkg["apps/runner (@hub/runner): Runner 프로세스"]
@@ -64,6 +67,10 @@ flowchart TB
   fakeTransport["FakeTransport<br/>테스트용"]
 
   host -.-> works
+  host -.-> auth
+  createUser --> auth & config & db
+  auth --> db & errors
+  config --> wire
   host -.-> engine
   engine --> prepare & job & agent & approval & action
   engine --> works & graphs & handler & transition & db & definition

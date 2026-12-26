@@ -57,6 +57,14 @@ export function renewLease(db: Db, lease: Lease, ttlMs: number, now: number): vo
   })
 }
 
+/** 일을 마치면 만료시켜 다음 Hub가 기다리지 않게 한다. 다른 holder가 가져갔으면 아무것도 하지 않는다. */
+export function releaseLease(db: Db, lease: Lease, now: number): void {
+  immediate(db, () => {
+    db.prepare('UPDATE leases SET expires_at = ? WHERE name = ? AND holder = ? AND epoch = ?')
+      .run(now, NAME, lease.holder, lease.epoch)
+  })
+}
+
 /** 쓸 것이 없는 곳에서 lease를 확인한다. 쓰기는 writeTx가 확인한다. */
 export function assertLease({ db, lease }: Ctx): void {
   const held = db

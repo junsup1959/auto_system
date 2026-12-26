@@ -1,16 +1,16 @@
 # 사용 매뉴얼
 
 최종 수정일: 2026-12-26
-변경 요약: `apps/runner` 패키지의 설정(`type: module`, `typecheck`, `tsconfig.json`)을 더했다. `private: true`를 적은 파일의 수를 바로잡았다. Runner를 직접 띄우고 끄는 방법과 `@hub/hub` 개발 의존성을 더했다. 실제 프로세스를 띄우는 시험과 한글이 든 `.ps1`의 저장 방법을 더했다. Runner 서버의 시험 파일이 둘로 나뉜 것을 반영했다.
+변경 요약: PC에서 사용자를 만들고 비밀번호를 다시 정하는 명령과 그 문제 해결을 더했다. 필요한 Node.js를 24.7 이상으로 올렸다.
 
-지금 실행할 수 있는 프로그램은 Runner뿐이다. Runner에 일을 시키는 Hub 프로세스는 아직 없으므로 평소에 띄울 필요는 없다.
+지금 실행할 수 있는 것은 Runner와 사용자 만들기 명령이다. Runner에 일을 시키고 로그인을 받는 Hub 프로세스는 아직 없으므로 평소에 띄울 필요는 없다.
 
 ## 개발 환경 설치
 
-필요한 것: Windows 11, Node.js 24 LTS, pnpm 12.30.1, Git(PATH의 `git`. Git for Windows 2.54.0에서 시험)
+필요한 것: Windows 11, Node.js 24 LTS(24.7 이상), pnpm 12.30.1, Git(PATH의 `git`. Git for Windows 2.54.0에서 시험)
 
 ```powershell
-node -v          # v24.x
+node -v          # v24.7 이상의 v24.x
 pnpm -v          # 12.30.1
 pnpm install     # 저장소 루트에서
 ```
@@ -25,6 +25,22 @@ pnpm install     # 저장소 루트에서
 `phase0/`는 별도 npm 프로젝트라 위 명령에 포함되지 않는다.
 
 강제 종료 시험(`apps/hub/test/e2e-crash*.test.ts`)은 업무 하나를 끝까지 실행하면서 쓰기마다 Hub를 꺼 본다. 실패하면 `n=<몇 번째 쓰기> (<마지막으로 저장한 이벤트>)`와 이유가 나온다. `e2e-runner.test.ts`와 `apps/runner`의 시험은 Hub, Runner, 스크립트를 실제 프로세스로 띄웠다가 끈다. 테스트는 임시 폴더만 쓰고 Claude를 부르지 않는다. 전체는 1분 안에 끝나야 한다.
+
+## 사용자 만들기와 비밀번호 분실
+
+로그인할 사용자는 웹이 아니라 PC에서 만든다. **Hub를 끈 상태에서**, Windows Terminal이나 PowerShell에서 직접 실행한다(파이프나 파일 리디렉션으로는 되지 않는다). 휴대폰의 인증 앱(TOTP를 지원하는 앱)이 필요하다.
+
+```powershell
+node apps/hub/src/auth/create-user.ts "C:/hub-test"           # 처음 만들기
+node apps/hub/src/auth/create-user.ts "C:/hub-test" --reset   # 비밀번호나 인증 앱을 잃었을 때
+```
+
+1. 사용자 이름을 넣는다.
+2. 비밀번호를 두 번 넣는다. 12자 이상이며 화면에 보이지 않는다. 명령 인자로는 받지 않는다.
+3. 화면에 나온 키(또는 `otpauth://` 주소)를 인증 앱에 넣는다. 다시 보여 주지 않는다. 앱의 항목 이름은 `나의 업무 자동화 구축`이다.
+4. 앱에 보이는 6자리 코드를 넣는다. 맞아야 저장하고, 틀리면 아무것도 바뀌지 않는다. 다시 실행해 처음부터 하고, 앱에 방금 넣은 항목은 지운다.
+
+`--reset`은 모든 기기의 로그인을 끊는다. 로그인 실패로 막힌 것은 Hub를 다시 켜면 풀린다. Ctrl+C를 누르면 저장하지 않고 끝난다.
 
 ## Runner 띄우고 끄기
 
@@ -58,6 +74,10 @@ Runner는 `<데이터 폴더>/runner/`에 `token`(요청을 확인하는 비밀�
 | `이 데이터 폴더의 Runner가 이미 떠 있습니다` | 먼저 띄운 Runner를 그대로 쓰거나, 그것을 끄고 다시 띄운다 |
 | `Runner를 시작할 수 없습니다: ...` | 이유를 고치고 다시 띄운다. 같은 이유가 `<데이터 폴더>/runner/runner.log`에도 있다 |
 | `.ps1` 스크립트의 한글이 깨지거나 구문 오류가 남 | 파일을 "UTF-8(BOM)"으로 저장한다. 이유는 [interface-spec.md](interface-spec.md)의 `.ps1` 항목에 있다 |
+| `Hub가 이 운영 폴더를 쓰고 있습니다` | Hub를 끄고 다시 실행한다. 명령 창을 강제로 닫은 직후라면 10초 뒤에 다시 한다 |
+| `터미널(Windows Terminal, PowerShell)에서 직접 실행하세요` | 파이프나 리디렉션 없이 Windows Terminal이나 PowerShell에서 실행한다 |
+| `DB가 없습니다`(`--reset`) | 운영 폴더 경로를 확인한다 |
+| 인증 앱의 코드가 계속 틀림 | PC와 휴대폰의 시각이 자동 설정인지 확인한다. 30초가 넘게 다르면 맞지 않는다 |
 | `ERR_PNPM_IGNORED_BUILDS` | 의존성의 빌드 스크립트가 막힌 것이다. 필요한 패키지인지 확인한 뒤 `pnpm-workspace.yaml`의 `allowBuilds`에 적는다 |
 
 ## 설정과 스크립트의 근거
@@ -71,7 +91,7 @@ Runner는 `<데이터 폴더>/runner/`에 `token`(요청을 확인하는 비밀�
 | package.json `type: module` (루트, `packages/protocol`, `apps/hub`, `apps/runner`) | 줄을 지운다 | `.js` 파일과 `.ts` 원본을 ESM으로 다룸. 지우면 `import` 문이 CommonJS로 해석되어 타입 검사와 실행이 달라진다. 부작용: `require`를 쓸 수 없다 | https://nodejs.org/api/packages.html | 가장 가까운 `package.json`의 `type`이 `module`이면 `.js` 파일을 ES 모듈로 읽는다 |
 | package.json `private: true` (위 네 파일) | 줄을 지운다 | 실수로 npm에 게시하지 않게 함. 지우면 게시할 수 있게 된다. 부작용: 게시할 수 없다 | https://docs.npmjs.com/cli/v11/configuring-npm/package-json | `private: true`는 실수로 게시되는 것을 막는다 |
 | package.json `packageManager: pnpm@12.30.1` (루트) | 줄을 지운다 | 설치 결과가 PC마다 달라지지 않게 함. 지우면 각 PC의 pnpm 버전을 그대로 쓴다. 부작용: 버전이 다르면 pnpm이 적힌 버전을 내려받아 실행한다 | https://pnpm.io/package_json | 정확한 버전을 적으면 다른 버전의 pnpm으로 실행할 때 적힌 버전으로 바꿔 실행한다 |
-| package.json `engines.node: >=24` (루트) | 줄을 지운다 | Node.js 24 LTS를 기준으로 함(자체 결정). 없으면 낮은 버전에서 설치해도 알려 주지 않는다. 부작용: `engineStrict`를 켜지 않았으므로 낮은 버전에서는 설치를 막지 않고 경고만 한다 | https://pnpm.io/package_json | `engineStrict`가 꺼져 있으면 프로젝트의 `engines.node`가 맞지 않을 때 경고를 출력하고, 켜져 있으면 설치가 실패한다 |
+| package.json `engines.node: >=24.7` (루트) | 줄을 지운다 | Node.js 24 LTS를 기준으로 하며(자체 결정), 비밀번호 해시에 쓰는 `crypto.argon2`가 24.7.0에 추가됐다(확인 2026-12-26, https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptoargon2algorithm-parameters-callback ). 없으면 낮은 버전에서 설치해도 알려 주지 않는다. 부작용: `engineStrict`를 켜지 않았으므로 낮은 버전에서는 설치를 막지 않고 경고만 한다 | https://pnpm.io/package_json | `engineStrict`가 꺼져 있으면 프로젝트의 `engines.node`가 맞지 않을 때 경고를 출력하고, 켜져 있으면 설치가 실패한다 |
 | `packages/protocol`과 `apps/hub`의 package.json `exports: ./src/index.ts` | 줄을 지운다 | 빌드 없이 원본을 다른 패키지가 가져다 쓰게 함. 지우면 `@hub/protocol`, `@hub/hub`를 이름으로 가져올 수 없다. 부작용: `exports`에 없는 파일은 가져올 수 없고, TypeScript를 해석하는 도구(Vitest 등)가 필요하다 | https://nodejs.org/api/packages.html | `exports`는 패키지의 진입점을 정하며 `main`보다 우선한다 |
 | `apps/runner`의 package.json `devDependencies`의 `@hub/hub: workspace:*` | 줄을 지우고 `pnpm install` | Runner의 테스트가 실제 `RunnerClient`로 요청함(실행에는 쓰지 않음). 지우면 `server-start.test.ts`와 `server.test.ts`가 실패한다. 부작용: Hub가 Runner 패키지에 의존하면 순환이 되므로, Hub는 `main.ts`를 경로로 띄운다 | https://pnpm.io/workspaces | `workspace:`로 적으면 작업 공간의 패키지만 쓰고, 없으면 설치가 실패한다. 순환 의존성이 있으면 경고하고 스크립트의 실행 순서를 보장하지 않는다 |
 | Runner를 빌드 없이 `node apps/runner/src/main.ts`로 실행 | 빌드 단계를 만들고 결과 파일을 실행한다 | 원본과 실행 파일이 어긋나지 않음(자체 결정). 부작용: `enum`처럼 JavaScript를 만들어야 하는 문법을 쓸 수 없고, 실행할 때 타입을 검사하지 않는다 | https://nodejs.org/docs/latest-v24.x/api/typescript.html#type-stripping | Node.js는 지울 수 있는 타입 문법만 쓴 `.ts` 파일을 그대로 실행하며 타입은 검사하지 않는다. v24.12.0부터 안정 기능이다 |
@@ -92,3 +112,15 @@ Runner는 `<데이터 폴더>/runner/`에 `token`(요청을 확인하는 비밀�
 | `packages/protocol`, `apps/hub`, `apps/runner`의 tsconfig.json `extends`, `include: ["src", "test"]` | 파일을 지운다 | 공통 설정을 이어받고 원본과 테스트를 검사함. 지우면 `typecheck`가 설정을 찾지 못한다. 부작용: 두 폴더 밖의 파일은 검사하지 않는다(다른 파일이 가져오는 것은 제외) | https://www.typescriptlang.org/tsconfig/extends.html , https://www.typescriptlang.org/tsconfig/#include | `extends`는 다른 설정 파일을 먼저 읽고 덮어쓴다. `include`는 `tsconfig.json` 위치를 기준으로 검사할 파일 패턴을 정한다 |
 | `.gitattributes`의 `* text=auto eol=lf` | 파일을 지운다. 그 뒤 새로 꺼내는 파일은 PC의 `core.autocrlf`를 따른다 | 저장소의 글자 파일을 어느 PC에서나 LF로 꺼냄. 없으면 `core.autocrlf=true`인 PC에서 CRLF로 꺼내져 예시 파일을 글자로 비교하는 테스트가 실패한다. 부작용: CRLF가 필요한 파일이 생기면 따로 적어야 한다. 이미 꺼낸 파일의 줄 끝은 다시 꺼낼 때까지 그대로다 | https://git-scm.com/docs/gitattributes#_text , https://git-scm.com/docs/gitattributes#_eol | `text=auto`면 Git이 글자 파일인지 판단해 저장소에는 LF로 넣는다. `eol=lf`면 꺼낼 때 작업 폴더에도 LF를 쓰며, `core.autocrlf`보다 우선한다 |
 | `vitest.config.ts`의 `include: {apps,packages}/*/test/**/*.test.ts` | 파일을 지운다 | `phase0/`를 제외함. 지우면 Vitest 기본 패턴으로 저장소 전체에서 테스트를 찾는다. 부작용: `test/` 밖의 테스트 파일은 실행되지 않는다 | https://vitest.dev/config/include | 테스트 파일로 볼 경로 패턴을 정한다 |
+
+### 사용자 만들기 명령 (`apps/hub/src/auth/create-user.ts`)
+
+확인 날짜: 2026-12-26. 만드는 것은 `<운영 폴더>/data/hub.db`(없으면 폴더까지)와 그 안의 사용자다. 마이그레이션을 적용하고 `leases` 행을 쓴다. 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. 처음 만든 것을 되돌리려면 `data/` 폴더를 지운다(다른 기록이 없을 때만). 비밀번호를 다시 정한 것은 되돌릴 수 없다. 해시 값의 근거는 [functional-spec.md](functional-spec.md)에 있다.
+
+| 내용 | 이유, 없을 때, 부작용 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| Hub의 lease를 10초로 얻고 3초마다 갱신, 끝나면 바로 만료 (자체 결정) | Hub가 떠 있는 동안 DB를 바꾸지 않고, 끝나면 Hub가 기다리지 않는다. 부작용: 강제로 끄면 Hub가 최대 10초 기다린다 | 공식 문서에 없음 | 직접 시험: `apps/hub/test/create-user.test.ts` |
+| `readline`의 `terminal: true`, 출력을 가린 스트림으로 넘김, `historySize: 0` | 비밀번호를 화면에 보이지 않게 받는다. 이력을 남기면 다음 질문에서 위쪽 화살표로 비밀번호가 나온다. 부작용: 질문 사이에 미리 친 글자는 버려진다 | https://nodejs.org/docs/latest-v24.x/api/readline.html#readlinepromisescreateinterfaceoptions | `historySize`를 0으로 하면 이력을 끈다. `terminal`이 참이면 TTY처럼 다룬다 |
+| `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGBREAK`를 받으면 lease를 만료시키고 끝냄 | 창을 닫거나 Ctrl+C를 눌러도 lease가 남지 않는다 | https://nodejs.org/docs/latest-v24.x/api/process.html#signal-events | Windows에서 콘솔 창을 닫으면 `SIGHUP`, Ctrl+Break는 `SIGBREAK`가 온다. `SIGHUP` 뒤에는 Windows가 곧 프로세스를 끝낸다 |
+| 입력과 출력이 터미널이 아니면 거절 (자체 결정) | 답을 기다리며 멈추지 않고, 비밀값이 파일에 남지 않는다 | https://nodejs.org/docs/latest-v24.x/api/tty.html | 터미널에 붙어 있으면 표준 입출력이 TTY 스트림이 되며 `process.stdout.isTTY`가 참인지로 확인한다 |
+
