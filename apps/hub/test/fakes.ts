@@ -11,6 +11,7 @@ import { acquireLease, type Ctx } from '../src/db/lease.ts'
 import { migrate } from '../src/db/migrate.ts'
 import { type Db, openDb } from '../src/db/open.ts'
 import { Engine, type EngineDeps } from '../src/engine/engine.ts'
+import { WorkTokens } from '../src/session/tokens.ts'
 import { type WorkFiles, Works } from '../src/works/works.ts'
 
 export class FakeClock implements Clock {
@@ -236,13 +237,14 @@ export function setupHub(options: HubOptions = {}) {
       throw new HubCrashed(`${writes}번째 쓰기 직후에 꺼졌습니다`)
     })
     const artifacts = new ArtifactStore(join(tmp, 'artifacts'))
-    const works = new Works(ctx, dirs, artifacts, async () => {})
+    const tokens = new WorkTokens(ctx, join(tmp, '.run'))
+    const works = new Works(ctx, dirs, artifacts, tokens, async () => {})
     const process = { alive: true }
     const engine = new Engine({
       ctx, works, artifacts, workspaceRoot: dirs.workspaces, ...options,
       runner: whileAlive(runner, process), transport: whileAlive(transport, process),
     })
-    return { db, ctx, artifacts, works, process, engine }
+    return { db, ctx, artifacts, tokens, works, process, engine }
   }
 
   writeFileSync(dbFile, blankDb())
@@ -265,6 +267,7 @@ export function setupHub(options: HubOptions = {}) {
     tmp, dirs, clock, runner, transport,
     get db(): Db { return hub.db },
     get ctx() { return hub.ctx },
+    get tokens() { return hub.tokens },
     get works() { return hub.works },
     get artifacts() { return hub.artifacts },
     get engine() { return hub.engine },

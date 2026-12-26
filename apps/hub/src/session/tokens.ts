@@ -1,0 +1,217 @@
+// 업무 토큰(9.2, 9.4). 원문은 .run/<업무 id>/의 파일에만, DB에는 해시만 둔다.
+// 파일과 DB를 한 번에 바꿀 수 없으므로, 어긋나면 통하지 않는 쪽이 되고 다음 ensure가 맞춘다.
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { hasAgentStep } from '@hub/protocol'
+import { assertNotLink, resolveInside } from '../artifacts/store.ts'
+import { appendEvent } from '../db/events.ts'
+import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
+import { Refused } from '../errors.ts'
+
+/** bridge는 /session, hook은 /hooks만 연다. */
+export type TokenKind = 'bridge' | 'hook'
+const KINDS: readonly TokenKind[] = ['bridge', 'hook']
+
+const TOKEN = /^[0-9a-f]{64}$/
+/** 읽을 것이 없다는 뜻의 오류. 나머지(잠김, 권한)는 잠깐일 수 있어 있던 토큰을 버리지 않는다. */
+const MISSING = new Set(['ENOENT', 'ENOTDIR', 'EISDIR'])
+
+const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex')
+
+export class WorkTokens {
+  private readonly ctx: Ctx
+  private readonly dir: string
+
+  /** dir은 운영 폴더의 .run이다. */
+  constructor(ctx: Ctx, dir: string) {
+    this.ctx = ctx
+    this.dir = resolve(dir)
+  }
+
+  folder(workId: string): string {
+    return join(this.dir, workId)
+  }
+
+  /** 업무의 지금 상태에 맞춘다. 활성이면 파일이 없거나 DB와 다른 토큰을 새로 만들고, 토큰이 필요 없으면 폐기한다. */
+  ensure(workId: string): void {
+    this.during(workId, () => {})
+  }
+
+  /** Hub가 뜰 때 부른다. 하나가 실패해도 다른 업무는 한다. */
+  ensureAll(): void {
+    const { db, clock, log } = this.ctx
+    const ids = db.prepare('SELECT id FROM works WHERE purged_at IS NULL ORDER BY id').pluck().all() as string[]
+    for (const id of ids) {
+      try {
+        this.ensure(id)
+      } catch (error) {
+        if (error instanceof LeaseLostError) throw error
+        ;(log ?? console.error)(`업무 토큰을 준비하지 못했습니다: ${id}`, error)
+        const message = error instanceof Refused ? error.message : '업무 토큰을 준비하지 못했습니다'
+        writeTx(this.ctx, () => appendEvent(db, { type: 'works.token_failed', workId: id, payload: { message } }, clock.now()))
+      }
+    }
+  }
+
+  /**
+   * 업무의 상태나 정의를 바꾸는 write와 토큰을 한 트랜잭션에서 맞춘다.
+   * 토큰 파일을 저장하지 못하면 write도 되돌리고 Refused를 던진다. 토큰 없이 켜진 업무가 남지 않는다.
+   */
+  during(workId: string, write: () => void): void {
+    let matching = false
+    try {
+      writeTx(this.ctx, () => {
+        write()
+        matching = true
+        this.match(workId)
+      })
+    } catch (error) {
+      // 파일만 바뀌고 DB는 되돌아갔을 수 있다.
+      if (matching && !(error instanceof LeaseLostError)) this.afterFailure(workId)
+      throw error
+    }
+    this.removeUnused(workId)
+  }
+
+  /** 토큰의 업무 id. 모르거나 폐기했거나 종류가 다르면 undefined */
+  check(token: string, kind: TokenKind): string | undefined {
+    if (!TOKEN.test(token)) return undefined
+    const given = Buffer.from(sha256(token), 'hex')
+    const rows = this.ctx.db
+      .prepare(
+        `SELECT t.token_hash AS hash, t.work_id AS workId FROM work_tokens t JOIN works w ON w.id = t.work_id
+         WHERE t.kind = ? AND t.revoked_at IS NULL AND w.status IN ('active', 'paused') AND w.purged_at IS NULL`,
+      )
+      .all(kind) as { hash: string; workId: string }[]
+    let found: string | undefined
+    for (const { hash, workId } of rows) {
+      const saved = Buffer.from(hash, 'hex')
+      if (saved.length === given.length && timingSafeEqual(saved, given)) found = workId
+    }
+    return found
+  }
+
+  /** issue는 있어야 하는 것, keep은 있는 것을 그대로 두는 것, none은 없어야 하는 것이다. */
+  private wanted(workId: string): 'issue' | 'keep' | 'none' {
+    const work = this.ctx.db
+      .prepare(
+        `SELECT w.status, w.purged_at, v.definition FROM works w
+         JOIN work_versions v ON v.work_id = w.id AND v.version = w.current_version WHERE w.id = ?`,
+      )
+      .get(workId) as { status: string; purged_at: number | null; definition: string } | undefined
+    if (!work || work.purged_at !== null || (work.status !== 'active' && work.status !== 'paused')) return 'none'
+    const agent = hasAgentStep(work.definition)
+    if (agent === false) return 'none'
+    return agent && work.status === 'active' ? 'issue' : 'keep'
+  }
+
+  private match(workId: string): void {
+    const wanted = this.wanted(workId)
+    if (wanted === 'keep') return
+    for (const kind of KINDS) {
+      if (wanted === 'none') {
+        this.revokeOthers(workId, kind)
+        continue
+      }
+      let hash = this.savedHash(workId, kind)
+      if (hash === undefined || !this.accepts(workId, kind, hash)) {
+        hash = sha256(this.writeNew(workId, kind))
+        this.ctx.db
+          .prepare('INSERT INTO work_tokens (token_hash, work_id, kind, issued_at) VALUES (?, ?, ?, ?)')
+          .run(hash, workId, kind, this.ctx.clock.now())
+      }
+      this.revokeOthers(workId, kind, hash)
+    }
+  }
+
+  private accepts(workId: string, kind: TokenKind, hash: string): boolean {
+    return this.ctx.db
+      .prepare('SELECT 1 FROM work_tokens WHERE token_hash = ? AND work_id = ? AND kind = ? AND revoked_at IS NULL')
+      .get(hash, workId, kind) !== undefined
+  }
+
+  /** keep만 남긴다. */
+  private revokeOthers(workId: string, kind: TokenKind, keep = ''): void {
+    this.ctx.db
+      .prepare('UPDATE work_tokens SET revoked_at = ? WHERE work_id = ? AND kind = ? AND revoked_at IS NULL AND token_hash <> ?')
+      .run(this.ctx.clock.now(), workId, kind, keep)
+  }
+
+  /** 아무도 읽을 수 없게 된 토큰이 통하지 않게 한다. 여기서 또 실패해도 먼저 난 오류를 알리는 것이 중요하다. */
+  private afterFailure(workId: string): void {
+    try {
+      writeTx(this.ctx, () => {
+        for (const kind of KINDS) this.revokeOthers(workId, kind, this.savedHash(workId, kind))
+      })
+    } catch (error) {
+      // DB를 닫았으면 Hub가 꺼진 것과 같다. 다음 Hub가 맞춘다.
+      if (this.ctx.db.open) (this.ctx.log ?? console.error)(`업무 토큰을 폐기하지 못했습니다: ${workId}`, error)
+      return
+    }
+    this.removeUnused(workId)
+  }
+
+  /** 폐기한 토큰의 파일을 지운다. 이미 통하지 않으므로 실패해도 남기기만 한다. Hub가 뜰 때 다시 지운다. */
+  private removeUnused(workId: string): void {
+    try {
+      if (this.wanted(workId) !== 'none') return
+      // 커밋한 뒤 다른 Hub가 이어받아 새로 만들었을 수 있다.
+      assertLease(this.ctx)
+      for (const kind of KINDS) {
+        const file = this.file(workId, kind)
+        for (const path of [file, `${file}.tmp`]) rmSync(path, { force: true })
+      }
+    } catch (error) {
+      if (this.ctx.db.open) (this.ctx.log ?? console.error)(`폐기한 업무 토큰의 파일을 지우지 못했습니다: ${workId}`, error)
+    }
+  }
+
+  private file(workId: string, kind: TokenKind): string {
+    // 링크면 다른 업무나 다른 곳의 파일을 쓰거나 지우게 된다.
+    assertNotLink(this.folder(workId))
+    return resolveInside(this.dir, `${workId}/${kind}.token`)
+  }
+
+  /** 파일이 없으면 undefined, 읽지 못하면 Refused */
+  private savedHash(workId: string, kind: TokenKind): string | undefined {
+    try {
+      return sha256(readFileSync(this.file(workId, kind), 'utf8'))
+    } catch (error) {
+      if (MISSING.has((error as NodeJS.ErrnoException).code ?? '')) return undefined
+      throw this.failure(workId, '읽을', error)
+    }
+  }
+
+  /** 트랜잭션 안에서만 부른다. 쓰는 Hub가 하나라서 임시 이름이 겹치지 않는다. */
+  private writeNew(workId: string, kind: TokenKind): string {
+    const token = randomBytes(32).toString('hex')
+    try {
+      const file = this.file(workId, kind)
+      const temp = `${file}.tmp`
+      mkdirSync(this.folder(workId), { recursive: true })
+      try {
+        // 남아 있던 것이 링크여도 따라가서 쓰지 않는다.
+        rmSync(temp, { force: true })
+        writeFileSync(temp, token, { flag: 'wx', mode: 0o600 })
+        renameSync(temp, file)
+      } catch (error) {
+        try {
+          rmSync(temp, { force: true })
+        } catch {
+          // 저장하지 못한 이유가 더 중요하다. DB에 없는 토큰이라 남아도 통하지 않는다.
+        }
+        throw error
+      }
+    } catch (error) {
+      throw this.failure(workId, '저장할', error)
+    }
+    return token
+  }
+
+  private failure(workId: string, what: string, error: unknown): Refused {
+    if (error instanceof Refused) return error
+    const { code } = error as NodeJS.ErrnoException
+    return new Refused(`업무 토큰 파일을 ${what} 수 없습니다${code ? ` [${code}]` : ''}: ${this.folder(workId)}`, { cause: error })
+  }
+}

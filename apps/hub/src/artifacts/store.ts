@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, copyFileSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isInsidePath } from '@hub/protocol'
+import { Refused } from '../errors.ts'
 
 const SHA256 = /^[0-9a-f]{64}$/
 
@@ -82,6 +83,12 @@ function exists(path: string): boolean {
 export function contains(folder: string, path: string): boolean {
   const rel = relative(folder, path)
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+export function assertNotLink(path: string): void {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new Refused(`링크인 폴더에는 저장할 수 없습니다: ${path}`)
+  }
 }
 
 /** base 안의 절대 경로를 돌려준다. base 밖이거나 링크로 빠져나가면 오류다. */

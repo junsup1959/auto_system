@@ -2,8 +2,9 @@
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
+import type { Duplex } from 'node:stream'
 import { emptyBodySchema, loginBodySchema, type Me, type Problem } from '@hub/protocol'
-import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, LogController } from 'fastify'
 import type { ArtifactStore } from '../artifacts/store.ts'
 import type { Auth, Session } from '../auth/auth.ts'
 import type { Settings } from '../config.ts'
@@ -11,8 +12,10 @@ import { type Ctx, LeaseLostError } from '../db/lease.ts'
 import type { Engine } from '../engine/engine.ts'
 import { UnsupportedStep } from '../engine/steps/handler.ts'
 import { NotFound, Refused } from '../errors.ts'
+import { withoutRepeats } from '../loop.ts'
+import type { WorkTokens } from '../session/tokens.ts'
 import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
-import { answerSocket, checkRequest, clientIp, HEADERS, sessionCookie, TAKEN_OVER } from './boundary.ts'
+import { answerSocket, checkRequest, clientIp, HEADERS, sessionCookie, TAKEN_OVER, tokenKindOf, type Verdict } from './boundary.ts'
 import { attachEvents, CLOSE_MS } from './events.ts'
 import { BadRequest, parseBody, StoredDefinition } from './parse.ts'
 import { runRoutes } from './runs.ts'
@@ -22,6 +25,8 @@ declare module 'fastify' {
   interface FastifyRequest {
     /** 로그인이 필요한 경로에는 항상 있다. */
     session?: Session
+    /** 토큰으로 확인한 업무 id. /hooks 아래의 경로에는 항상 있다. */
+    work?: string
   }
 }
 
@@ -33,10 +38,13 @@ export interface Ready {
 export interface ServerDeps {
   ctx: Ctx
   auth: Auth
+  tokens: WorkTokens
   works: Works
   engine: Engine
   artifacts: ArtifactStore
   settings: Settings
+  /** bridge의 연결 요청(/session)을 받는다. workId는 토큰으로 확인한 업무다. 없으면 404로 답한다. */
+  session?(req: IncomingMessage, socket: Duplex, head: Buffer, workId: string): void
   /** 상태를 바꾼 뒤 부른다. 엔진이 바로 다음 일을 한다. */
   kick(): void
   ready(): Promise<Ready>
@@ -93,22 +101,55 @@ function errorText(error: unknown): string {
   return `${error.stack ?? error.message}${cause}`
 }
 
+/** 요청을 표에 넣어 본다. HTTP와 upgrade가 함께 쓴다. */
+type Check = (req: IncomingMessage) => Verdict
+
 /** 표를 통과했으면 true. 아니면 거절을 보낸다. */
-function admit(request: FastifyRequest, reply: FastifyReply, deps: ServerDeps): boolean {
+function admit(request: FastifyRequest, reply: FastifyReply, deps: ServerDeps, check: Check): boolean {
   reply.headers(HEADERS)
-  const verdict = checkRequest(request.raw, deps)
+  const verdict = check(request.raw)
   if (verdict.ok && deps.lost?.()) {
     reply.header('connection', 'close').code(503).send({ error: TAKEN_OVER })
     return false
   }
   if (verdict.ok) {
     request.session = verdict.session
+    request.work = verdict.work
     return true
   }
   // 보내지 않은 본문이 다음 요청으로 읽히지 않게 닫는다.
   if (request.raw.headers.expect !== undefined) reply.header('connection', 'close')
   reply.code(verdict.status).send({ error: verdict.error })
   return false
+}
+
+/** WebSocket 연결 요청을 받는 한 곳. 검사한 뒤 경로에 따라 넘긴다. */
+function attachUpgrades(app: FastifyInstance, deps: ServerDeps, check: Check, events: ReturnType<typeof attachEvents>): void {
+  function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    const verdict = check(req)
+    if (!verdict.ok) return answerSocket(socket, verdict.status, verdict.error)
+    if (deps.lost?.()) return answerSocket(socket, 503, TAKEN_OVER, { 'retry-after': '30' })
+    // 표를 통과했어도 여기서 열 수 있는 것은 이 둘뿐이다.
+    const { session, work } = verdict
+    const path = (req.url ?? '').split('?', 1)[0]
+    const open = path === '/ws' && session ? () => events.upgrade(req, socket, head, session)
+      : path === '/session' && work !== undefined && deps.session ? () => deps.session!(req, socket, head, work)
+      : undefined
+    if (!open) return answerSocket(socket, 404, '없는 주소입니다')
+    if (req.method !== 'GET') return answerSocket(socket, 405, 'GET만 받습니다', { allow: 'GET' })
+    open()
+  }
+  app.server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    // Node는 여기서 넘긴 소켓의 오류를 더는 받지 않는다. 받는 곳이 없으면 Hub가 꺼진다.
+    socket.on('error', () => {})
+    try {
+      upgrade(req, socket, head)
+    } catch (error) {
+      const reqId = randomUUID()
+      app.log.error({ err: error, reqId }, '연결 요청을 처리하지 못했습니다')
+      answerSocket(socket, 500, `내부 오류입니다 (요청 번호 ${reqId})`)
+    }
+  })
 }
 
 /** 열지는 않는다. */
@@ -120,6 +161,8 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // Host가 없는 요청도 Node 대신 표가 거절해 답의 모양이 같다.
     http: { requireHostHeader: false },
     genReqId: () => randomUUID(),
+    // hook은 도구를 쓸 때마다 온다. 요청마다 남기지 않고 거절과 오류만 남긴다.
+    logController: new LogController({ disableRequestLogging: (request) => tokenKindOf(request.url) !== undefined }),
     logger: deps.log
       ? {
           stream: deps.log,
@@ -134,7 +177,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     // 읽을 수 없는 주소는 hook과 setErrorHandler를 거치지 않으므로 여기서 같은 표를 본다.
     frameworkErrors: (error, request, reply) => {
       try {
-        if (admit(request, reply, deps)) answerError(error, request, reply)
+        if (admit(request, reply, deps, check)) answerError(error, request, reply)
       } catch (failure) {
         answerError(failure, request, reply)
       }
@@ -146,9 +189,18 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
       answerSocket(socket, status, '요청을 읽을 수 없습니다')
     },
   })
+  const logRefusal = withoutRepeats((what, reason) => app.log.warn(`${what}: ${reason as string}`))
+  // 업무 세션이 붙지 못하는 이유는 여기에만 남는다. 받은 글자는 남기지 않고, 같은 이유는 되풀이하지 않는다.
+  function check(req: IncomingMessage): Verdict {
+    const verdict = checkRequest(req, deps)
+    const kind = tokenKindOf(req.url)
+    if (!verdict.ok && kind) logRefusal(`${kind === 'bridge' ? '/session' : '/hooks'} 요청을 거절했습니다`, verdict.error)
+    return verdict
+  }
   // 다른 사이트의 양식은 text/plain으로 JSON 모양의 본문을 보낼 수 있다.
   app.removeContentTypeParser('text/plain')
   app.decorateRequest('session', undefined)
+  app.decorateRequest('work', undefined)
 
   // Node는 Expect가 있는 요청에 표를 거치지 않고 스스로 답한다(100 Continue, 417). 보통 요청처럼 받는다.
   const asRequest = (req: IncomingMessage, res: ServerResponse) => void app.server.emit('request', req, res)
@@ -156,7 +208,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.server.on('checkExpectation', asRequest)
 
   app.addHook('onRequest', async (request, reply) => {
-    if (!admit(request, reply, deps)) return reply
+    if (!admit(request, reply, deps, check)) return reply
     const { expect } = request.headers
     if (expect === undefined || request.raw.httpVersion !== '1.1') return
     if (CONTINUE.test(expect)) reply.raw.writeContinue()
@@ -167,6 +219,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   const events = attachEvents(app, deps)
   ctx.onCommit = events.notify
+  attachUpgrades(app, deps, check, events)
   // 서버는 모든 연결이 끝나야 닫힌다. 요청을 다 보내지 않는 연결은 스스로 끝나지 않으므로 기한 뒤에 끊는다.
   // closeAllConnections는 WebSocket으로 바꾼 연결을 빼놓아 직접 센다.
   const sockets = new Set<Socket>()

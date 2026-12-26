@@ -75,6 +75,8 @@ export function hubPaths(root: string): {
   artifacts: string
   versions: string
   works: string
+  /** 업무마다 만드는 설정과 토큰 */
+  run: string
   dataDir: string
   jobs: string
 } {
@@ -85,6 +87,7 @@ export function hubPaths(root: string): {
     artifacts: join(dataDir, 'artifacts'),
     versions: join(dataDir, 'versions'),
     works: join(base, 'works'),
+    run: join(base, '.run'),
     dataDir,
     // Runner가 쓰는 위치와 어긋나지 않게 protocol의 함수로 만든다.
     jobs: dirname(jobDir(dataDir, 'x')),

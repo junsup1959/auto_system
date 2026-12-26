@@ -15,6 +15,7 @@ import { Engine } from './engine/engine.ts'
 import { Refused } from './errors.ts'
 import { Loop, withoutRepeats } from './loop.ts'
 import { RunnerClient } from './runner/client.ts'
+import { WorkTokens } from './session/tokens.ts'
 import { Works } from './works/works.ts'
 
 /** 꺼진 Hub의 자리를 새 Hub가 기다리는 시간의 상한 */
@@ -95,7 +96,8 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const paths = hubPaths(opts.root)
   const { workspaceRoot, limits } = settings
   const artifacts = new ArtifactStore(paths.artifacts)
-  const works = new Works(ctx, { works: paths.works, versions: paths.versions, workspaces: workspaceRoot, jobs: paths.jobs }, artifacts)
+  const tokens = new WorkTokens(ctx, paths.run)
+  const works = new Works(ctx, { works: paths.works, versions: paths.versions, workspaces: workspaceRoot, jobs: paths.jobs }, artifacts, tokens)
   const auth = new Auth(ctx)
   const runner = new RunnerClient({ dataDir: paths.dataDir })
   const logRunError = withoutRepeats((what, err) => log(what, err))
@@ -108,7 +110,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   let lost = false
   const kick = () => loop?.kick()
   const app = buildServer({
-    ctx, auth, works, engine, artifacts, settings, kick, log: opts.log, lost: () => lost,
+    ctx, auth, tokens, works, engine, artifacts, settings, kick, log: opts.log, lost: () => lost,
     async ready() {
       // DB도 읽어 본다.
       assertLease(ctx)
@@ -124,6 +126,8 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   if (opts.log) ctx.log = log
 
   try {
+    // 앞의 Hub가 토큰을 바꾸다 꺼졌을 수 있다. 세션이 붙기 전에 맞춘다.
+    tokens.ensureAll()
     await app.listen({ host: '127.0.0.1', port: settings.hub.port })
     opts.signal?.throwIfAborted()
   } catch (error) {

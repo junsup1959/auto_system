@@ -288,6 +288,16 @@ export function usesGitWorkspace(yamlText: string): boolean {
   }
 }
 
+/** 저장해 둔 정의에 agent 단계가 있는가. 지금 버전의 검증을 통과하지 않아도 읽는다. 해석할 수 없으면 undefined */
+export function hasAgentStep(yamlText: string): boolean | undefined {
+  try {
+    const { steps } = (YAML.parse(yamlText, { logLevel: 'error' }) ?? {}) as { steps?: unknown }
+    return Array.isArray(steps) ? steps.some((step) => step?.kind === 'agent') : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /** 저장해 둔 정의가 workId가 끝나기를 기다리는가(work_done 트리거). 해석할 수 없으면 아니라고 본다. */
 export function waitsFor(yamlText: string, workId: string): boolean {
   try {

@@ -15,7 +15,7 @@ export function setupApi() {
   h.clock.advance(1_800_000_000_000)
   const kick = vi.fn()
   const deps: ServerDeps = {
-    ctx: h.ctx, auth: new Auth(h.ctx), works: h.works, engine: h.engine, artifacts: h.artifacts,
+    ctx: h.ctx, auth: new Auth(h.ctx), tokens: h.tokens, works: h.works, engine: h.engine, artifacts: h.artifacts,
     settings: {
       hub: { port: 47801 }, web: { origins: [ORIGIN] }, workspaceRoot: h.dirs.workspaces,
       limits: { maxOpenSessions: 6, maxActiveSessions: 2, maxSubagentsPerWork: 2, ackTimeoutSec: 120 },

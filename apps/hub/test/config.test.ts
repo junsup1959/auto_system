@@ -113,6 +113,7 @@ test('작업 공간은 hubPaths에 없고, 나머지는 운영 폴더 아래다'
     artifacts: join(root, 'data', 'artifacts'),
     versions: join(root, 'data', 'versions'),
     works: join(root, 'works'),
+    run: join(root, '.run'),
     dataDir: join(root, 'data'),
     jobs: join(root, 'data', 'runner', 'jobs'),
   })
