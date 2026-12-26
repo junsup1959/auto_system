@@ -31,7 +31,7 @@ const STOP_MS = 50
 
 let h: Hub
 /** 실행마다 난 오류를 받은 순서대로. 받는 곳을 정한 시험에서만 쓴다. */
-let reported: [string, string][]
+let reported: [string | undefined, string][]
 /** 붙잡은 복사를 모두 놓는다. */
 let releases: (() => void)[]
 beforeEach(() => {

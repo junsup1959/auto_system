@@ -21,6 +21,10 @@ export interface RunRow {
   work_status: WorkStatus
 }
 
+/** RunRow를 읽는 SQL. 뒤에 WHERE를 붙인다. */
+export const RUN_SQL =
+  'SELECT r.id, r.work_id, r.version, r.status, w.status AS work_status FROM runs r JOIN works w ON w.id = r.work_id'
+
 /** 단계 하나를 처리하는 데 필요한 것. DB에서 방금 읽은 값이다. */
 export interface Task {
   run: RunRow

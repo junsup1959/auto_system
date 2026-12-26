@@ -113,7 +113,7 @@ test('준비하지 않고 이어 간 실행도 입력에 문제가 있으면 실
   expect(both()).toEqual(['failed', 'cancelled'])
 })
 
-test('세션을 기다리던 실행도 확인으로 넘기고, 이어 가면 같은 지시를 계속한다', async () => {
+test('세션을 기다리던 실행도 확인으로 넘기고, 이어 가면 이어서 진행을 보낸다', async () => {
   h.start(work([AGENT]))
   await h.tick()
   h.transport.offline('w')
@@ -127,7 +127,7 @@ test('세션을 기다리던 실행도 확인으로 넘기고, 이어 가면 같
   await h.tick()
   expect(complete()).toEqual(OK)
   await h.tick()
-  expect([h.run(), h.transport.sent.length]).toEqual(['succeeded', 1])
+  expect([h.run(), h.transport.sent.map((s) => s.msg.kind)]).toEqual(['succeeded', ['instruction', 'continue']])
 })
 
 test('승인을 기다리던 실행도 확인으로 넘기고, 이어 가면 새로 승인받는다', async () => {
@@ -180,7 +180,7 @@ test('모르는 메시지 상태면 확인으로 넘기고 보고를 거부하�
   await h.tick()
   expect(complete()).toEqual(OK)
   await h.tick()
-  expect([h.run(), h.transport.sent.length]).toEqual(['succeeded', 1])
+  expect([h.run(), h.transport.sent.map((s) => s.msg.kind)]).toEqual(['succeeded', ['instruction', 'continue']])
 })
 
 test('정의를 읽을 수 없으면 보고를 거부하고 아무것도 바꾸지 않는다', async () => {
@@ -247,7 +247,7 @@ test('버전 차이가 아닌 오류는 확인으로 감추지 않고 던진다'
 
 test('확인을 기다리지 않는 실행과, 지시를 보낸 적 없는 agent 단계는 이어 갈 수 없다', async () => {
   h.start(work([AGENT]))
-  expect(resume).toThrow('확인을 기다리는 실행이 아닙니다')
+  expect(resume).toThrow('기다리는 실행이 아닙니다')
   expect(() => h.engine.resumeRun('없음')).toThrow('실행이 없습니다')
   h.transport.offline('w')
   await h.tick()

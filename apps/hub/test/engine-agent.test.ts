@@ -346,7 +346,7 @@ test('취소한 실행의 보고를 거부한다', async () => {
   await h.tick()
   write('1')
   await h.engine.cancelRun(run, '그만')
-  expect(message()).toBe('cancelled')
+  expect(messages()[0]!.state).toBe('cancelled')
   expect(complete()).toEqual(refused('끝난 실행입니다 (cancelled)'))
   expect(fail()).toEqual(refused('끝난 실행입니다 (cancelled)'))
   expect(h.engine.ack('w', messages()[0]!.id)).toEqual(refused('끝난 실행입니다 (cancelled)'))
@@ -364,11 +364,11 @@ test('ack는 두 번 와도 받고, 취소한 메시지는 거부한다', async 
   expect(eventCount()).toBe(before)
   h.clock.advance(8 * 3600_000)
   await h.tick()
-  expect(message()).toBe('acked')
+  expect(messages()[0]!.state).toBe('acked')
   write('1')
   complete()
   expect(h.engine.ack('w', id)).toEqual(OK)
-  expect(message()).toBe('done')
+  expect(messages()[0]!.state).toBe('done')
   h.db.prepare("UPDATE messages SET state = 'cancelled'").run()
   expect(h.engine.ack('w', id)).toEqual(refused('취소'))
 })
@@ -537,7 +537,7 @@ test('끝난 단계의 지시는 다시 보내지 않는다', async () => {
   await h.tick()
   await h.engine.cancelRun(run, '그만')
   expect(() => h.engine.resend(messages()[0]!.id)).toThrow('cancelled')
-  expect([message(), sent().length]).toEqual(['cancelled', 1])
+  expect([messages()[0]!.state, sent().length]).toEqual(['cancelled', 1])
 })
 
 test('동시에 Claude를 쓰는 업무는 2개까지다', async () => {
@@ -1014,11 +1014,11 @@ test('ack한 세션을 적는다', async () => {
   expect(messages()[0]!.session_key).toBe('i2:s9')
 })
 
-test('확인 메시지와 세션의 답은 엔진이 보내지 않는다', async () => {
+test('확인 메시지는 엔진이 보내지 않는다', async () => {
   h.register(agentOnly())
-  const ids = [queue('probe'), queue('reply')]
+  const id = queue('probe')
   await h.tick()
-  expect([sent(), ids.map(stateOf)]).toEqual([[], ['queued', 'queued']])
+  expect([sent(), stateOf(id)]).toEqual([[], 'queued'])
 })
 
 test('지시가 아닌 메시지는 세션 자리를 쓰지 않는다', async () => {
@@ -1086,9 +1086,10 @@ test('앞의 메시지를 보내는 사이에 일시정지하거나 멈추면 �
 test('지시가 아닌 메시지도 전송 실패는 기록만 하고, ack가 없으면 unconfirmed가 되어 사용자가 다시 보낸다', async () => {
   const runId = h.start(agentOnly())
   await h.tick()
+  // 취소가 cancel을 넣는다.
   await h.engine.cancelRun(runId, '그만')
   h.transport.failing = true
-  const ids = [queue('cancel', { runId }), queue('note')]
+  const ids = [messages().at(-1)!.id, queue('note')]
   await h.tick()
   await h.tick()
   expect(h.events('messages.send_failed').map((e: { id: string }) => e.id)).toEqual(ids)

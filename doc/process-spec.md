@@ -1,7 +1,7 @@
 # 프로세스 정의서
 
-최종 수정일: 2026-12-26
-변경 요약: 죽은 git이 남긴 잠금을 지우고 커밋한다. 닫다가 실패하면 코드 1로 끝나고, 남는 로그인 실패 기록의 수에 한도를 둔다. Hub의 시작, 되풀이하는 일, lease를 잃었을 때, 종료의 순서를 더했다. 앞서 실시간 이벤트를 보내는 순서와 서버를 닫는 순서, HTTP 요청과 로그인 확인의 순서, 사용자 만들기 명령의 lease를 더했다.
+최종 수정일: 2026-12-27
+변경 요약: 세션이 새로 열리거나 한도, 확인으로 멈춘 뒤 agent 단계를 이어 가는 방법을 더했다. 취소를 세션에 알리고, 멈춘 뒤에 온 늦은 보고를 받고, 보고 없이 끝난 턴을 되묻고, 세션의 질문과 답을 처리한다. 이 요청을 보낼 실제 세션 연결(hook, bridge)은 아직 없다.
 
 지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진과 이를 띄우는 Hub 프로세스다. 다른 `action`, 실제 세션과의 연결, 배포 절차는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 Runner 프로세스가 있다. Hub와 Runner를 자동으로 띄우고 감시하는 프로세스는 아직 없다.
 
@@ -183,7 +183,7 @@
 | 메시지 | `sent`가 될 때마다 | `sent_at` |
 | 외부 반영 | 상태가 바뀔 때마다 | `updated_at` |
 
-실행이 `failed`나 `cancelled`가 되면 그 실행의 `queued`, `sent`, `unconfirmed`, `acked` 메시지를 같은 트랜잭션에서 `cancelled`로 바꾼다. 끝나지 않은 단계(`pending`, `running`, `waiting`, `needs_check`)도 `cancelled`로 바꾸고, 이 버전이 모르는 상태의 단계는 `needs_check`를 거쳐 취소한다. 이유는 실행을 끝낸 이유와 같다. 작업(`jobs`)은 바꾸지 않으며, 아직 `running`인 작업은 다음 tick이 정리하고 실제 결과를 적는다. `transition` 안에서 하므로 실행을 끝내는 모든 길에 적용된다. 그 실행의 `pending` 승인도 같은 곳에서 `invalidated`로 바꾼다. 실행이 `needs_check`가 될 때도 승인은 `invalidated`로 바꾼다. 상태를 알 수 없는 동안에는 승인할 수 없다.
+실행이 `failed`나 `cancelled`가 되면 그 실행의 `queued`, `sent`, `unconfirmed`, `acked` 메시지를 같은 트랜잭션에서 `cancelled`로 바꾼다. 세션에 멈추라고 알리는 `cancel` 메시지만 그대로 둔다. `succeeded`가 되면 보내지 않은(`queued`) `note`, `answer`, `nudge`만 `cancelled`로 바꾼다. 끝나지 않은 단계(`pending`, `running`, `waiting`, `needs_check`)도 `cancelled`로 바꾸고, 이 버전이 모르는 상태의 단계는 `needs_check`를 거쳐 취소한다. 이유는 실행을 끝낸 이유와 같다. 작업(`jobs`)은 바꾸지 않으며, 아직 `running`인 작업은 다음 tick이 정리하고 실제 결과를 적는다. `transition` 안에서 하므로 실행을 끝내는 모든 길에 적용된다. 그 실행의 `pending` 승인도 같은 곳에서 `invalidated`로 바꾼다. 실행이 `needs_check`가 될 때도 승인은 `invalidated`로 바꾼다. 상태를 알 수 없는 동안에는 승인할 수 없다.
 
 이벤트는 `type`이 `<kind>.status`, `payload`가 `{ id, from, to, reason, data }`다(`reason`, `data`는 넘기지 않으면 없다). `work_id`, `run_id`는 대상에서 찾아 채운다. 업무 이벤트와 실행에 속하지 않은 메시지의 이벤트는 `run_id`가 비어 있다.
 
@@ -192,6 +192,8 @@
 원본은 `apps/hub/src/engine/`이다. `Engine.tick()`은 부를 때마다 DB를 읽어 할 일을 정한다. 진행 상태는 DB에만 두므로 다시 시작한 뒤에도 같은 경로로 이어진다. 메모리에는 지금 하고 있는 입력 복사만 둔다.
 
 ### tick
+
+먼저 지시가 아닌 메시지(`cancel`, `note`, `answer`, `nudge`)를 넣은 순서대로 보낸다. 여기서 난 오류는 실행을 막지 않고, 실행 id 없이 `onRunError`에 알린다.
 
 1. 끝난 실행(`succeeded`, `failed`, `cancelled`)에 `running`으로 남은 작업을 정리한다(아래 "취소"). 끝난 실행에 `planned`로 남은 `file.publish`도 실제 파일에 맞춘다(아래 "`action` 단계").
 2. 진행 중인 실행을 만든 순서대로 하나씩 진행한다.
@@ -206,7 +208,7 @@
 - 한 실행의 오류는 다른 실행을 막지 않는다. `onRunError`가 없으면 모두 본 뒤 던진다(2건 이상이면 `AggregateError`). 여러 번 돌았으면 마지막에 본 오류만, 실행마다 하나씩 던진다. 그사이 풀린 실행은 알리지 않는다.
 - 돌 때마다 처음에, Runner의 답을 받은 뒤에, 작업을 죽이기 전에 lease를 확인한다. 쓸 것이 없어도 lease를 잃었으면 `LeaseLostError`로 멈춘다. lease를 잃었거나 DB를 읽지 못하는 것처럼 엔진 전체의 오류면 하던 복사를 모두 멈추라고 하고, 멈추기를 최대 5초(`stopMs`) 기다린 뒤 오류를 던진다. 멈춘 실행은 다음 `tick`이 처음부터 다시 복사한다. 원본을 읽는 요청이 돌아오지 않는 복사(끊긴 네트워크 폴더 등)는 그 요청이 끝날 때까지 다시 시작하지 않는다.
 - `Engine.stop()`은 하던 복사를 멈추고, 진행 중인 `tick`을 하던 단계까지만 하고 끝낸다. 최대 5초(`stopMs`) 기다리며, 그 뒤에 돌아온 복사는 임시 폴더만 지우고 DB는 읽지도 쓰지도 않는다. `stop` 뒤의 `tick`은 아무것도 시작하지 않는다.
-- 이 버전이 다룰 수 없는 것을 만나면 오류를 던지지 않고 실행을 `needs_check`로 바꾸며 이유를 남긴다. 읽을 수 없는 정의, 처리기가 없는 단계 종류(`collab`), `command`를 쓰는 `check`, `file.publish`가 아닌 `action`, 보여 줄 수 없는 `show`, 모르는 실행·단계·메시지 상태가 여기에 든다. 진행 중이던(`running`, `waiting`) 단계도 `needs_check`가 되고, 시작하지 않은 단계는 `pending`으로 둔다. `queued`나 `waiting_session`이던 실행은 `running`을 거친다. 이어 가는 방법은 아래 "`needs_check`에서 이어서 진행"에 있다.
+- 이 버전이 다룰 수 없는 것을 만나면 오류를 던지지 않고 실행을 `needs_check`로 바꾸며 이유를 남긴다. 읽을 수 없는 정의, 처리기가 없는 단계 종류(`collab`), `command`를 쓰는 `check`, `file.publish`가 아닌 `action`, 보여 줄 수 없는 `show`, 모르는 실행·단계·메시지 상태가 여기에 든다. 진행 중이던(`running`, `waiting`) 단계도 `needs_check`가 되고, 시작하지 않은 단계는 `pending`으로 둔다. `queued`나 `waiting_session`이던 실행은 `running`을 거친다. 이어 가는 방법은 아래 "`needs_check`와 `waiting_limit`에서 이어서 진행"에 있다.
 - 그 밖의 오류는 버그이므로 `needs_check`로 바꾸지 않고 던진다.
 - 일시정지한 업무는 새 실행과 새 단계를 시작하지 않는다. 이미 시작한 단계의 결과는 받고, 결과에 따른 재시도 준비와 실행 종료도 한다. 이미 시작한 단계의 복구(아래 표의 다시 시작)도 한다. 보내지 않은 지시는 다시 켤 때까지 보내지 않는다.
 
@@ -273,14 +275,51 @@
 | `sent_at`부터 `ackTimeoutSec`이 지남 | `unconfirmed`. 세션이 끊기거나 업무를 일시정지한 동안에도, 절전으로 시각이 건너뛰어도 같다. 늦은 `ack`와 보고는 받는다 |
 | 사용자가 `resend` | `unconfirmed`이고, 단계가 진행 중이고, 업무가 활성이고, 세션이 연결돼 있을 때만. `sent`와 새 `sent_at`을 저장한 뒤 같은 id와 본문을 보낸다 |
 | 진행 중에 세션이 끊김 | 실행이 `waiting_session`. 돌아오면 `running`이 되고 다시 보내지 않는다 |
+| 지시를 받은(`acked`) 세션이 아닌 다른 세션이 열림 | 아래 "이어서 진행"을 보낸다 |
 | 완료 보고 | 한 트랜잭션에서 산출물 사본과 기록, 결과, 메시지 `acked → done`, 단계 `succeeded`를 저장한다. 산출물이 없거나 비었거나 읽을 수 없으면 거부하고 단계는 `running`으로 둔다 |
 | 실패 보고 | 메시지를 `done`으로 두고 아래 "실패와 재시도"를 따른다 |
 
-- `waiting_session`에서 온 보고는 실행을 `running`으로 돌린 뒤 처리한다.
+- `waiting_session`, `waiting_limit`, `needs_check`에서 온 보고는 실행과 단계를 `running`으로 돌린 뒤 처리한다. 모두 한 트랜잭션이라, 산출물이 없어 거부하면 상태는 그대로다. 아직 보내지 않은 이어서 진행이 있으면 취소한다.
+- `waiting_input`에서 온 보고는 답을 기다리라고 알리고 거부한다. 사용자가 먼저 확정한 단계의 보고도 거부한다.
 - 세션 상태는 `sessionChanged`와 tick이 모두 맞춘다. `sessionChanged`는 상태만 바꾸고 보내지 않으므로 뒤에 `tick`을 불러야 한다. 보고를 받은 뒤 다음 단계로 가는 것도 tick이 한다.
 - 받을 수 있는 보고와 지시 본문은 [interface-spec.md](interface-spec.md)의 "지시와 보고"에 있다.
 
 모든 단계가 `succeeded`면 실행도 `succeeded`다.
+
+#### 이어서 진행 (`continue`)
+
+원본은 `apps/hub/src/engine/turns.ts`다. 이전 지시를 `cancelled`로 바꾸고 `continue`를 `queued`로 넣는 것을 한 트랜잭션에서 하므로, 도중에 꺼져도 잃거나 두 번 보내지 않는다. 그 뒤로는 이것이 그 단계의 지시이고 지시와 같은 방법으로 보낸다.
+
+| 때 | 조건 |
+|---|---|
+| 세션이 새로 열림 | 지시가 `acked`이고, 단계와 실행이 `running`이고, 연결된 세션의 `sessionKey`가 `ack`한 세션(`messages.session_key`)과 다르다. tick이 스스로 한다 |
+| 사용자가 `resumeRun` | 실행이 `needs_check`나 `waiting_limit`다. 지시가 `sent`, `unconfirmed`, `done`이어도 보낸다. 한 번도 보내지 않은 지시는 바꾸지 않고 그대로 보낸다 |
+
+- 본문에는 실행 폴더를 먼저 확인하라는 안내, 이 단계의 질문과 답, 원래 지시 전체가 들어간다. 여러 번 이어 가도 원래 지시는 한 번만 들어간다.
+- `sent`나 `unconfirmed`인 지시는 받았는지 모르므로 세션이 새로 열려도 스스로 보내지 않는다. 사용자가 다시 보내기나 이어서 진행을 고른다.
+- 다시 보내기(`resend`)는 그 단계의 지금 지시만 받는다.
+
+#### 턴의 끝과 조용한 세션
+
+| 상황 | 처리 |
+|---|---|
+| `turnEnded`: 지시가 `acked`인데 보고 없이 턴이 끝남 | 처음이면 `messages.report_asked` 이벤트를 남기고 되물을 글(`ask`)을 돌려준다. 같은 지시에서 또 끝나면 단계와 실행이 `needs_check`다 |
+| `turnFailed`: 턴이 `rate_limit`로 끝남 | 실행이 `waiting_limit`. 단계는 `running` 그대로다. 사용자가 `resumeRun`으로 이어 간다 |
+| `turnFailed`: 그 밖의 오류 | 단계와 실행이 `needs_check`. 오류의 앞 200자를 이유에 남긴다 |
+| 30분 동안 조용함 | `nudge`를 넣고 지시의 `nudged_at`을 적는다. 지시마다 한 번이다 |
+
+- 되물었는지는 이벤트에서 읽으므로 Hub가 다시 떠도 한 번이다. 이어서 진행은 새 지시라 다시 센다.
+- 지시가 아직 `sent`이거나, 실행이 `waiting_input`이거나, 새로 열린 세션이 아직 이어서 진행을 받지 않았으면 `turnEnded`는 아무것도 하지 않는다. `turnFailed`는 `ack` 전에 한도에 걸릴 수 있어 `sent`와 `unconfirmed`에서도 처리한다.
+- 백그라운드 서브에이전트가 남은 `Stop`을 거르는 것은 부르는 쪽이 한다.
+- 30분은 `sessions.last_seen_at`, 지시를 보낸 때, 실행 상태가 마지막으로 바뀐 때 가운데 가장 늦은 것부터 센다. 답을 기다린 시간은 세지 않는다. 30분은 자체 결정이다.
+
+#### 질문과 답
+
+1. `askDecision`은 한 트랜잭션에서 `approvals`에 `kind`가 `decision`인 `pending` 행을 만들고 실행을 `waiting_input`으로 바꾼다. 단계는 `running` 그대로다. 질문의 내용은 `payload`에만 두고 이벤트에는 넣지 않는다.
+2. 같은 요청 id(`callId`)로 다시 오면 질문을 더 만들지 않고 받았다고 답한다. 같은 id로 다른 질문이 오거나, 앞의 질문에 답하기 전에 또 물으면 거부한다.
+3. `answerDecision`은 한 트랜잭션에서 승인을 `approved`로, 답을 `reason`에 적고, `answer` 메시지를 넣고, 실행을 `running`으로 바꾼다. 선택지가 있으면 그중 하나여야 하고, 없으면 글로 답한다. 이미 답했으면 바꾸지 않고 `applied: false`를 돌려준다.
+
+질문과 선택지는 합쳐서, 답은 따로 10,000자까지다(자체 결정). 실행이 `needs_check`가 되거나 끝나면 답하지 않은 질문은 `invalidated`가 되고, 이어서 진행의 본문에는 답을 받지 못했다고 적는다.
 
 ### `approval` 단계
 
@@ -362,6 +401,7 @@ Hub가 꺼지면 새 Hub가 lease를 얻고(이전 lease가 만료됐거나 hold
 | 작업이 도는 중이거나 끝난 뒤 | Runner의 답을 이어받는다. Runner도 함께 꺼져 결과를 잊었으면 위와 같다 |
 | 지시를 `queued`로 저장한 뒤 | 보낸다 |
 | 지시를 `sent`로 저장한 뒤 보내기 전, 보낸 뒤 | 스스로 다시 보내지 않는다. 받은 세션의 보고는 그대로 받고, 받지 못했으면 제한 시간 뒤 `unconfirmed`가 되어 사용자가 다시 보낸다 |
+| 이전 지시를 취소하고 이어서 진행을 `queued`로 저장한 뒤 | 이어서 진행을 보낸다 |
 | `ack`, 보고, 판정을 저장한 뒤 답하기 전 | 같은 요청이 다시 오면 바꾸지 않고 저장된 결과로 답한다 |
 | 저장할 경로를 정한 뒤 복사하기 전 | 같은 경로로 복사한다 |
 | 복사하는 중 | 일부만 써진 파일이 있으면 `needs_check` |
@@ -381,7 +421,7 @@ Hub가 꺼지면 새 Hub가 lease를 얻고(이전 lease가 만료됐거나 hold
 
 세션의 `ack`, 보고는 `Refused`를 `{ ok: false, error }`로 답하지만, `ForbiddenTransition`은 상태를 확인한 뒤의 버그이므로 던진다.
 
-`apps/hub/test/e2e-crash*.test.ts`가 주간 보고서 업무를 끝까지 실행하며 모든 쓰기 직후에 한 번씩 Hub를 끄고, 끝난 뒤 파일이 하나이고 승인한 내용과 같은지, 스크립트와 지시가 되풀이되지 않았는지, 끝나지 않은 기록이 없는지 확인한다. 수정 요청과 그 뒤의 검사 실패, 검사 실패 뒤 재시도, 전송 실패, 되풀이할 수 없는 스크립트도 같은 방법으로 확인한다.
+`apps/hub/test/e2e-crash*.test.ts`가 주간 보고서 업무를 끝까지 실행하며 모든 쓰기 직후에 한 번씩 Hub를 끄고, 끝난 뒤 파일이 하나이고 승인한 내용과 같은지, 스크립트와 지시가 되풀이되지 않았는지, 끝나지 않은 기록이 없는지 확인한다. 수정 요청과 그 뒤의 검사 실패, 검사 실패 뒤 재시도, 전송 실패, 지시를 받은 뒤 세션이 새로 열림, 되풀이할 수 없는 스크립트도 같은 방법으로 확인한다.
 
 작업이 도는 중에는 쓰기가 없으므로 Runner도 함께 꺼진 경우는 자리를 정해 따로 확인한다(`e2e-crash-scripts.test.ts`). `collect`, `verify`, `render`마다 Runner가 작업을 시작한 뒤, 그리고 Runner의 `exited` 답을 받고 기록하기 전에 둘 다 끈다. `check`이거나 `idempotent: true`면 한 번 더 실행해 모두 두 번이고, 아니면 한 번만 실행하고 `needs_check`가 되어 사용자의 성공, 실패 확정을 따른다.
 
@@ -436,7 +476,7 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 
 ### 취소
 
-`cancelRun`은 실행, 끝나지 않은 단계, 끝나지 않은 메시지를 한 트랜잭션에서 `cancelled`로 바꾼 뒤 작업을 죽인다. 이 버전이 모르는 상태의 실행과 단계는 같은 트랜잭션에서 `needs_check`를 거쳐 취소한다. 정의를 읽지 않으므로 읽을 수 없는 정의의 실행도 취소한다. 이미 끝난 실행이면 `ForbiddenTransition`이다. 그 뒤에 온 `ack`와 보고는 거부한다. 세션에 취소를 알리지는 않는다. 죽이지 못했거나 그 전에 Hub가 꺼지면, tick이 Runner가 `exited`나 `unknown`이라고 답할 때까지 다시 죽인다. 늦게 온 결과는 `jobs` 행만 고친다.
+`cancelRun`은 실행, 끝나지 않은 단계, 끝나지 않은 메시지를 한 트랜잭션에서 `cancelled`로 바꾼 뒤 작업을 죽인다. 이 버전이 모르는 상태의 실행과 단계는 같은 트랜잭션에서 `needs_check`를 거쳐 취소한다. 정의를 읽지 않으므로 읽을 수 없는 정의의 실행도 취소한다. 이미 끝난 실행이면 `ForbiddenTransition`이다. 그 뒤에 온 지시의 `ack`와 보고는 거부한다. 끝나지 않은 단계의 지시를 보낸 적이 있으면 같은 트랜잭션에서 `cancel` 메시지를 넣는다. 그래서 바로 뒤에 꺼져도 다시 뜬 Hub가 보낸다. 보내지 않은 지시만 있었거나 보고를 마쳤으면 넣지 않는다. 지시를 받은 세션이 아닌 새 세션이 연결돼도 보낸다. `cancel`이 `queued`, `sent`, `unconfirmed`인 동안 `toolsBlocked`가 그 업무의 도구를 막을 이유를 주고, `ack`가 오면 풀린다. 죽이지 못했거나 그 전에 Hub가 꺼지면, tick이 Runner가 `exited`나 `unknown`이라고 답할 때까지 다시 죽인다. 늦게 온 결과는 `jobs` 행만 고친다.
 
 앞에서 Runner가 모른다고 해 `unknown`으로 닫은 작업도 스크립트가 실제로는 돌고 있을 수 있다. 그래서 취소하는 트랜잭션에서 그 실행의 `unknown` 작업을 모두 `running`으로 되돌리고 작업마다 `jobs.status`를 한 번 남긴 뒤 위와 같이 정리한다. Runner가 여전히 모르면 다시 `unknown`으로 닫고 더 묻지 않는다. Runner에 닿지 못하면 닿을 때까지 tick마다 다시 묻는다. `failed` 확정도 같다.
 
@@ -463,15 +503,15 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 - `failed`: `onFail`을 따르지 않고 실행을 `failed`로 끝낸다. 스크립트가 아직 돌고 있으면 tick이 끝낸다(위의 "취소").
 - 정의를 읽을 수 없으면 `succeeded`는 그 이유를 알리고 거부한다. `failed`는 받으며, `action` 단계면 그 단계의 끝나지 않은 `file.publish`를 찾아 함께 `failed`로 둔다.
 
-### `needs_check`에서 이어서 진행
+### `needs_check`와 `waiting_limit`에서 이어서 진행
 
-`resumeRun`은 결과를 정하지 않고, `needs_check`인 실행을 한 트랜잭션에서 `running`으로 돌린다. 새 버전에서 이전 버전으로 되돌렸을 때 멈춘 실행을, 그 정의와 상태를 아는 버전으로 돌아간 뒤 잇는 데 쓴다. 스스로 이어 가지는 않으며 사용자가 고른다. (자체 결정)
+`resumeRun`은 결과를 정하지 않고, `needs_check`나 `waiting_limit`인 실행을 한 트랜잭션에서 `running`으로 돌린다. 그 밖의 상태는 거부한다. 새 버전에서 이전 버전으로 되돌렸을 때 멈춘 실행을, 그 정의와 상태를 아는 버전으로 돌아간 뒤 잇는 데 쓴다. 스스로 이어 가지는 않으며 사용자가 고른다. (자체 결정)
 
 | `needs_check`인 단계 | 그 뒤 tick이 하는 일 |
 |---|---|
 | 없음(시작하기 전에 멈춤) | 다음 `pending` 단계를 시작한다. 입력을 준비하기 전이었으면(`runs.prepared`가 없음) 준비부터 한다 |
 | `script`, `check` | `running`으로 돌리고 Runner에 다시 묻는다. Runner도 모르면 위의 `unknown`과 같다 |
-| `agent` | `running`으로 돌리고 같은 지시를 계속 기다린다. 다시 보내지 않는다. 지시를 만든 기록이 없으면 거부한다 |
+| `agent` (`waiting_limit`이면 `running`인 단계) | `running`으로 돌리고 위의 "이어서 진행"을 보낸다. 지시를 만든 기록이 없으면 거부한다 |
 | `approval` | `waiting`으로 돌리고 새 승인을 만든다 |
 | `action` | `running`으로 돌리고 외부 반영 기록을 따른다. 기록이 `needs_check`면 다시 `needs_check`가 되므로 `resolveStep`으로 확정한다 |
 

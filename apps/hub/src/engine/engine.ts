@@ -9,10 +9,10 @@ import { settleLeftover } from '../effects/publish.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
 import { readySteps, type StepRow } from './graph.ts'
-import { ackMessage, currentInstruction, deliverQueued, resendMessage } from './messages.ts'
+import { ackMessage, deliverQueued, resendMessage } from './messages.ts'
 import { isPrepared, prepareRun, runDir } from './prepare.ts'
 import {
-  type Deps, insertStep, latestSteps, needsCheck, type RunRow, type Step, type StepHandler, storeOutput, type Task,
+  type Deps, insertStep, latestSteps, needsCheck, RUN_SQL, type RunRow, type Step, type StepHandler, storeOutput, type Task,
   unreadable, UnsupportedStep,
 } from './steps/handler.ts'
 import { actionHandler } from './steps/action.ts'
@@ -20,6 +20,7 @@ import { acceptReport, agentHandler, syncSession } from './steps/agent.ts'
 import { approvalHandler } from './steps/approval.ts'
 import { closeUnknownJob, confirmProblem, DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob, reopenJobs } from './steps/job.ts'
 import { ENDED_SQL, isEnded, isKnownStatus, transition } from './transition.ts'
+import { answerDecision, askDecision, resumeInstruction, toolsBlocked, turnEnded, turnFailed } from './turns.ts'
 
 export interface Limits {
   maxActiveSessions: number
@@ -36,15 +37,16 @@ export interface EngineDeps {
   /** 확장자(소문자) -> 스크립트 경로 앞에 붙일 명령 */
   interpreters?: Record<string, string[]>
   limits?: Limits
-  /** 실행 하나를 진행하지 못했을 때 바로 부른다. 있으면 tick은 실행의 오류로 거부하지 않는다. */
-  onRunError?: (id: string, error: unknown) => void
+  /** 실행 하나를 진행하지 못했을 때 바로 부른다. 세션 메시지를 보내지 못했으면 id가 없다. 있으면 tick은 이 오류들로 거부하지 않는다. */
+  onRunError?: (id: string | undefined, error: unknown) => void
   /** 멈추라고 한 일이 끝나기를 기다리는 시간의 상한(ms) */
   stopMs?: number
 }
 
 /** 멈추기를 기다리다 만 일. doing은 단계의 종류나 하던 일의 이름이다. */
 export interface Unfinished {
-  runId: string
+  /** 한 실행의 일이 아니면 없다. */
+  runId?: string
   doing: string
 }
 
@@ -60,7 +62,6 @@ const HANDLERS: Partial<Record<Step['kind'], StepHandler>> = {
 }
 
 const UNKNOWN_STATUS = '이 버전이 모르는 상태입니다'
-const RUN = 'SELECT r.id, r.work_id, r.version, r.status, w.status AS work_status FROM runs r JOIN works w ON w.id = r.work_id'
 
 /** 끊긴 네트워크 드라이브의 읽기는 끝나지 않을 수 있다. Runner의 제한 시간(5초)과 같다. */
 const STOP_MS = 5000
@@ -236,19 +237,24 @@ export class Engine {
   }
 
   /**
-   * 사용자가 needs_check인 실행을 멈춘 자리에서 다시 진행하게 한다. 이 버전이 다룰 수 없어 멈춘 실행을 아는 버전에서 잇는다.
+   * 사용자가 needs_check나 waiting_limit인 실행을 멈춘 자리에서 다시 진행하게 한다. agent 단계에는 "이어서 진행"을 보낸다.
    * 결과를 정하지 않으므로, 여전히 알 수 없으면 다음 tick이 다시 needs_check로 둔다.
    */
   resumeRun(runId: string): void {
     const { ctx } = this.deps
     writeTx(ctx, () => {
-      if (this.run(runId).status !== 'needs_check') throw new Refused(`확인을 기다리는 실행이 아닙니다: ${runId}`)
+      const run = this.run(runId)
+      if (run.status !== 'needs_check' && run.status !== 'waiting_limit') {
+        throw new Refused(`확인이나 재개를 기다리는 실행이 아닙니다: ${runId} (${run.status})`)
+      }
       const why = { reason: '사용자가 이어서 진행' }
       const kindOf = ctx.db.prepare('SELECT kind FROM steps WHERE id = ?').pluck()
       for (const { id, status } of latestSteps(ctx, runId)) {
-        if (status !== 'needs_check') continue
+        // 한도에 걸린 단계는 running 그대로다.
+        if (status !== 'needs_check' && status !== 'running') continue
         const kind = kindOf.get(id) as string
-        if (kind === 'agent' && !currentInstruction(ctx, id)) throw new Refused(`지시를 만든 기록이 없어 이어 갈 수 없습니다: ${id}`)
+        if (kind === 'agent') resumeInstruction(ctx, run, id, why.reason)
+        if (status === 'running') continue
         transition(ctx, 'step', id, 'running', why)
         // 다음 tick이 새 승인을 만든다.
         if (kind === 'approval') transition(ctx, 'step', id, 'waiting', why)
@@ -282,10 +288,38 @@ export class Engine {
     resendMessage(this.deps, messageId)
   }
 
+  /**
+   * 세션의 턴이 끝났다(Stop). ask가 있으면 Stop hook이 그 글로 턴을 이어 가게 한다.
+   * 백그라운드 서브에이전트나 명령이 아직 돌 때의 Stop과 서브에이전트의 이벤트는 부르는 쪽이 거른다.
+   */
+  turnEnded(workId: string): { ask?: string } {
+    return turnEnded(this.deps, workId)
+  }
+
+  /** 세션의 턴이 오류로 끝났다(StopFailure). rate_limit이면 waiting_limit, 나머지는 needs_check다. */
+  turnFailed(workId: string, error: string): void {
+    turnFailed(this.deps, workId, error)
+  }
+
+  /** 세션의 질문. 같은 callId로 다시 불러도 질문은 하나다. */
+  askDecision(workId: string, a: { callId: string; runId: string; stepId: string; question: string; options: string[] }): ToolResult {
+    return askDecision(this.deps, workId, a)
+  }
+
+  /** 질문에 대한 사용자의 답. 보내는 것은 tick이 한다. */
+  answerDecision(approvalId: string, answer: string, by: { user: string }): DecideResult {
+    return answerDecision(this.deps, approvalId, answer, by)
+  }
+
+  /** 이 업무의 세션이 bridge 도구 외의 도구를 쓰면 안 되는 이유. 없으면 써도 된다. */
+  toolsBlocked(workId: string): string | undefined {
+    return toolsBlocked(this.deps, workId)
+  }
+
   /** 세션이 연결되거나 끊겼다. 상태만 맞추고 보내는 것은 tick이 한다. */
   sessionChanged(workId: string): void {
     if (typeof workId !== 'string') return
-    const runs = this.deps.ctx.db.prepare(`${RUN} WHERE r.work_id = ? AND r.status IN ('running', 'waiting_session')`).all(workId)
+    const runs = this.deps.ctx.db.prepare(`${RUN_SQL} WHERE r.work_id = ? AND r.status IN ('running', 'waiting_session')`).all(workId)
     for (const run of runs as RunRow[]) syncSession(this.deps, run)
   }
 
@@ -293,7 +327,7 @@ export class Engine {
     // ticking이 채워진 뒤에 시작한다.
     await Promise.resolve()
     // 여러 번 돌면 마지막에 본 결과만 알린다. 앞의 오류는 그사이 풀렸을 수 있다.
-    let failed = new Map<string, unknown>()
+    let failed = new Map<string | undefined, unknown>()
     try {
       while (!this.stopped && (this.again || this.copied || this.copies.size > 0)) {
         if (!this.again && !this.copied) {
@@ -349,14 +383,14 @@ export class Engine {
   }
 
   /** 모든 실행을 한 번씩 보고 실행마다 마지막 오류를 돌려준다. 한 실행의 오류가 다른 실행을 막지 않는다. */
-  private async pass(): Promise<Map<string, unknown>> {
+  private async pass(): Promise<Map<string | undefined, unknown>> {
     const { ctx } = this.deps
     const { db } = ctx
     assertLease(ctx)
-    const errors = new Map<string, unknown>()
-    const attempt = async (runId: string, work: () => Promise<void>) => {
+    const errors = new Map<string | undefined, unknown>()
+    const attempt = async (runId: string | undefined, work: () => Promise<void>, doing = '준비나 정리') => {
       if (this.stopped) return
-      this.doing = { runId, doing: '준비나 정리' }
+      this.doing = { runId, doing }
       try {
         await work()
       } catch (error) {
@@ -369,7 +403,7 @@ export class Engine {
       }
     }
 
-    await attempt('세션 메시지', () => deliverQueued(this.deps, () => this.stopped))
+    await attempt(undefined, () => deliverQueued(this.deps, () => this.stopped), '세션 메시지 보내기')
 
     const orphans = db
       .prepare(
@@ -424,7 +458,7 @@ export class Engine {
   private nextRuns(): RunRow[] {
     const queued = this.deps.ctx.db
       .prepare(
-        `${RUN} WHERE r.status = 'queued' AND w.status = 'active' AND NOT EXISTS (
+        `${RUN_SQL} WHERE r.status = 'queued' AND w.status = 'active' AND NOT EXISTS (
            SELECT 1 FROM runs o WHERE o.work_id = r.work_id AND o.status <> 'queued' AND o.status NOT IN ${ENDED_SQL})
          ORDER BY r.created_at, r.rowid`,
       )
@@ -508,7 +542,7 @@ export class Engine {
   }
 
   private run(runId: string): RunRow {
-    const row = this.deps.ctx.db.prepare(`${RUN} WHERE r.id = ?`).get(runId) as RunRow | undefined
+    const row = this.deps.ctx.db.prepare(`${RUN_SQL} WHERE r.id = ?`).get(runId) as RunRow | undefined
     if (!row) throw new NotFound(`실행이 없습니다: ${runId}`)
     return row
   }

@@ -7,10 +7,11 @@ import { Refused } from '../../errors.ts'
 import type { ToolResult } from '../engine.ts'
 import type { StepRow } from '../graph.ts'
 import {
-  answer, connected, currentInstruction, endedReason, expireAck, INSTRUCTION_SQL, MALFORMED, NO_SESSION, queueMessage,
-  runStatus, sendMessage,
+  answer, connected, currentInstruction, endedReason, expireAck, INSTRUCTION_SQL, MALFORMED, markAcked, NO_SESSION,
+  queueMessage, runStatus, sendMessage, wasDelivered,
 } from '../messages.ts'
 import { isKnownStatus, transition } from '../transition.ts'
+import { ANSWER_FIRST, nudgeQuiet, ownStep, queueContinue, reopened } from '../turns.ts'
 import {
   type Deps, failStep, latestSteps, needsCheck, outputOf, outputPath, type RunRow, type Step, type StepHandler,
   storeOutput, type Task, UnsupportedStep,
@@ -60,6 +61,11 @@ export const agentHandler: StepHandler = {
       return true
     }
     expireAck(deps, message)
+    if (run.status === 'running' && connected(deps, run.work_id) && reopened(deps, message)) {
+      writeTx(ctx, () => queueContinue(ctx, run, row.id, '세션이 새로 열렸습니다'))
+      return true
+    }
+    nudgeQuiet(deps, run, message)
     if (message.state === 'queued' && connected(deps, run.work_id)) {
       // 저장한 뒤에 세션이 끊겼거나 꺼졌으면 그사이 다른 업무가 자리를 썼을 수 있다.
       if (activeSessions(deps, { sentOnly: true }) >= limits.maxActiveSessions) return false
@@ -273,7 +279,13 @@ function malformed(r: Report): boolean {
   return typeof r.summary !== 'string' || !Array.isArray(r.outputs) || r.outputs.some((o) => typeof o !== 'string')
 }
 
-/** 세션의 완료, 실패 보고. 가장 최근 시도이고 진행 중일 때만 받는다. */
+const isConfirmed = (result: string | null): boolean =>
+  result !== null && (JSON.parse(result) as { confirmedBy?: string } | null)?.confirmedBy === 'user'
+
+/**
+ * 세션의 완료, 실패 보고. 가장 최근 시도이고 진행 중일 때만 받는다.
+ * 한도나 확인으로 멈춘 단계의 늦은 보고도 받는다. 세션은 일을 끝냈고 산출물은 여기서 확인한다.
+ */
 export function acceptReport(
   deps: Deps,
   loadTask: (runId: string, row: StepRow) => Task,
@@ -284,33 +296,39 @@ export function acceptReport(
   return answer(ctx, () => {
     if (typeof workId !== 'string' || malformed(report)) throw new Refused(MALFORMED)
     const { runId, stepId, done } = report
-    const step = ctx.db
-      .prepare(
-        `SELECT s.status, r.work_id FROM steps s JOIN runs r ON r.id = s.run_id
-         WHERE s.id = ? AND s.run_id = ? AND s.kind = 'agent'`,
-      )
-      .get(stepId, runId) as { status: string; work_id: string } | undefined
-    if (!step || step.work_id !== workId) throw new Refused(`이 업무에 없는 단계입니다: ${stepId}`)
+    const step = ownStep(ctx, workId, runId, stepId)
+    const confirmed = isConfirmed(step.result)
     // 실패는 바로 새 시도를 만들 수 있어 지난 시도인지 보기 전에 받는다.
-    if (done === 'failed' && step.status === 'failed') return
+    if (done === 'failed' && step.status === 'failed' && !confirmed) return
     const row = latestSteps(ctx, runId).find((r) => r.id === stepId)
-    if (row && done === 'succeeded' && step.status === 'succeeded') return
+    if (row && done === 'succeeded' && step.status === 'succeeded' && !confirmed) return
 
     const status = runStatus(ctx, runId)
     const over = endedReason(status)
     if (over) throw new Refused(over)
+    if (confirmed) throw new Refused(`사용자가 먼저 결과를 확정한 단계입니다: ${stepId}`)
     if (!row) throw new Refused(`지난 시도의 보고는 받지 않습니다: ${stepId}`)
-    if (step.status !== 'running' || (status !== 'running' && status !== 'waiting_session')) {
+    if (status === 'waiting_input') throw new Refused(ANSWER_FIRST)
+    const late = status === 'waiting_limit' || status === 'needs_check'
+    const open = step.status === 'running' || (late && step.status === 'needs_check')
+    if (!open || !(late || status === 'running' || status === 'waiting_session')) {
       throw new Refused(`보고를 받을 수 있는 단계가 아닙니다: ${stepId} (단계 ${step.status}, 실행 ${status})`)
     }
     const message = currentInstruction(ctx, stepId)
-    if (!message || message.state === 'queued') throw new Refused(`아직 보내지 않은 지시입니다: ${stepId}`)
+    if (!message || !wasDelivered(ctx, stepId)) throw new Refused(`아직 보내지 않은 지시입니다: ${stepId}`)
     if (!isKnownStatus('message', message.state)) throw new Refused(unknownMessage(message.state))
 
-    if (status === 'waiting_session') transition(ctx, 'run', runId, 'running', { reason: '세션이 보고했습니다' })
+    const why = { reason: '세션이 보고했습니다' }
+    if (step.status !== 'running') transition(ctx, 'step', stepId, 'running', why)
+    if (status !== 'running') transition(ctx, 'run', runId, 'running', why)
     const task = loadTask(runId, row)
-    if (message.state === 'sent' || message.state === 'unconfirmed') transition(ctx, 'message', message.id, 'acked')
-    transition(ctx, 'message', message.id, 'done')
+    if (message.state === 'queued') {
+      // 앞의 지시로 끝냈으므로 이어서 진행은 보내지 않는다.
+      transition(ctx, 'message', message.id, 'cancelled', why)
+    } else if (message.state !== 'done') {
+      if (message.state !== 'acked') markAcked(deps, message)
+      transition(ctx, 'message', message.id, 'done')
+    }
 
     if (report.done === 'failed') return failStep(ctx, task, cap(report.reason, MAX_TEXT))
     const problem = storeOutput(deps, task)

@@ -101,7 +101,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const logRunError = withoutRepeats((what, err) => log(what, err))
   const engine = new Engine({
     ctx, works, artifacts, runner, workspaceRoot, limits, transport: opts.transport ?? OFFLINE,
-    onRunError: (id, error) => logRunError(`실행을 진행하지 못했습니다: ${id}`, error),
+    onRunError: (id, error) => logRunError(id === undefined ? '세션에 메시지를 보내지 못했습니다' : `실행을 진행하지 못했습니다: ${id}`, error),
   })
   let loop: Loop | undefined
   const log = (what: string, err: unknown) => app.log.error({ err }, what)
@@ -162,7 +162,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
     const cleaned = running.stop()
     const errors: unknown[] = []
     const stopEngine = async () => {
-      for (const { runId, doing } of await engine.stop()) app.log.warn(`끝나기를 기다리다 그만뒀습니다: ${runId} ${doing}`)
+      for (const { runId, doing } of await engine.stop()) app.log.warn(`끝나기를 기다리다 그만뒀습니다: ${runId === undefined ? '' : `${runId} `}${doing}`)
     }
     // 하나가 실패해도 lease는 내려놓는다. 답을 못 받고 남은 요청은 닫힌 DB를 만나 오류로 끝나고 기록만 남는다.
     const steps = [

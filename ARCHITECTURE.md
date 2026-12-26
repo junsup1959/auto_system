@@ -695,7 +695,7 @@ Node로 실행하는 stdio MCP 서버다. Hub에는 WebSocket으로 **나가는*
 |---|---|
 | `ack(message_id)` | 수신 확인 |
 | `reply(message_id, text)` | 사용자에게 답변 |
-| `request_decision(question, options)` | 질문 등록 후 즉시 반환. 답은 채널로 도착 |
+| `request_decision(run_id, step_id, question, options)` | 질문 등록 후 즉시 반환. 답은 채널로 도착. 어느 단계의 질문인지 `run_id`와 `step_id`로 밝힌다 |
 | `complete_step(run_id, step_id, outputs, summary)` | 단계 완료 보고. 산출물은 Hub가 직접 확인 |
 | `fail_step(run_id, step_id, reason)` | 수행할 수 없음을 보고 |
 | `propose_definition(work_id, files)` | 업무 정의 변경안 제안. 사용자가 승인해야 반영된다. 파트장은 자기 업무만, 새 업무의 초안은 업무 설계 세션만 |

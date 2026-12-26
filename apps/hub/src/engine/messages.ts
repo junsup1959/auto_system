@@ -1,4 +1,4 @@
-// 세션과 주고받는 메시지의 조회, 보내기, 수신 확인(9.3). 지시와 이어서 진행을 언제 보낼지는 steps/agent.ts가 정한다.
+// 세션과 주고받는 메시지의 조회, 보내기, 수신 확인(9.3). 지시를 언제 보낼지는 steps/agent.ts가, 이어서 진행은 turns.ts가 정한다.
 import { randomUUID } from 'node:crypto'
 import type { MessageKind, MessageState, OutboundMessage } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
@@ -17,6 +17,9 @@ export interface MessageRow {
   body: string
   state: MessageState
   sent_at: number | null
+  /** ack한 세션 */
+  session_key: string | null
+  nudged_at: number | null
 }
 
 const OK: ToolResult = { ok: true }
@@ -45,10 +48,15 @@ export function currentInstruction({ db }: Ctx, stepId: string): MessageRow | un
     .get(stepId) as MessageRow | undefined
 }
 
+/** 이 단계의 지시를 하나라도 보냈는가. 이어서 진행이 아직 나가지 않았어도 세션은 앞의 지시로 일하고 있을 수 있다. */
+export function wasDelivered({ db }: Ctx, stepId: string): boolean {
+  return db.prepare(`SELECT 1 FROM messages WHERE step_id = ? AND ${INSTRUCTION_SQL} AND sent_at IS NOT NULL`).get(stepId) !== undefined
+}
+
 /** 보낼 메시지를 저장하고 id를 돌려준다. 보내는 것은 tick이 한다. writeTx 안에서만 부른다. */
 export function queueMessage(
   { db, clock }: Ctx,
-  m: { workId: string; runId?: string; stepId?: string; kind: MessageKind; body: string; requestId?: string },
+  m: { workId: string; runId?: string; stepId?: string; kind: Exclude<MessageKind, 'reply'>; body: string; requestId?: string },
 ): string {
   if (!inWriteTx(db)) throw new Error('queueMessage는 writeTx 안에서만 부를 수 있습니다')
   const id = randomUUID()
@@ -122,7 +130,14 @@ export function answer(ctx: Ctx, work: () => void): ToolResult {
   }
 }
 
-export function ackMessage({ ctx, transport }: Deps, workId: string, messageId: string): ToolResult {
+/** 받은 세션을 함께 적는다. ack 없이 온 보고와 질문도 지시를 받았다는 뜻이다. writeTx 안에서만 부른다. */
+export function markAcked({ ctx, transport }: Deps, { id, work_id: workId }: Pick<MessageRow, 'id' | 'work_id'>): void {
+  transition(ctx, 'message', id, 'acked')
+  ctx.db.prepare('UPDATE messages SET session_key = ? WHERE id = ?').run(transport.sessionKey(workId) ?? null, id)
+}
+
+export function ackMessage(deps: Deps, workId: string, messageId: string): ToolResult {
+  const { ctx } = deps
   return answer(ctx, () => {
     if (typeof workId !== 'string' || typeof messageId !== 'string') throw new Refused(MALFORMED)
     const message = findMessage(ctx, messageId)
@@ -132,8 +147,7 @@ export function ackMessage({ ctx, transport }: Deps, workId: string, messageId: 
     if (message.state !== 'sent' && message.state !== 'unconfirmed') {
       throw new Refused(`수신 확인을 받을 수 없는 메시지입니다: ${messageId} (${message.state})`)
     }
-    transition(ctx, 'message', messageId, 'acked')
-    ctx.db.prepare('UPDATE messages SET session_key = ? WHERE id = ?').run(transport.sessionKey(workId) ?? null, messageId)
+    markAcked(deps, message)
     if (SIDE_KINDS.includes(message.kind)) transition(ctx, 'message', messageId, 'done')
   })
 }
@@ -153,6 +167,7 @@ export function resendMessage(deps: Deps, messageId: string): void {
     if (over && !always) throw cannot(over)
     if (found.state !== 'unconfirmed') throw cannot(`메시지 상태 ${found.state}`)
     if (isInstruction(found.kind)) {
+      if (currentInstruction(ctx, found.step_id!)?.id !== found.id) throw cannot('새 지시로 바뀐 메시지')
       const step = ctx.db.prepare('SELECT status FROM steps WHERE id = ?').pluck().get(found.step_id) as string
       if (step !== 'running') throw cannot(`단계 상태 ${step}`)
       if (run !== 'running' && run !== 'waiting_session') throw cannot(`실행 상태 ${run}`)
