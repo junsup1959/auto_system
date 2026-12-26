@@ -258,7 +258,7 @@
 시작:
 
 1. 세션이 `offline`이면 단계를 `pending`으로 두고 실행을 `waiting_session`으로 바꾼다.
-2. 일하는 업무가 `maxActiveSessions`개면 `pending`으로 두고 다음 tick까지 기다린다. `agent` 단계가 `running`이고 세션이 연결된 업무만 센다. `script`와 `check`는 이 제한을 받지 않는다.
+2. 일하는 업무가 `maxActiveSessions`개면 `pending`으로 두고 다음 tick까지 기다린다. `agent` 단계가 `running`이고 세션이 연결된 업무만 센다. 질문의 답을 기다리는(`waiting_input`) 실행은 세지 않고, 한도에 걸린(`waiting_limit`) 실행은 센다. `script`와 `check`는 이 제한을 받지 않는다.
 3. 지난 시도의 파일을 `in/previous/<output>`에 넣고 `out/<output>`을 비운다.
    - 바로 앞 시도의 산출물을 완료로 받았으면 보관한 사본을 넣는다.
    - 바로 앞 시도가 지시를 받았고(`messages` 행이 있다), 산출물을 받지 못했고, `out/<output>`이 있으면 `.left/<output>`으로 옮긴 뒤 그것을 넣는다. `.left`의 파일은 다음에 산출물을 받을 때까지 남으므로, 도중에 꺼지거나 실패가 이어져도 잃지 않는다.
@@ -317,7 +317,7 @@
 
 1. `askDecision`은 한 트랜잭션에서 `approvals`에 `kind`가 `decision`인 `pending` 행을 만들고 실행을 `waiting_input`으로 바꾼다. 단계는 `running` 그대로다. 질문의 내용은 `payload`에만 두고 이벤트에는 넣지 않는다.
 2. 같은 요청 id(`callId`)로 다시 오면 질문을 더 만들지 않고 받았다고 답한다. 같은 id로 다른 질문이 오거나, 앞의 질문에 답하기 전에 또 물으면 거부한다.
-3. `answerDecision`은 한 트랜잭션에서 승인을 `approved`로, 답을 `reason`에 적고, `answer` 메시지를 넣고, 실행을 `running`으로 바꾼다. 선택지가 있으면 그중 하나여야 하고, 없으면 글로 답한다. 이미 답했으면 바꾸지 않고 `applied: false`를 돌려준다.
+3. `answerDecision`은 한 트랜잭션에서 승인을 `approved`로, 답을 `reason`에 적고, `answer` 메시지를 넣고, 실행을 `running`으로 바꾼다. 선택지가 있으면 그중 하나여야 하고, 없으면 글로 답한다. 이미 답했으면 바꾸지 않고 `applied: false`를 돌려준다. `answer`는 세션 자리를 보지 않고 보내므로, 기다리는 사이에 다른 업무가 자리를 썼으면 잠시 `maxActiveSessions`를 넘는다.
 
 질문과 선택지는 합쳐서, 답은 따로 10,000자까지다(자체 결정). 실행이 `needs_check`가 되거나 끝나면 답하지 않은 질문은 `invalidated`가 되고, 이어서 진행의 본문에는 답을 받지 못했다고 적는다.
 
@@ -500,7 +500,7 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 - `succeeded`: `output`이 있으면 `out/`에 비어 있지 않은 파일이 있어야 한다. 없으면 오류이고 상태는 그대로다. 실행은 `running`이 되어 다음 단계로 간다.
 - `approval` 단계는 `succeeded`로 확정할 수 없다. 승인은 `decide`로만 받는다.
 - `action` 단계는 외부 반영도 같은 트랜잭션에서 따라간다. `succeeded`면 `done`, `failed`면 `failed`다. 이미 `done`이면 그대로 둔다. 단계 결과와 `effects.result`에 `path`, `sha256`(승인한 내용), `found`, `foundAt`을 남긴다. `found`는 확정할 때 다시 본 것이 아니라 `foundAt`에 본 것이며 `matched`(같음), `differs`(다름), `missing`(없음), `unreachable`(읽을 수 없음)이다. 본 적이 없으면 단계 결과에 `not_checked`로 적고 `foundAt`은 없다. 저장을 시도한 기록이 없거나 `failed`면 `succeeded`로 확정할 수 없다. 대상 폴더의 파일은 건드리지 않는다.
-- `failed`: `onFail`을 따르지 않고 실행을 `failed`로 끝낸다. 스크립트가 아직 돌고 있으면 tick이 끝낸다(위의 "취소").
+- `failed`: `onFail`을 따르지 않고 실행을 `failed`로 끝낸다. 그 단계의 지시를 보낸 적이 있으면 취소와 같이 `cancel` 메시지를 넣고 `ack`까지 도구를 막는다. 세션이 스스로 실패를 보고해 끝난 실행에는 보내지 않는다. 스크립트가 아직 돌고 있으면 tick이 끝낸다(위의 "취소").
 - 정의를 읽을 수 없으면 `succeeded`는 그 이유를 알리고 거부한다. `failed`는 받으며, `action` 단계면 그 단계의 끝나지 않은 `file.publish`를 찾아 함께 `failed`로 둔다.
 
 ### `needs_check`와 `waiting_limit`에서 이어서 진행
@@ -536,7 +536,7 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 영구 삭제 순서:
 
 1. 그 업무의 작업(`jobs`) 중 `exited`나 `unknown`이 아닌 것이 있으면 스크립트가 아직 돌 수 있으므로 아무것도 지우지 않는다. 작업마다 `works.purge_failed`를 남기고 `Refused`를 던진다. tick이 작업을 정리한 뒤 다시 부른다.
-2. 한 트랜잭션에서 `purged_at`을 적고, 저장한 정의와 메시지 본문, 산출물 경로, 실행 요청(`runs.request`), 단계의 `result`와 `feedback`, 작업의 `jobs.log_path`를 비우고, `works.purged` 이벤트를 남긴다. 행, 승인 기록, 외부 반영 기록, 이벤트는 감사 기록으로 그대로 둔다.
+2. 한 트랜잭션에서 `purged_at`을 적고, 저장한 정의와 메시지 본문, 산출물 경로, 실행 요청(`runs.request`), 단계의 `result`와 `feedback`, 작업의 `jobs.log_path`, 질문(`decision`) 승인의 `payload`와 `reason`(질문, 선택지, 답)을 비우고, `works.purged` 이벤트를 남긴다. 행, 그 밖의 승인 기록, 외부 반영 기록, 이벤트는 감사 기록으로 그대로 둔다.
 3. `data/versions/<workId>/`, `works/<workId>/`(커밋), `workspaces/<workId>/`, 그 업무의 작업 폴더(`runner/jobs/<jobId>/`), 영구 삭제하지 않은 다른 업무가 쓰지 않는 산출물 사본을 지운다. 링크와 junction은 따라가지 않고 링크만 지운다. 작업 폴더의 위치는 DB의 작업 id로 정하고 `log_path`는 쓰지 않는다. 폴더 이름으로 쓸 수 없는 id면 지우지 않고 실패로 다룬다. 다른 일을 막지 않게 하나씩 기다리며 지우고, 지우기 전마다 lease를 확인한다. 산출물 사본은 지우기 직전에 다른 업무가 쓰지 않는지 다시 확인하며, 그사이 보관되지 않게 확인과 삭제를 한 번에(동기로) 한다.
 4. 지우지 못한 것은 `works.purge_failed` 이벤트(`path`, `message`)를 남기고 나머지를 계속 지운 뒤 `remaining`(`path`, `reason`)으로 돌려준다. 같은 경로를 같은 이유로 못 지운 이벤트는 한 번만 남긴다.
 5. 남은 것이 없으면 `files_removed_at`을 적는다. 남았으면 비워 두며, 영구 삭제를 다시 부르거나 `purgeExpired`가 마저 지운다.

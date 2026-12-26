@@ -617,7 +617,8 @@ test.each(['queued', 'sent', 'unconfirmed', 'acked'])('실행이 실패로 끝�
   h.db.prepare("UPDATE steps SET status = 'new_state'").run()
   await h.tick()
   await h.engine.resolveStep(h.stepRow('draft').id, 'failed')
-  expect(messages().map((m) => m.state)).toEqual(['cancelled', 'done'])
+  // 사용자가 확정했으므로 세션에 멈추라고 알린다.
+  expect(messages().map((m) => [m.kind, m.state])).toEqual([['instruction', 'cancelled'], ['note', 'done'], ['cancel', 'queued']])
   expect(h.engine.ack('w', messages()[0]!.id)).toEqual(refused('끝난 실행입니다 (failed)'))
   expect(complete()).toEqual(refused('끝난 실행입니다 (failed)'))
   expect(() => h.engine.resend(messages()[0]!.id)).toThrow('끝난 실행입니다 (failed)')

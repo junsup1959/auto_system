@@ -81,13 +81,13 @@ export const agentHandler: StepHandler = {
 }
 
 /**
- * agent 단계가 진행 중이고 세션이 연결된 업무의 수.
+ * agent 단계가 진행 중이고 세션이 연결된 업무의 수. 질문의 답을 기다리는 실행은 Claude를 쓰지 않으므로 뺀다.
  * sentOnly면 아직 보내지 않은 지시(자기 것 포함)를 뺀다. 보내지 않은 지시끼리 서로 기다리지 않게 한다.
  */
 function activeSessions(deps: Deps, { sentOnly = false } = {}): number {
   const works = deps.ctx.db
     .prepare(
-      `SELECT DISTINCT r.work_id FROM steps s JOIN runs r ON r.id = s.run_id WHERE s.kind = 'agent' AND s.status = 'running'
+      `SELECT DISTINCT r.work_id FROM steps s JOIN runs r ON r.id = s.run_id WHERE s.kind = 'agent' AND s.status = 'running' AND r.status <> 'waiting_input'
        ${sentOnly ? `AND (SELECT state FROM messages WHERE step_id = s.id AND ${INSTRUCTION_SQL} ORDER BY rowid DESC LIMIT 1) IS NOT 'queued'` : ''}`,
     )
     .pluck()

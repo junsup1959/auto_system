@@ -3,7 +3,7 @@ import { appendEvent } from '../db/events.ts'
 import { type Ctx, inWriteTx } from '../db/lease.ts'
 import { Refused } from '../errors.ts'
 // 서로 가져오지만 함수 안에서만 쓴다.
-import { INSTRUCTION_SQL, queueMessage } from './messages.ts'
+import { INSTRUCTION_SQL, queueCancel } from './messages.ts'
 
 export class ForbiddenTransition extends Refused {
   constructor(kind: string, id: string, from: string, to: string) {
@@ -191,8 +191,7 @@ export function transition(
         .all(id) as string[]
       for (const message of open) transition(ctx, 'message', message, 'cancelled', { reason: ended })
       if (to === 'cancelled' && instructed !== undefined) {
-        const body = `사용자가 실행을 취소했다 (run_id: ${id}). 이 실행의 일을 멈추고 더 하지 않는다. 이 메시지에 \`ack\`한 뒤에 다른 도구를 쓸 수 있다.`
-        queueMessage(ctx, { workId: row.work_id, runId: id, stepId: instructed, kind: 'cancel', body })
+        queueCancel(ctx, { workId: row.work_id, runId: id, stepId: instructed })
       }
     } else if (to === 'succeeded') {
       // 보내지 않은 메모와 답은 받을 일이 없어졌다.

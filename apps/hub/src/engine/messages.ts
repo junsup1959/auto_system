@@ -67,6 +67,12 @@ export function queueMessage(
   return id
 }
 
+/** 끝낸 실행의 일을 아직 하고 있을 수 있는 세션에 멈추라고 알린다. ack가 올 때까지 도구도 막힌다. writeTx 안에서만 부른다. */
+export function queueCancel(ctx: Ctx, m: { workId: string; runId: string; stepId: string }): void {
+  const body = `사용자가 실행을 끝냈다 (run_id: ${m.runId}). 이 실행의 일을 멈추고 더 하지 않는다. 이 메시지에 \`ack\`한 뒤에 다른 도구를 쓸 수 있다.`
+  queueMessage(ctx, { ...m, kind: 'cancel', body })
+}
+
 /** sent로 저장한 뒤에 부른다. 실패해도 나갔을 수 있으므로 기록만 하고 다시 보내지 않는다. */
 export async function sendMessage({ ctx, transport }: Deps, m: MessageRow): Promise<void> {
   const out: OutboundMessage = {

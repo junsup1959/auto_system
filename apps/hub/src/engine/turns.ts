@@ -162,7 +162,7 @@ export function nudgeQuiet(deps: Deps, run: RunRow, message: MessageRow): void {
   })
 }
 
-/** 취소한 일을 세션이 아직 할 수 있으면 도구를 막는 이유. 취소에 ack가 오면 풀린다. */
+/** 취소하거나 실패로 확정한 일을 세션이 아직 할 수 있으면 도구를 막는 이유. 취소에 ack가 오면 풀린다. */
 export function toolsBlocked({ ctx }: Deps, workId: string): string | undefined {
   const cancel = ctx.db
     .prepare(
@@ -173,7 +173,7 @@ export function toolsBlocked({ ctx }: Deps, workId: string): string | undefined 
   if (!cancel) return undefined
   // 채널에서 사라진 취소도 이 이유를 읽고 ack할 수 있게 id를 알려 준다. 보내기 전의 것은 ack를 받지 않는다.
   const how = cancel.state === 'queued' ? '곧 오는 취소 메시지에' : `message_id ${cancel.id}로`
-  return `사용자가 실행 ${cancel.run_id ?? ''}을(를) 취소했습니다. 그 일을 멈추고 ${how} \`ack\`를 부르세요. 그때까지 다른 도구는 쓸 수 없습니다`
+  return `사용자가 실행 ${cancel.run_id ?? ''}을(를) 끝냈습니다. 그 일을 멈추고 ${how} \`ack\`를 부르세요. 그때까지 다른 도구는 쓸 수 없습니다`
 }
 
 // 질문과 답
