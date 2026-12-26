@@ -1,9 +1,9 @@
 # 프로세스 정의서
 
 최종 수정일: 2026-12-27
-변경 요약: 세션이 새로 열리거나 한도, 확인으로 멈춘 뒤 agent 단계를 이어 가는 방법을 더했다. 취소를 세션에 알리고, 멈춘 뒤에 온 늦은 보고를 받고, 보고 없이 끝난 턴을 되묻고, 세션의 질문과 답을 처리한다. 이 요청을 보낼 실제 세션 연결(hook, bridge)은 아직 없다. 다른 프로그램이 잠깐 연 실행 폴더는 다시 복사하지 않고 이름 바꾸기만 다시 한다. 복사하다 꺼진 뒤 끝난 실행의 임시 폴더를 지운다.
+변경 요약: 실제 Claude 세션과의 연결을 더했다. 세션의 상태, 창을 열고 닫을 때, 확인 메시지, 도구 승인, 사용량의 순서다. 앞서 이어서 진행, 취소를 세션에 알리기, 늦은 보고, 되묻기, 질문과 답, 끝난 실행의 임시 폴더 정리를 더했다.
 
-지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진과 이를 띄우는 Hub 프로세스다. 다른 `action`, 실제 세션과의 연결, 배포 절차는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 Runner 프로세스가 있다. Hub와 Runner를 자동으로 띄우고 감시하는 프로세스는 아직 없다.
+지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진과 이를 띄우는 Hub 프로세스, 그리고 `apps/bridge`를 거친 Claude 세션과의 연결이다. 다른 `action`과 배포 절차는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 Runner 프로세스가 있다. Hub와 Runner를 자동으로 띄우고 감시하는 프로세스는 아직 없다.
 
 ## 실행 권한 (lease)
 
@@ -33,8 +33,9 @@
 2. `data/`를 만들고 DB를 열어 마이그레이션한다.
 3. lease를 얻는다. 다른 Hub가 가지고 있으면 한 번 알리고 0.5초마다 다시 시도한다. 이때는 포트를 열지 않는다. 앞의 Hub가 정상으로 끝났으면 바로, 강제로 꺼졌으면 최대 15초 뒤에 얻는다.
 4. 엔진, 업무, 로그인, 서버를 만든다. 모두 같은 `ctx`를 쓴다.
-5. `127.0.0.1`에 포트를 연다. 이미 쓰이면 포트와 `hub.port`를 알린다.
-6. 아래의 되풀이를 시작하고, 뒤에서 `works.reconcile()`을 한 번 부른다.
+5. `.run/`의 권한을 줄인다. 실패하면 기록만 남긴다. `agent` 단계가 있는 업무의 토큰을 확인하고 없거나 맞지 않으면 다시 만든다. 저장된 세션을 모두 `offline`으로 바꾼다.
+6. `127.0.0.1`에 포트를 연다. 이미 쓰이면 포트와 `hub.port`를 알린다.
+7. 아래의 되풀이를 시작하고, 뒤에서 `works.reconcile()`을 한 번 부른다.
 
 **되풀이하는 일.** 서로 기다리지 않는다.
 
@@ -159,6 +160,17 @@
 | `pending` | `approved`, `changes_requested`, `rejected`, `invalidated` |
 | `approved`, `changes_requested`, `rejected`, `invalidated` | 없음 |
 
+### 세션 (`session`)
+
+| 지금 상태 | 갈 수 있는 상태 |
+|---|---|
+| `offline` | `checking`, `no_channel`, `connected` |
+| `checking` | `no_channel`, `connected`, `offline` |
+| `no_channel` | `checking`, `connected`, `offline` |
+| `connected` | `checking`, `offline` |
+
+업무마다 한 행이고 대상 id는 업무 id다. 뜻은 [functional-spec.md](functional-spec.md)의 "연결 상태"에 있다.
+
 ### 외부 반영 (`effect`)
 
 | 지금 상태 | 갈 수 있는 상태 |
@@ -170,7 +182,7 @@
 
 ### 모르는 상태
 
-새 버전이 쓴 상태를 이전 버전이 만나면, 실행, 단계, 외부 반영은 `needs_check`로만 갈 수 있고 업무, 메시지, 승인은 어디로도 갈 수 없다. 메시지 상태를 모르면 그 단계와 실행을 `needs_check`로 바꾼다. 모르는 상태로 바꾸는 전이는 항상 거부한다.
+새 버전이 쓴 상태를 이전 버전이 만나면, 실행, 단계, 외부 반영은 `needs_check`로만 갈 수 있고 업무, 메시지, 승인은 어디로도 갈 수 없다. 세션은 연결할 때마다 새로 정하므로 아는 상태로 덮어쓴다. 메시지 상태를 모르면 그 단계와 실행을 `needs_check`로 바꾼다. 모르는 상태로 바꾸는 전이는 항상 거부한다.
 
 ### 함께 기록하는 값
 
@@ -326,6 +338,52 @@
 
 질문과 선택지는 합쳐서, 답은 따로 10,000자까지다(자체 결정). 실행이 `needs_check`가 되거나 끝나면 답하지 않은 질문은 `invalidated`가 되고, 이어서 진행의 본문에는 답을 받지 못했다고 적는다.
 
+### 세션 연결
+
+원본은 `apps/hub/src/session/channel.ts`와 `hooks.ts`, `apps/bridge/src/hub-link.ts`다. 순서의 그림은 [interface-diagram.md](interface-diagram.md)의 "세션을 열고 확인하는 순서"에 있다.
+
+1. 사용자가 `start-work.ps1`로 창을 연다. 창이 하나인지는 연 프로그램의 잠금과 Hub(`/hooks/launch`)가 함께 확인한다.
+2. bridge가 토큰으로 붙어 `hello`를 보내면 상태가 `checking`이 되고, Hub가 확인 메시지(`probe`)를 보낸다.
+3. `ack`가 오면 `connected`다. 세션을 다시 열어야 한다는 표시(`restart_required`)도 끈다. 확인을 보낸 뒤에 정의를 또 고쳤으면 그대로 둔다.
+4. `ackTimeoutSec` 안에 `ack`가 없으면 `no_channel`이고 `sessions.channel_missing`을 남긴다. 실행은 `waiting_session`에 머문다. 5분마다 다시 확인한다.
+
+| 상황 | 처리 |
+|---|---|
+| 다른 bridge가 같은 업무에 붙음 | 먼저 붙은 것이 살아 있으면 거절한다(4409) |
+| 같은 bridge가 다시 붙음 | 새 연결로 바꾼다. 앞서 확인을 마쳤으면 바로 `connected`다 |
+| Hub가 다시 뜸 | 10초 동안은 앞의 bridge만 받는다. 답을 받지 못한 도구 요청은 bridge가 같은 id로 다시 보내고, 이미 처리한 것이면 저장한 결과로 답한다 |
+| 창을 닫음, `/exit` | `SessionEnd`를 받거나 연결이 끊기면 `offline`. 진행 중이면 실행은 `waiting_session` |
+| 창을 강제로 닫음, PC가 멈춤 | 연결이 남아 있어도 ping에 두 번 답이 없으면 끊는다(30초 안) |
+| `/clear` | `SessionEnd` 뒤 `SessionStart`가 새 세션 id로 온다. `sessionKey`가 바뀌므로 "이어서 진행"을 보낸다 |
+| 다시 열기 | 저장된 세션 id로 이어서 연다. bridge가 새것이라 확인 메시지를 다시 보내고, 지시를 받은 뒤 끊긴 단계면 "이어서 진행"을 보낸다 |
+| 다른 창의 hook | 실행을 비워 기록만 하고 상태를 바꾸지 않는다. 다만 취소를 알리는 중이면 도구는 막는다 |
+| hook에 창 id가 없음 | 턴의 끝과 세션의 변경을 처리하지 못한다. `sessions.window_missing`을 업무마다 한 번 남긴다 |
+
+### 도구 승인
+
+원본은 `apps/hub/src/session/permissions.ts`다.
+
+1. Claude Code가 도구를 써도 되는지 물으면 bridge가 `permission_request`를 보낸다. Hub는 `approvals`에 `kind`가 `tool`인 `pending` 행을 만든다. 실행과 단계의 상태는 바꾸지 않는다.
+2. 10초 안에 온 `PermissionRequest` hook과 맞춰 메인인지 어느 서브에이전트인지 적는다. 하나로 정할 수 없으면 `unknown`이다.
+3. 사용자가 Hub에서 답하면 판정을 저장한 뒤 세션에 보내고 `sent_at`을 적는다. 보내지 못했으면 `approvals.send_failed`를 남기고, 같은 세션이 다시 붙으면 보낸다.
+
+| 상황 | 처리 |
+|---|---|
+| 터미널에서 먼저 답함 | 그 도구가 끝났거나 턴이 끝났을 때 승인을 `invalidated`(`PC에서 처리됨`)로 닫는다. 그 전에 Hub에서 답해도 Claude Code가 늦은 판정을 버린다 |
+| 물은 세션이 끊김 | 판정을 거부한다. 다른 세션이 열리면 전할 수 없다고 닫는다 |
+| 취소를 알리는 중 | 허용을 거부한다. 거부는 할 수 있다 |
+| 업무를 보관하거나 휴지통에 넣음 | 답하지 않은 것을 `invalidated`로 닫는다 |
+
+### 토큰 사용량
+
+원본은 `apps/hub/src/session/usage.ts`다. 세션이 요청마다 남긴 이벤트를 묶음으로 보낸다. Hub는 요청 id로 한 번만 저장하고, 요청의 시각에 하던 `agent` 단계에 붙인다. 60초 안에 끝난 단계도 된다. 아래면 그 실행의 `usage_partial`을 1로 한다.
+
+- 창에서 온 이벤트의 번호가 건너뛰었다.
+- 묶음을 읽을 수 없거나 너무 크다.
+- 번호나 창 id가 없어 빠졌는지 확인할 수 없다.
+
+마지막 묶음이 오지 않은 것은 알 수 없다. 강제로 닫은 창이 그렇다.
+
 ### `approval` 단계
 
 시작: 한 트랜잭션에서 단계를 `pending → running → waiting`으로, 실행을 `waiting_approval`로 바꾸고 `pending` 승인을 만든 뒤 `approvals.created`를 남긴다. `waiting_approval`인 실행에는 `pending` 승인이 있어야 하므로, 그 뒤 tick은 `waiting` 승인 단계에 `pending` 승인이 없을 때(`needs_check`를 거친 뒤)만 새 승인을 만들고 실행을 `waiting_approval`로 바꾼다.
@@ -430,7 +488,9 @@ Hub가 꺼지면 새 Hub가 lease를 얻고(이전 lease가 만료됐거나 hold
 
 작업이 도는 중에는 쓰기가 없으므로 Runner도 함께 꺼진 경우는 자리를 정해 따로 확인한다(`e2e-crash-scripts.test.ts`). `collect`, `verify`, `render`마다 Runner가 작업을 시작한 뒤, 그리고 Runner의 `exited` 답을 받고 기록하기 전에 둘 다 끈다. `check`이거나 `idempotent: true`면 한 번 더 실행해 모두 두 번이고, 아니면 한 번만 실행하고 `needs_check`가 되어 사용자의 성공, 실패 확정을 따른다.
 
-위의 시험은 한 프로세스 안에서 가짜 Runner로 한다. `e2e-runner.test.ts`는 Hub, Runner, 스크립트를 실제 프로세스로 띄워 아래를 확인한다.
+`e2e-session.test.ts`는 실제 Hub, Runner, bridge를 띄우고 Claude만 흉내 내어, 문서 업무의 완주와 Hub를 다시 켰을 때 지시와 보고가 되풀이되지 않는 것을 확인한다.
+
+위의 강제 종료 시험은 한 프로세스 안에서 가짜 Runner로 한다. `e2e-runner.test.ts`는 Hub, Runner, 스크립트를 실제 프로세스로 띄워 아래를 확인한다.
 
 | 강제 종료한 것 | 확인하는 것 |
 |---|---|
@@ -541,8 +601,8 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 영구 삭제 순서:
 
 1. 그 업무의 작업(`jobs`) 중 `exited`나 `unknown`이 아닌 것이 있으면 스크립트가 아직 돌 수 있으므로 아무것도 지우지 않는다. 작업마다 `works.purge_failed`를 남기고 `Refused`를 던진다. tick이 작업을 정리한 뒤 다시 부른다.
-2. 한 트랜잭션에서 `purged_at`을 적고, 저장한 정의와 메시지 본문, 산출물 경로, 실행 요청(`runs.request`), 단계의 `result`와 `feedback`, 작업의 `jobs.log_path`, 질문(`decision`) 승인의 `payload`와 `reason`(질문, 선택지, 답)을 비우고, `works.purged` 이벤트를 남긴다. 행, 그 밖의 승인 기록, 외부 반영 기록, 이벤트는 감사 기록으로 그대로 둔다.
-3. `data/versions/<workId>/`, `works/<workId>/`(커밋), `workspaces/<workId>/`, 그 업무의 작업 폴더(`runner/jobs/<jobId>/`), 영구 삭제하지 않은 다른 업무가 쓰지 않는 산출물 사본을 지운다. 링크와 junction은 따라가지 않고 링크만 지운다. 작업 폴더의 위치는 DB의 작업 id로 정하고 `log_path`는 쓰지 않는다. 폴더 이름으로 쓸 수 없는 id면 지우지 않고 실패로 다룬다. 다른 일을 막지 않게 하나씩 기다리며 지우고, 지우기 전마다 lease를 확인한다. 산출물 사본은 지우기 직전에 다른 업무가 쓰지 않는지 다시 확인하며, 그사이 보관되지 않게 확인과 삭제를 한 번에(동기로) 한다.
+2. 한 트랜잭션에서 `purged_at`을 적고, 저장한 정의와 메시지 본문, 산출물 경로, 실행 요청(`runs.request`), 단계의 `result`와 `feedback`, 작업의 `jobs.log_path`, 질문(`decision`)과 도구 승인(`tool`)의 `payload`와 `reason`을 비우고, 업무 토큰(`work_tokens`), 도구와 서브에이전트 기록(`tool_calls`, `subagent_runs`)을 지우고, `works.purged` 이벤트를 남긴다. 행, 그 밖의 승인 기록, 외부 반영 기록, 이벤트는 감사 기록으로, 사용량(`usage`)은 내용이 없는 숫자라 그대로 둔다.
+3. `data/versions/<workId>/`, `works/<workId>/`(커밋), `workspaces/<workId>/`, 그 업무의 작업 폴더(`runner/jobs/<jobId>/`), `.run/<workId>/`, 영구 삭제하지 않은 다른 업무가 쓰지 않는 산출물 사본을 지운다. 링크와 junction은 따라가지 않고 링크만 지운다. 작업 폴더의 위치는 DB의 작업 id로 정하고 `log_path`는 쓰지 않는다. 폴더 이름으로 쓸 수 없는 id면 지우지 않고 실패로 다룬다. 다른 일을 막지 않게 하나씩 기다리며 지우고, 지우기 전마다 lease를 확인한다. 산출물 사본은 지우기 직전에 다른 업무가 쓰지 않는지 다시 확인하며, 그사이 보관되지 않게 확인과 삭제를 한 번에(동기로) 한다.
 4. 지우지 못한 것은 `works.purge_failed` 이벤트(`path`, `message`)를 남기고 나머지를 계속 지운 뒤 `remaining`(`path`, `reason`)으로 돌려준다. 같은 경로를 같은 이유로 못 지운 이벤트는 한 번만 남긴다.
 5. 남은 것이 없으면 `files_removed_at`을 적는다. 남았으면 비워 두며, 영구 삭제를 다시 부르거나 `purgeExpired`가 마저 지운다.
 

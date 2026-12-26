@@ -4,14 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 현재 상태
 
-'나의 업무 자동화 구축'(Windows PC 1대, 사용자 1명) 프로젝트의 저장소다. 지금은 엔진, 로그인, API, 실시간 이벤트를 묶은 Hub 프로세스(`apps/hub`)와 스크립트를 실행하는 Runner 프로세스(`apps/runner`)까지 있고, bridge, 웹, Supervisor는 아직 없다. 그래서 `agent` 단계는 세션을 기다리기만 한다. 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
+'나의 업무 자동화 구축'(Windows PC 1대, 사용자 1명) 프로젝트의 저장소다. 지금은 엔진, 로그인, API, 실시간 이벤트를 묶은 Hub 프로세스(`apps/hub`)와 스크립트를 실행하는 Runner 프로세스(`apps/runner`), Claude 세션을 Hub에 잇는 bridge와 세션을 여는 명령(`apps/bridge`)까지 있고, 웹과 Supervisor는 아직 없다. `agent` 단계는 사용자가 PC에서 연 세션이 한다. 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
 
 - `[확정]`은 바꾸지 않는다. `[기본값]`을 바꾸려면 이유를 먼저 설명한다. `[검증]`은 0단계에서 실제로 확인한다.
 - 유료 서비스와 유료 MCP는 추가하지 않는다.
 
 ## 구현 순서 (18장)
 
-각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 0단계는 끝났다([결과](doc/phase0-results.md)). 지금 해야 할 단계는 **1단계**이며 [doc/plans/phase1-roadmap.md](doc/plans/phase1-roadmap.md)의 순서대로 한다. 1-1(엔진), 1-2(Runner), 1-3(Hub 서버)을 마쳤고 다음은 1-4(세션 연결)다. 단계를 마치면 이 줄을 고친다.
+각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 0단계는 끝났다([결과](doc/phase0-results.md)). 지금 해야 할 단계는 **1단계**이며 [doc/plans/phase1-roadmap.md](doc/plans/phase1-roadmap.md)의 순서대로 한다. 1-1(엔진), 1-2(Runner), 1-3(Hub 서버), 1-4(세션 연결)를 마쳤고 다음은 1-5(웹)다. 단계를 마치면 이 줄을 고친다.
 
 0. 통신 검증 (버릴 코드). 시작 전에 Channels, hooks, 서브에이전트, CLI 공식 문서를 다시 확인하고 달라진 점을 알린다. 결과를 `doc/phase0-results.md`에 남기고 사용자 확인을 받는다. **(필수)** 항목이 하나라도 실패하면 멈추고 알린다.
 1. 엔진, 수동 실행. Supervisor, Runner, Caddy, lease, 추가 전용 마이그레이션도 이때 만든다.
@@ -39,13 +39,17 @@ TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). �
 | Runner 띄우기 | `node apps/runner/src/main.ts <운영 폴더>/data` |
 | Runner와 Hub를 함께 띄우기 (개발용. `.claude/launch.json`의 `hub`와 같음) | `node scripts/dev.mjs C:/hub-test` |
 | Hub 띄우기 | `node apps/hub/src/main.ts <운영 폴더>` |
+| 업무 세션 열기 (사용자가 보통 PowerShell 창에서) | `scripts/start-work.ps1 <workId> -Root <운영 폴더>` (`-New`), `scripts/start-work.ps1 -All -Root <운영 폴더>` |
+| 채널 허용 (관리자 PowerShell, PC에서 한 번) | `scripts/channel-policy.ps1` (`-Remove`) |
+| 화면 없이 시험용 Hub 다루기 (개발용) | `node scripts/dev-api.mjs C:/hub-test <init\|register\|METHOD\|usage> ...` |
+| 일반 CLI의 토큰 재기 | `node scripts/measure-cli.ts <결과 파일>` |
 
 아래는 아직 없다. 설계가 정한 이름이므로 만들 때 따르고, 만들면 위 표로 옮긴다.
 
 | 용도 | 명령 |
 |---|---|
 | 초기 설치, 프로젝트 등록 | `scripts/init.ps1`, `scripts/init-project.ps1` |
-| 운영 시작, 업무 세션 시작 | `scripts/start-supervisor.ps1`, `scripts/start-work.ps1 <workId>` (`-All`) |
+| 운영 시작 | `scripts/start-supervisor.ps1` |
 | 배포, 상태, 되돌리기 | `hubctl deploy <커밋>`, `hubctl status`, `hubctl rollback` |
 
 ## 구조

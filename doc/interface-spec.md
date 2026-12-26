@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
-최종 수정일: 2026-12-26
-변경 요약: 색인 6개, `Ctx.log`를 더했다. `close()`는 실패한 단계가 있으면 거부하고, `Engine.stop()`은 끝나지 않은 일을 돌려준다. 저장한 정의를 읽을 수 없는 복제와 없어진 버전 폴더는 409다. Hub 프로세스의 명령, 출력, 종료 코드와 `startHub`, `Loop`를 더했다. lease를 잃은 Hub는 받을 수 있는 요청에도 503으로 답한다. 앞서 실시간 이벤트 `/ws`, HTTP API와 그 규격(`api.ts`), HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`을 더했다.
+최종 수정일: 2026-12-27
+변경 요약: "Claude 세션" 절(bridge 도구, `/session`, hook, 세션 여는 명령, 토큰, 사용량)을 더했다. API에 업무 지시(`POST /api/works/:id/messages`), 도구 승인과 질문의 판정, 업무의 세션 상태, 실행의 사용량을 더했다. `SessionTransport`, `Engine`, 이벤트, 테이블, `limits`의 설명과 근거를 코드에 맞췄다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`, HTTP 서버, 그리고 이를 묶어 띄우는 Hub 프로세스(`main.ts`)다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. 지시 보내기(`/api/works/:id/messages`), bridge 도구, hook은 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`, HTTP 서버, 그리고 이를 묶어 띄우는 Hub 프로세스(`main.ts`)다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. `apps/bridge`(`@hub/bridge`)에는 Claude 세션과 Hub를 잇는 bridge와 세션을 여는 명령이 있다. Hub와 Runner를 자동으로 띄우는 프로세스는 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -100,15 +100,16 @@
 | 0 | `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGBREAK`를 받고 10초 안에 모두 닫음 |
 | 1 | 인자나 설정이 틀림, 포트를 열 수 없음, lease를 잃음, 닫는 단계가 실패함, 10초 안에 닫지 못함, 그 밖의 시작 오류 |
 
-`startHub({ root, transport?, onWaiting?, onLost?, signal?, log?, leaseMs? })`는 요청을 받을 수 있을 때 `{ port, engine, works, kick(), close() }`로 풀린다.
+`startHub({ root, transport?, onWaiting?, onLost?, signal?, log?, protect?, leaseMs? })`는 요청을 받을 수 있을 때 `{ port, engine, works, kick(), close() }`로 풀린다.
 
 | 항목 | 약속 |
 |---|---|
-| `transport` | 없으면 모든 세션이 `offline`이다 |
+| `transport` | 없으면 `ChannelTransport`로 세션의 bridge를 `/session`으로 받는다. 시험이 가짜를 넣을 때만 쓴다 |
 | `onWaiting()` | 다른 Hub를 기다리기 시작할 때 한 번 |
 | `onLost(error)` | lease를 잃었을 때 한 번. 부른 쪽이 `close()`를 부르고 프로세스를 끝내야 한다 |
 | `signal` | 뜨기 전에 취소하면 lease를 내려놓고 거부한다 |
 | `log` | `ServerDeps.log`. 없으면 기록하지 않는다 |
+| `protect(dir)` | 토큰이 든 `<운영 폴더>/.run`을 다른 계정이 읽지 못하게 한다. `main.ts`가 `protectFolder`를 넘긴다. 실패하면 기록만 남기고 뜬다 |
 | `leaseMs` | 기본값 15000. 시험만 줄인다. 갱신 간격은 이 값의 1/3이다 |
 | `close()` | 여러 번 불러도 한 번만 닫는다. 한 단계가 실패해도 나머지를 모두 하고, 실패가 있었으면 그 오류(여러 건이면 `AggregateError`)로 거부한다. 전체 시간의 한도는 `main.ts`가 둔다 |
 
@@ -127,6 +128,7 @@
 | `POST /api/auth/login` | 웹 주소 | 필수 | 없음 |
 | 그 밖의 `/api`, `/api/*`, `/ws` | 웹 주소 | `GET`, `HEAD`가 아닌 요청과 `/ws`는 필수. 읽기는 있으면 확인 | 필수 |
 | `/internal/*` | `127.0.0.1:<요청이 들어온 포트>` | 있으면 거절. `X-Forwarded-*`, `Forwarded`, `Sec-Fetch-Site` 헤더가 있어도 거절(403) | 없음 |
+| `/session`(WebSocket), `/hooks/*` | `/internal/*`과 같음 | `/internal/*`과 같음 | 업무 토큰. `Authorization: Bearer <토큰>`이며 `/session`은 `bridge`, `/hooks/*`는 `hook` 토큰만. 틀리면 401 `업무 토큰이 필요합니다` |
 | 나머지 | | | 모두 404 |
 
 - 웹 주소는 설정의 `web.origins`다. Origin은 그 값과 글자 그대로 같아야 하고, Host는 그 값의 이름과 포트여야 한다(대소문자는 구분하지 않는다). Host와 Origin은 **같은** 웹 주소의 것이어야 한다. 한 주소의 화면이 다른 주소로 부르면 403이다.
@@ -134,18 +136,18 @@
 - Host나 Origin이 두 번 오면 거절한다. 읽기에서도 `Origin: null`은 거절한다.
 - 경로는 적힌 글자 그대로 본다. `/%61pi/me`, `//api/me`, `/API/me`, 주소 전체를 적은 요청은 "나머지"다. 표에 없는 경로는 코드에 등록돼 있어도 404다.
 - 로그인하지 않으면 있는 `/api/` 경로와 없는 경로, 읽을 수 없는 경로(`/api/%zz`)의 답이 모두 같다(401).
-- WebSocket 연결 요청(upgrade)도 같은 표를 거친다. 표를 통과해도 `/ws`가 아니면 404이고 연결되지 않는다. `/ws`를 보통 요청으로 부르면 로그인했을 때 404다.
+- WebSocket 연결 요청(upgrade)도 같은 표를 거친다. 표를 통과해도 `/ws`나 `/session`이 아니면 404이고 연결되지 않는다. `/ws`를 보통 요청으로 부르면 로그인했을 때 404다.
 
 | 함수 | 결과 |
 |---|---|
-| `checkRequest(req, { settings, auth })` | `{ ok: true, session? }` 또는 `{ ok: false, status: 401 \| 403 \| 404, error }`. `req`는 `http.IncomingMessage`에서 `method`, `url`, `rawHeaders`, `socket`만 쓴다 |
+| `checkRequest(req, { settings, auth, tokens })` | `{ ok: true, session?, work? }`(`work`는 토큰의 업무 id) 또는 `{ ok: false, status: 401 \| 403 \| 404, error }`. `req`는 `http.IncomingMessage`에서 `method`, `url`, `rawHeaders`, `socket`만 쓴다 |
 | `hostAllowed(req, hosts)`, `originAllowed(req, origins, required)`, `sessionOf(req, auth)` | 위 검사를 하나씩 한다 |
 | `clientIp(req)` | 연결한 쪽이 `127.0.0.1`이면 `X-Forwarded-For`의 마지막 값(IP일 때만), 아니면 연결한 쪽의 주소. 로그인 시도 제한이 쓴다 |
 | `sessionCookie(value, maxAgeSec)` | `Set-Cookie`의 값 |
 
 ### 본문과 응답
 
-- 본문은 `application/json`만, 1 MiB까지 받는다. 모르는 키가 있으면 거절한다.
+- 본문은 `application/json`만, 1 MiB까지 받는다. 모르는 키가 있으면 거절한다. `/hooks/*`는 8 MiB, `/hooks/usage`는 4 MiB까지이고 모르는 키를 버린다.
 - 모든 응답에 `X-Content-Type-Options: nosniff`와 `Cache-Control: no-store`가 있다. 예외는 서버를 닫는 동안 이미 열려 있던 연결로 온 요청에 Fastify가 보내는 503이다.
 - 서버를 닫기 시작하면 2초 안에 끝난 요청은 답을 받고, 그때까지 끝나지 않은 연결은 답 없이 끊는다. 다 보내지 않은 요청, 아무것도 보내지 않은 연결, 내려받는 중인 산출물도 같다.
 - 오류의 본문은 `{ "error": "<이유>", "problems"?: [{ "path", "message" }] }`다. 받은 값과 모르는 키의 이름은 옮기지 않는다.
@@ -153,18 +155,18 @@
 | 상태 | 뜻 |
 |---|---|
 | 400 | JSON이 아니거나 형식이 틀림, 업무 정의가 틀림(`InvalidDefinition`). 틀린 곳은 `problems` |
-| 401 | 로그인하지 않았거나 기한이 지남, 로그인 정보가 틀림 |
+| 401 | 로그인하지 않았거나 기한이 지남, 로그인 정보가 틀림, 업무 토큰이 없거나 폐기됨 |
 | 403 | 받지 않는 Host나 Origin |
 | 404 | 없는 주소나 대상(`NotFound`) |
 | 408, 431 | 요청을 60초 안에 다 보내지 않음, 헤더가 너무 큼 |
 | 409 | 지금 할 수 없음(`Refused`), 다른 곳에서 먼저 저장함(`VersionConflict`), 이 버전이 다룰 수 없는 단계(`UnsupportedStep`). 이유를 그대로 보여 준다 |
 | 417 | 모르는 `Expect` 값 |
-| 413, 415 | 본문이 1 MiB를 넘음, `application/json`이 아님 |
+| 413, 415 | 본문이 위의 한도를 넘음, `application/json`이 아님 |
 | 429 | 로그인 시도가 많음. `Retry-After`(초) |
 | 500 | 내부 오류. 요청 번호만 알려 주고 자세한 내용은 로그에 그 번호(`reqId`)와 함께 남긴다 |
 | 503 | lease를 잃음(`LeaseLostError`), 준비되지 않음(`/internal/ready`). `deps.lost()`가 참이면 위의 표를 통과한 모든 요청과 `/ws`가 503이고 연결을 닫는다 |
 
-로그는 `deps.log`로 받은 곳에 JSON 한 줄씩 쓰고, 주지 않으면 남기지 않는다. 요청마다 요청 번호, 방식, 질의를 뺀 경로, 상태 코드, 걸린 시간을 남기고, 헤더, 쿠키, 본문, 질의는 남기지 않는다. 오류는 `stack`과 원인의 `stack`만 남긴다.
+로그는 `deps.log`로 받은 곳에 JSON 한 줄씩 쓰고, 주지 않으면 남기지 않는다. 요청마다 요청 번호, 방식, 질의를 뺀 경로, 상태 코드, 걸린 시간을 남기고, 헤더, 쿠키, 본문, 질의는 남기지 않는다. `/hooks/*`의 성공한 요청은 도구마다 오므로 남기지 않고, 토큰이 틀린 거절은 되풀이되면 한 번만 남긴다. 오류는 `stack`과 원인의 `stack`만 남긴다.
 
 ### 주소
 
@@ -173,6 +175,9 @@
 | `POST /api/auth/login` | `{ name(1~100자), password(1~1024자), code(숫자 6자리) }` | 204와 `Set-Cookie: __Host-hub=<값>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<남은 초>` | 형식이 틀리면 400(시도로 세지 않음), 정보가 틀리면 401, 막혔으면 429 |
 | `GET /internal/health` | | 200 `{ "ok": true }`. 프로세스가 요청에 답할 수 있다는 뜻이다 | |
 | `GET /internal/ready` | | 200 `{ "ok": true }` | 503과 `problems`. Runner가 답하지 않으면 `path`가 `runner`다. DB를 읽을 수 없으면 500, lease를 잃었으면 503이다 |
+| `GET /internal/sessions` | | 200 `{ missing }`. 토큰이 없거나 맞지 않아 세션을 열 수 없는 활성 업무의 수. 어느 업무인지는 Hub의 기록에만 남긴다 | |
+
+`/session`과 `/hooks/*`는 아래 "Claude 세션"에 있다.
 
 ### API
 
@@ -190,7 +195,7 @@
 |---|---|---|---|
 | `GET /api/me` | | 200 `{ name, expiresAt }` | |
 | `POST /api/auth/logout` | 없음 | 204. 이 로그인만 끊고 `Set-Cookie`(`Max-Age=0`)로 쿠키를 지운다 | |
-| `GET /api/snapshot` | | 200 `{ projects, works, runs, approvals, moreRuns, moreApprovals, seq }`. 한 읽기 트랜잭션에서 읽는다. `works`는 휴지통 포함. `runs`는 끝나지 않은 실행과 업무마다 마지막 실행이며, 일하거나 기다리는 것, 대기(`queued`), 끝난 것의 순서이고 그 안에서는 새 것부터다. `approvals`는 대기 중인 것을 새 것부터 준다. 둘 다 500개까지이고 더 있으면 각각 `moreRuns`, `moreApprovals`가 `true`다. `seq`는 마지막 이벤트 번호 | |
+| `GET /api/snapshot` | | 200 `{ projects, works, runs, approvals, moreRuns, moreApprovals, seq }`. 한 읽기 트랜잭션에서 읽는다. `works`는 휴지통 포함. `runs`는 끝나지 않은 실행과 업무마다 마지막 실행이며, 일하거나 기다리는 것, 대기(`queued`), 끝난 것의 순서이고 그 안에서는 새 것부터다. `approvals`는 대기 중인 것을 새 것부터 준다. 둘 다 500개까지이고 더 있으면 각각 `moreRuns`, `moreApprovals`가 `true`다. `seq`는 마지막 이벤트 번호. `works[].session`과 `approvals[].tool`은 아래 "세션에 관한 값" | |
 | `GET /api/projects` | | 200 `{ projects: [{ id, name }] }` | |
 | `POST /api/projects` | `{ id(영문, 숫자, `_`, `-`, 영문이나 숫자로 시작), name(1~100자) }` | 201, 본문 없음. 이벤트 `projects.created` | 이미 있으면 409 |
 | `GET /api/works` | | 200 `{ works }`. 우선순위 높은 것부터, 같으면 id 순 | |
@@ -212,13 +217,26 @@
 | `GET /api/works/:id/versions/:v` | | 200 `{ version, yaml, files }` | 버전 폴더가 없거나 바뀌었으면 409(업무와 버전을 알린다) |
 | `POST /api/works/:id/versions/:v/revert` | `{ baseVersion }` | 200 `{ workId, version }` | `PUT`과 같되, 되돌릴 버전의 정의를 쓸 수 없으면 400이 아니라 409와 `problems` |
 | `POST /api/works/:id/runs` | `{ request?(1~10000자) }`와 헤더 `Idempotency-Key`(1~100자) | 201 `{ runId }`. 같은 키로 다시 보내면 실행은 하나이고 답이 같다 | 키가 없으면 400. `active`가 아니거나 키를 다른 업무나 요청에 썼으면 409 |
-| `GET /api/runs/:id` | | 200 `{ run, steps, jobs, artifacts, approvals, messages, events, moreEvents }`. 이벤트는 마지막 200개를 오래된 것부터 주고, 더 있으면 `moreEvents: true`. 지시의 본문, 작업의 명령, 서버의 파일 경로 필드는 없다(이벤트와 단계 결과의 글에는 있을 수 있다). `artifacts[].name`은 산출물 파일 이름이고 정의를 읽을 수 없으면 단계 id | |
+| `GET /api/runs/:id` | | 200 `{ run, steps, jobs, artifacts, approvals, messages, events, moreEvents }`. 이벤트는 마지막 200개를 오래된 것부터 주고, 더 있으면 `moreEvents: true`. 메시지는 본문까지 주고, 토큰 사용량은 `usage`다(아래 "세션에 관한 값"). 작업의 명령과 서버의 파일 경로 필드는 없다(이벤트와 단계 결과의 글에는 있을 수 있다). `artifacts[].name`은 산출물 파일 이름이고 정의를 읽을 수 없으면 단계 id | |
+| `POST /api/works/:id/messages` | `{ text(1~10,000자) }`와 헤더 `Idempotency-Key`(1~100자) | 202 `{ messageId }`: 끝나지 않은 실행의 메모로 받았다. 201 `{ runId }`: 이 글을 요청으로 새 실행을 만들었다. 같은 키로 다시 보내면 처음의 답이다 | 키가 없으면 400. `active`가 아니거나, `agent` 단계가 없거나, 키를 다른 업무나 글에 썼으면 409 |
 | `POST /api/runs/:id/cancel` | 없음 | 204 | 끝난 실행이면 409 |
-| `POST /api/runs/:id/resume` | 없음 | 204 | `needs_check`가 아니면 409 |
+| `POST /api/runs/:id/resume` | 없음 | 204 | `needs_check`나 `waiting_limit`가 아니면 409 |
 | `POST /api/steps/:id/resolve` | `{ outcome: succeeded \| failed }` | 204 | 확정할 수 없으면 409와 이유(Runner가 답한 것 포함) |
 | `POST /api/approvals/:id/decision` | `{ verdict: approve \| changes \| reject, reason?, artifactHash }` | 200 `{ applied, state }`. `by`는 로그인한 사용자, `via`는 `web`으로 Hub가 정한다. 이미 판정했으면 `applied: false`와 그 상태, 해시가 다르면 `applied: false`, `invalidated`이고 새 승인이 생긴다 | `by`, `via`를 넣으면 400. 반려나 수정 요청에 사유가 없으면 409 |
+| `POST /api/approvals/:id/decision` (`kind`가 `decision`인 질문) | `{ answer(1자 이상) }` | 200 `{ applied, state }`. 이미 답했거나 무효면 `applied: false` | 선택지에 없는 답, 10,000자를 넘는 답이면 409 |
+| `POST /api/approvals/:id/decision` (`kind`가 `tool`인 도구 승인) | `{ behavior: allow \| deny }` | 200 `{ applied, state, sent? }`. `sent: false`면 세션에 아직 전하지 못했고 같은 세션이 다시 붙으면 보낸다 | 물은 세션이 연결돼 있지 않거나, 취소를 알리는 중인데 `allow`면 409 |
 | `GET /api/artifacts/:id` | | 200 파일. `Content-Type: application/octet-stream`, `Content-Length`, `Content-Disposition: attachment; filename="..."; filename*=UTF-8''...`, `Content-Security-Policy: sandbox`. 보내기 전에 해시를 확인하고 확인할 때 연 파일에서 보낸다. 그사이 사본을 바꿔치거나 지워도 안전하지만, 다른 프로그램이 같은 파일에 덮어쓰는 것은 알아내지 못한다 | 사본이 없거나 바뀌었으면 409 |
 | `POST /api/messages/:id/resend` | 없음 | 204 | `unconfirmed`가 아니거나 보낼 수 없으면 409 |
+
+#### 세션에 관한 값
+
+| 항목 | 값 |
+|---|---|
+| `works[].session` | `{ state }`. `offline`, `checking`, `no_channel`, `connected`. 세션을 쓰지 않거나 아직 켜지 않은 업무는 `null` |
+| `approvals[].tool` | 도구 승인만. `{ name, description, input, truncated, source, agent, sent }`. `source`는 `main`, `subagent`, `unknown`이고 `agent`는 서브에이전트의 이름이나 `null`. `truncated`면 줄였거나 가린 것이 있다. 세션이 보낸 글이므로 화면은 글자로만 보여 준다 |
+| `approvals[].question` | 실행 상세의 질문만. `{ question, options }`. 답은 `reason` |
+| `messages[]` | `{ id, stepId, kind, direction, state, sentAt, body, nextRunId, undelivered }`. `nextRunId`는 보내기 전에 끝난 메모를 요청으로 넘겨받은 실행, `undelivered`는 세션에도 다음 실행에도 전하지 못한 메모 |
+| `usage` | `{ main, subagents, other, partial }`. 앞의 셋은 `{ input, output, cacheRead, cacheCreation }`(토큰 수). 받은 기록이 없으면 `null`이며 0이 아니라 "알 수 없음"이다. 이 실행의 `agent` 단계에서 쓴 것만 들어 있다 |
 
 ### 실시간 이벤트 (`/ws`)
 
@@ -272,15 +290,131 @@
 
 ## 내부 인터페이스 (`@hub/protocol`)
 
-`JobRunner`는 `RunnerClient`(아래 "IPC")가 구현하고, `Clock`과 `SessionTransport`는 타입 정의만 있다. 원본은 `packages/protocol/src/ports.ts`, `states.ts`다. 테스트는 `apps/hub/test/fakes.ts`의 `FakeClock`, `FakeRunner`, `FakeTransport`를 쓴다. 연결은 [interface-diagram.md](interface-diagram.md)에 있다.
+`JobRunner`는 `RunnerClient`(아래 "IPC")가, `SessionTransport`는 `ChannelTransport`(`apps/hub/src/session/channel.ts`)가 구현한다. 원본은 `packages/protocol/src/ports.ts`, `states.ts`다. 테스트는 `apps/hub/test/fakes.ts`의 `FakeClock`, `FakeRunner`, `FakeTransport`를 쓴다. 연결은 [interface-diagram.md](interface-diagram.md)에 있다.
 
 | 인터페이스 | 메서드 | 약속 |
 |---|---|---|
 | `Clock` | `now(): number` | 엔진이 시각을 받는 곳 |
 | `JobRunner` | `start(spec)`, `query(jobId)`, `kill(jobId)` | `start`는 같은 `jobId`로 두 번 불러도 한 번만 실행. `command`는 인자 배열. 세 요청은 Runner에 닿지 못했거나, Runner가 거절했거나, 답을 읽을 수 없을 때 거부하며, 응답이 없어도 제한 시간 안에 반드시 끝난다. 엔진은 거부를 모두 같게 다룬다. 프로그램을 시작하지 못한 것은 `query`가 `exited`, `exitCode: null`, `outputTail`의 이유로 알린다. `exited`의 값은 `{ exitCode, timedOut, outputExceeded, outputTail, logPath }`이고, 출력이 `maxOutputBytes`를 넘었으면 `outputExceeded: true`다 |
-| `SessionTransport` | `send(workId, msg)`, `status(workId)` | `status`는 `offline`, `connected`. `send`는 전송까지만 보장하고, 응답이 없어도 제한 시간 안에 반드시 끝난다 |
+| `SessionTransport` | `send(workId, msg)`, `answerPermission(workId, requestId, behavior)`, `status(workId)`, `sessionKey(workId)` | `send`는 전송까지만 보장하고 5초 안에 반드시 끝난다(`ChannelTransport`는 4초). `answerPermission`은 도구 승인의 판정(`allow`, `deny`)을 보낸다. `status`는 `offline`, `connected` 둘뿐이며 확인 메시지에 `ack`가 온 세션만 `connected`다. `sessionKey`는 `<instanceId>:<sessionId>`이고, 바뀌면 새로 연 세션이다 |
 
-상태 이름: `RunStatus`, `StepStatus`, `WorkStatus`, `MessageState`, `ApprovalState`, `EffectState`
+상태 이름: `RunStatus`, `StepStatus`, `WorkStatus`, `MessageState`, `ApprovalState`, `EffectState`, `SessionState`(`offline`, `checking`, `no_channel`, `connected`)
+
+메시지의 종류(`MessageKind`): Hub가 보내는 `instruction`, `continue`, `cancel`, `note`, `answer`, `nudge`, `probe`와 세션이 보내는 `reply`
+
+## Claude 세션
+
+Claude Code 세션 하나가 업무 하나를 맡는다. 세션이 띄운 bridge 프로세스가 Hub의 `/session`에 WebSocket으로 붙고, 세션의 hook과 사용량은 `/hooks/*`로 온다. 규격의 원본은 `packages/protocol/src/session.ts`, bridge는 `apps/bridge/src/`, Hub 쪽은 `apps/hub/src/session/`과 `api/session.ts`다.
+
+### 세션 여는 명령
+
+`scripts/start-work.ps1 <업무 id> -Root <운영 폴더> [-New]`, `scripts/start-work.ps1 -All -Root <운영 폴더>`. 실제 일은 `apps/bridge/src/start-work.ts`가 한다. 사용법은 [user-manual.md](user-manual.md)의 "업무 세션"에 있다.
+
+| 항목 | 내용 |
+|---|---|
+| 종료 코드 | 업무 하나면 `claude`의 종료 코드, 열지 못했으면 1. `-All`은 모두 열었거나 열 것이 없으면 0, 하나라도 실패했거나 토큰이 없는 업무가 있으면 1 |
+| Hub에 묻기 | `<운영 폴더>/config/settings.yaml`의 `hub.port`로 `GET /hooks/launch`. `-All`은 `GET /internal/sessions`도 |
+| 한 창만 | 업무마다 `\\.\pipe\hub-work-<해시>`를 열어 둔다. 이미 열려 있으면 다시 열지 않는다 |
+| 만드는 것 | 작업 폴더 `<workspaceRoot>/<workId>/`와 그 안의 `.claude/settings.local.json`(플러그인), `.run/<workId>/settings.json`, `.run/<workId>/prompt.md`(`config/common-prompt.md`의 사본). 사용자 설정(`~/.claude`)에는 플러그인을 찾을 위치 `hub-local`이 더해진다 |
+| `claude`의 인자 | `--name`, `--session-id` 또는 `--resume`, `--model`, `--permission-mode auto`, `--append-system-prompt-file`, `--settings`, `--agents`(`config/subagents/*.md`를 JSON으로), `--setting-sources project,local`, `--tools`, `--no-chrome`, `--system-prompt-snapshot off`, `--channels plugin:hub-bridge@hub-local` |
+| 내장 도구 | `--tools`에 `Agent`, `Bash`, `Read`, `Edit`, `Write`, `Glob`, `Grep`, `WebSearch`, `WebFetch`, `TaskStop`, `ToolSearch`를 적는다. 실제 세션의 메인에는 `WebFetch`가 없다. 내장 `web-fetch` 서브에이전트가 대신한다 |
+
+토큰은 `claude`의 인자와 설정 파일에 넣지 않는다. hook 토큰은 환경 변수로, bridge 토큰은 파일의 위치(`WORK_TOKEN_FILE`)만 넘긴다. 값과 이유는 아래 "설정과 스크립트의 근거"에 있다.
+
+### 업무 토큰
+
+| 항목 | 값 |
+|---|---|
+| 파일 | `<운영 폴더>/.run/<workId>/bridge.token`, `hook.token`. 무작위 32바이트의 16진수 |
+| DB | `work_tokens`에 sha256과 종류(`bridge`, `hook`)만 |
+| 만드는 때 | `agent` 단계가 있는 업무를 켤 때. Hub가 뜰 때도 없거나 맞지 않으면 다시 만든다 |
+| 끝나는 때 | 보관하거나 휴지통에 넣을 때. 일시정지 동안에는 그대로다 |
+
+### bridge 도구
+
+Claude가 보는 이름은 `mcp__plugin_hub-bridge_bridge__<도구>`(`BRIDGE_TOOL_PREFIX`)다.
+
+| 도구 | 입력 | Hub의 처리 |
+|---|---|---|
+| `ack` | `message_id` | 받은 메시지의 확인. `Engine.ack`. 확인 메시지(`probe`)면 세션이 `connected`가 된다 |
+| `reply` | `message_id`, `text` | 메모나 상태 물음에 대한 답. `Engine.reply` |
+| `request_decision` | `run_id`, `step_id`, `question`, `options[]` | 사용자에게 질문. 답은 Hub에서만 받아 `answer` 메시지로 보낸다. `Engine.askDecision` |
+| `complete_step` | `run_id`, `step_id`, `outputs[]`, `summary` | `Engine.completeStep` |
+| `fail_step` | `run_id`, `step_id`, `reason` | `Engine.failStep` |
+
+입력이 틀렸거나 Hub가 거부하면 도구의 결과가 오류(`isError`)이고 이유가 글로 온다. 채널 메시지는 `content`와 `meta`(`message_id`, `kind`, 있으면 `run_id`, `step_id`)로 온다.
+
+bridge는 MCP의 stdout에 규격 밖의 것을 쓰지 않는다. 기록은 `.run/<workId>/bridge.log`에 남기며 512 KB가 되면 `.1`로 넘긴다. 토큰과 메시지의 내용은 적지 않는다. stdin이 닫히면 끝난다.
+
+### `/session` WebSocket
+
+규격 번호는 `SESSION_PROTOCOL` = 1이다. 메시지는 JSON 하나이고 1 MiB까지다. 모르는 키는 버린다. 연 세션은 그때의 bridge를 계속 쓰므로 새 Hub도 이전 bridge와 이어져야 하기 때문이다.
+
+| 방향 | 메시지 |
+|---|---|
+| bridge → Hub | `{ type: "hello", protocol, instanceId, sessionId, windowId, pid, negotiated }`. 연결하고 처음 보낸다 |
+| | `{ type: "call", id, tool, args }`. 다시 연결하면 같은 `id`로 다시 보낸다. Hub는 업무마다 최근 1,000개의 답을 기억해 두 번 처리하지 않는다 |
+| | `{ type: "permission_request", id, requestId, toolName, description, inputPreview }` |
+| Hub → bridge | `{ type: "result", id, ok, text }` |
+| | `{ type: "message", content, meta }`. 채널로 그대로 넘긴다 |
+| | `{ type: "verdict", requestId, behavior }`. `allow`, `deny` |
+
+| 닫기 코드 (`SESSION_CLOSE`) | 상황 | bridge가 하는 일 |
+|---|---|---|
+| 4400 `unreadable` | 읽을 수 없거나 순서가 틀린 메시지 | 30초 뒤 다시 연결 |
+| 4401 `revoked` | 토큰이 더는 통하지 않음 | 토큰 파일을 다시 읽고 연결 |
+| 4408 `noHello` | `hello`를 보내지 않음 | 다시 연결 |
+| 4409 `taken` | 다른 세션이 이 업무를 맡고 있음 | 기다리던 도구 요청에 거절로 답하고 다시 연결해 본다 |
+| 4410 `replaced` | 같은 bridge의 새 연결로 바뀜 | 새 연결을 쓴다 |
+| 4426 `protocol` | Hub가 모르는 규격 번호 | 위와 같이 답하고 30초 뒤 다시 연결 |
+| 1001, 1009, 1011 | Hub가 꺼짐, 1 MiB를 넘은 메시지, 내부 오류 | 다시 연결 |
+
+- 연결이 끊기면 bridge는 0.25초부터 3초까지 늘려 가며 다시 연결한다. 답을 받지 못한 도구 요청은 60초까지 가지고 있다가 다시 보낸다.
+- Hub는 10초마다 ping을 보내고 두 번 답이 없으면 끊는다.
+- Hub를 닫는 중이면 연결 요청에 503으로 답한다.
+- Claude와 협상한 MCP 개정판이 `2026-07-28` 이상이면 채널을 쓸 수 없으므로 bridge는 Hub에 연결하지 않는다.
+
+### hook (`POST /hooks/<이벤트>`)
+
+`Authorization: Bearer <hook 토큰>`과 `X-Hub-Window: <HUB_WINDOW_ID>` 헤더가 있어야 한다. 본문은 Claude Code가 보내는 JSON이고 `hookInputSchema`의 항목만 읽는다. 200과 `{}`로 답한다. 200이 아니면 Claude는 하던 대로 계속한다.
+
+| 이벤트 | 방식 | Hub의 처리 |
+|---|---|---|
+| `SessionStart`, `SessionEnd` | 명령(`session-hook.ts`). Claude Code의 제한 15초, 스스로 두는 제한 4초 | 세션 id를 고치거나 `offline`으로 바꾼다 |
+| `PreToolUse` | HTTP, 5초 | 도구의 시작을 기록한다. `ack`하지 않은 `cancel`이 있으면 `permissionDecision: "deny"`로 막는다. bridge 도구와 `ToolSearch`는 막지 않는다 |
+| `PostToolUse`, `PostToolUseFailure` | HTTP, 5초 | 도구의 끝을 기록한다. 터미널에서 허용한 도구 승인을 닫는다 |
+| `PermissionRequest` | HTTP, 5초 | 도구 승인을 물은 것이 메인인지 서브에이전트인지 맞춘다. 판정하지 않는다 |
+| `SubagentStart`, `SubagentStop` | HTTP, 5초 | 서브에이전트를 기록한다 |
+| `Stop` | HTTP, 5초 | 보고 없이 끝난 턴이면 `{ decision: "block", reason }`으로 한 번 되묻는다. 서브에이전트의 것과 백그라운드 작업이 도는 동안의 것은 건너뛴다 |
+| `StopFailure` | HTTP, 5초 | `rate_limit`이면 `waiting_limit`, 나머지는 `needs_check` |
+
+| 코드 | 상황 |
+|---|---|
+| 400 | JSON이 아니거나 그 이벤트에 필요한 항목이 없음 |
+| 401 | 토큰이 틀림. 본문을 받는 사이에 폐기한 것도 |
+| 404 | 처리하지 않는 이벤트 |
+| 413 | 8 MiB를 넘음 |
+
+마지막으로 받아들인 bridge의 창에서 온 hook만 세션과 실행의 상태를 바꾼다. 다른 창의 것은 실행을 비워 기록만 한다. 명령 hook의 기록은 `.run/<workId>/session-hook.log`에 있다.
+
+### 세션을 열 때 묻기 (`GET /hooks/launch`)
+
+`hook` 토큰을 쓴다. 200 `{ workspace, sessionId, model, maxSubagents, state, agent, free }`. `sessionId`는 이어서 열 세션이나 `null`, `state`는 업무의 상태, `agent`는 지금 버전에 `agent` 단계가 있는지, `free`는 이 세션까지 넣어 더 열 수 있는 수다. 열 수 없으면 409 `{ error, reason }`이고 `reason`은 `open`(이미 열려 있음), `limit`(`maxOpenSessions`를 채움)이다.
+
+### 토큰 사용량 (`POST /hooks/usage`)
+
+`hook` 토큰과 창 헤더를 쓴다. 본문은 OTLP/HTTP의 JSON 로그이고 4 MiB까지다. `claude_code.api_request` 이벤트에서 토큰 수, 모델, `query_source`, 서브에이전트의 이름, 요청 id, 시각만 저장한다.
+
+| 답 | 상황 | 보내는 쪽 |
+|---|---|---|
+| 200 `{}` | 모두 셌다. 같은 요청 id는 다시 와도 한 번만 센다 | |
+| 200 `{ partialSuccess: { rejectedLogRecords, errorMessage } }` | 읽지 못한 기록이 있다 | 다시 보내지 않는다 |
+| 400, 413 | 묶음을 읽을 수 없거나 너무 크다. 그 업무의 진행 중이거나 막 끝난 실행을 `partial`로 표시한다 | 버린다 |
+| 503 | 저장하지 못했다 | 다시 보낸다 |
+
+- 요청의 시각에 그 업무가 하던 `agent` 단계에 붙인다. 60초 안에 끝난 단계도 된다. 없으면 실행 없이 저장한다.
+- `query_source`가 `repl_main_thread`나 `main`이면 메인, `subagent`나 `agent:`로 시작하면 서브에이전트, 나머지는 `other`다.
+- 창마다 `event.sequence`가 이어지는지 본다. 빠진 번호가 있으면 `runs.usage_partial`을 1로 한다.
 
 ## IPC: Hub와 Runner
 
@@ -443,7 +577,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `releaseLease(db, lease, now)` | 내 lease면 바로 만료시킨다. 다른 holder가 가져갔으면 아무것도 하지 않는다 |
 | `writeTx(ctx, fn)` | `fn`의 반환값. lease를 잃었으면 `LeaseLostError`. `fn`이 async 함수면 부르지 않고 `TypeError`, promise를 돌려주면 되돌리고 `TypeError` |
 | `assertLease(ctx)` | 쓰지 않고 확인만 한다. 잃었으면 `LeaseLostError` |
-| `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`, `approval`, `effect`(`id`는 `effects.key`). 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
+| `transition(ctx, kind, id, to, why?)` | `kind`는 `run`, `step`, `work`, `message`, `approval`, `effect`(`id`는 `effects.key`), `session`(`id`는 업무 id). 허용하지 않는 전이는 `ForbiddenTransition`, 대상이 없거나 `writeTx` 밖이면 `Error` |
 
 `transition`은 `<kind>.status` 이벤트(`payload`: `{ id, from, to, reason, data }`)를 남긴다.
 
@@ -451,7 +585,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 `loadSettings(root)`는 `<root>/config/settings.yaml`을 읽는다. 적지 않은 키는 기본값이다. 파일이 없거나, 모르는 키나 틀린 값이 있으면 파일과 키, 이유를 모두 적은 `Refused`를 던진다. 저장소의 `config/settings.yaml`은 기본값과 설명을 적은 예시이며 운영 폴더로 복사해 쓴다. 키와 근거는 아래 "설정과 스크립트의 근거"에 있다.
 
-`hubPaths(root)`는 `{ db, artifacts, versions, works, dataDir, jobs }`를 절대 경로로 돌려준다. `dataDir`은 `<root>/data`, `db`는 `data/hub.db`, `artifacts`와 `versions`는 `data/` 아래, `works`는 `<root>/works`, `jobs`는 `dataDir`에서 `@hub/protocol`의 `jobDir`로 만든 `data/runner/jobs`다. 이 경로들은 설정으로 바꿀 수 없다. 작업 공간은 운영 폴더 밖이라 여기에 없고 설정의 `workspaceRoot`다.
+`hubPaths(root)`는 `{ db, artifacts, versions, works, run, dataDir, jobs }`를 절대 경로로 돌려준다. `dataDir`은 `<root>/data`, `db`는 `data/hub.db`, `artifacts`와 `versions`는 `data/` 아래, `works`는 `<root>/works`, `run`은 `<root>/.run`(업무 토큰과 세션의 설정, 기록), `jobs`는 `dataDir`에서 `@hub/protocol`의 `jobDir`로 만든 `data/runner/jobs`다. 이 경로들은 설정으로 바꿀 수 없다. 작업 공간은 운영 폴더 밖이라 여기에 없고 설정의 `workspaceRoot`다.
 
 ### 로그인 (`auth/`)
 
@@ -519,15 +653,21 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `stop()` | 하던 복사를 멈추고 진행 중인 `tick`을 끝낸다. `stopMs`까지만 기다린다. 그 뒤의 `tick`은 아무것도 시작하지 않는다. 끝나지 않아 두고 가는 일을 `{ runId, doing }[]`로 돌려준다(`doing`은 단계의 종류, `입력 복사`, `준비나 정리`). 모두 끝났으면 빈 배열이다. 거부되지 않는다 |
 | `cancelRun(runId, reason)` | 없는 실행이면 `NotFound`, 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
 | `resolveStep(stepId, 'succeeded' \| 'failed')` | `Promise<void>`. `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Refused`. 없는 단계면 `NotFound`. 성공으로 확정하다 산출물을 읽거나 보관하지 못하면(파일이 잠김, 디스크 부족 등) 이유가 든 `StoreError`(`Refused`를 상속)이며 단계와 실행은 그대로여서 고친 뒤 다시 확정할 수 있다. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Refused`. 작업이 있는 단계의 `succeeded`는 Runner의 답이 `running`이나 `exited`이거나 연결 오류여도 `Refused`. lease를 잃었으면 `LeaseLostError` |
-| `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Refused`. 없는 실행이면 `NotFound` |
+| `resumeRun(runId)` | 없음. `needs_check`나 `waiting_limit`인 실행을 멈춘 자리에서 다시 진행하게 한다. 다른 상태이거나, 지시를 만든 기록이 없는 `agent` 단계면 `Refused`. 없는 실행이면 `NotFound` |
 | `decide(approvalId, { verdict, reason?, artifactHash, by, via: 'web' })` | `{ applied, state }`. `state`는 `approved`, `changes_requested`, `rejected`, `invalidated`. 받을 수 없는 판정이면 한국어 이유가 든 `Refused`, 없는 승인이면 `NotFound`. 규칙은 [process-spec.md](process-spec.md)의 "`approval` 단계" |
 | `artifactHash([{ name, sha256 }])` | 이름순으로 정렬한 JSON의 sha256(`approvals/approvals.ts`) |
 | `effectKey({ runId, stepKey, target, sha256 })` | 외부 반영의 고유 키. 네 값의 JSON 배열(`effects/publish.ts`) |
 | `nextVersionName(existing, name)` | `existing`에 없는 이름. `name`이 없으면 그대로 |
 | `publishFile(ctx, { runId, stepId, stepKey, target, dir, name, sha256, source })` | `{ state: 'done', path }` 또는 `{ state: 'failed' \| 'needs_check', reason }`. 승인은 확인하지 않는다. 단계와 실행이 `running`일 때만 저장한다. lease를 잃었으면 `LeaseLostError` |
+| `instruct(workId, { text, requestId })` | 사용자의 지시. 끝나지 않은 실행이 있으면 메모로 넣고 `{ messageId }`, 없으면 새 실행을 만들고 `{ runId }`. 같은 `requestId`면 처음의 답. 활성 업무가 아니거나, `agent` 단계가 없거나, 다른 지시에 쓴 `requestId`면 `Refused` |
 | `ack(workId, messageId)` | `ToolResult`. 아래 "지시와 보고" |
 | `completeStep(workId, { runId, stepId, outputs, summary })` | `ToolResult` |
 | `failStep(workId, { runId, stepId, reason })` | `ToolResult` |
+| `reply(workId, { messageId, text })` | `ToolResult`. 같은 메시지에 같은 답이 또 오면 하나만 남긴다 |
+| `askDecision(workId, { callId, runId, stepId, question, options })` | `ToolResult`. 같은 `callId`면 질문은 하나다 |
+| `answerDecision(approvalId, answer, { user })` | `{ applied, state }`. 받을 수 없는 답이면 `Refused` |
+| `turnEnded(workId)`, `turnFailed(workId, error)` | 턴의 끝. 앞의 것은 되물을 글이 있으면 `{ ask }`, 없으면 `{}`. 서브에이전트의 것과 백그라운드 작업이 남은 `Stop`은 부르는 쪽이 거른다 |
+| `toolsBlocked(workId)` | 세션이 bridge 도구 외의 도구를 쓰면 안 되는 이유. 없으면 `undefined`. `ack`하지 않은 `cancel`이 있을 때다 |
 | `resend(messageId)` | 없음. 다시 보낼 수 없으면 이유가 든 `Refused`, 없는 메시지면 `NotFound` |
 | `sessionChanged(workId)` | 없음. 실행 상태만 맞춘다. 모르는 업무면 아무것도 하지 않는다 |
 | `readySteps(def, latest)`, `rewind(def, latest, retryStep)` | 시작할 수 있는 단계, 새 시도가 필요한 단계의 id. `latest`는 단계마다 가장 최근 시도 |
@@ -545,12 +685,23 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `runner.unreachable` | `{ jobId, message }`. 연결이 끊긴 동안 작업마다 한 번 |
 | `runner.reachable` | `{ jobId }`. 끊겼던 작업의 연결이 돌아왔을 때. 시작 요청이 받아들여져 돌아온 것이면 `jobs.status`(`running`)도 함께 남긴다 |
 | `messages.send_failed` | `{ id, message }`. `transport.send`가 실패했을 때 |
+| `messages.replied` | `{ id, messageId }`. 세션이 `reply`로 답했을 때. 내용은 넣지 않는다 |
+| `messages.report_asked` | `{ id, stepId }`. 보고 없이 끝난 턴에 되물었을 때 |
+| `approvals.created`(질문, 도구 승인) | `{ id, stepId, kind }`. `kind`는 `decision`, `tool` |
+| `approvals.updated` | `{ id }`. 도구 승인을 누가 물었는지 뒤늦게 알았을 때 |
+| `approvals.send_failed` | `{ id }`. 도구 승인의 판정을 세션에 보내지 못했을 때 |
+| `session.status` | `{ id, from, to, reason }`. 상태 전이 이벤트. `id`는 업무 id |
+| `sessions.channel_missing` | `{ id }`. 확인 메시지에 기한 안에 `ack`가 없을 때. `id`는 메시지 |
+| `sessions.window_missing` | `{}`. hook에 창 id가 없을 때. 업무마다 한 번 |
+| `sessions.usage_unchecked` | `{ reason }`. 사용량이 빠졌을 수 있을 때. `window`(창 id가 없음), `sequence`(이벤트 번호가 없음), `unreadable`(읽을 수 없음). 업무와 이유마다 한 번 |
+| `tools.started`, `tools.ended`, `subagents.started`, `subagents.ended` | `{ id }`. `tool_calls`, `subagent_runs`의 id. 내용은 넣지 않는다 |
+| `works.token_failed` | `{ message }`. Hub가 뜰 때 업무 토큰을 준비하지 못했을 때 |
 
 ### 지시와 보고
 
 `agent` 단계 하나에 지시 메시지 1건을 보낸다. 원본은 `apps/hub/src/engine/steps/agent.ts`, 상태의 흐름은 [process-spec.md](process-spec.md)의 "`agent` 단계"에 있다.
 
-`transport.send(workId, { messageId, runId, stepId, body })`로 나간다. `stepId`는 `steps.id`라 다시 할 때마다 다르고, `messageId`는 `stepId`와 같다. `body`는 한국어 글이며 아래를 담는다. 값이 없는 항목은 뺀다.
+`transport.send(workId, { messageId, kind, runId?, stepId?, body })`로 나간다. `stepId`는 `steps.id`라 다시 할 때마다 다르고, `messageId`는 메시지마다 새로 만든다. 지시(`instruction`)의 `body`는 한국어 글이며 아래를 담는다. 값이 없는 항목은 뺀다.
 
 | 항목 | 내용 |
 |---|---|
@@ -565,7 +716,9 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | 업무 지침 | 실행이 시작할 때 버전의 `instructions.md` 전체 |
 | 보고 | 끝나면 `complete_step`, 할 수 없으면 `fail_step`. 외부에 반영하지 않는다 |
 
-`ack`, `completeStep`, `failStep`은 `ToolResult`를 돌려준다. `{ ok: true }` 또는 `{ ok: false, error }`이고 `error`는 한국어 이유다. 잘못된 요청이나, 이 버전이 정의나 메시지 상태를 읽을 수 없는 경우에는 예외를 던지지 않으며, 거부하면 아무것도 바뀌지 않는다. lease를 잃었으면 `LeaseLostError`를 던진다. 글자가 아닌 id, 빠진 인자 같은 형식 오류의 이유는 항상 "요청의 형식이 맞지 않습니다"다. 실행이 끝났으면 이유는 "이미 끝난 실행입니다 (상태)"다. `workId`는 호출하는 쪽이 토큰으로 확인한 업무여야 한다.
+다른 종류의 메시지: `continue`의 본문은 [process-spec.md](process-spec.md)의 "이어서 진행"에 있다. `cancel`, `note`, `answer`, `nudge`, `probe`는 `ack`만 받으면 `done`이 되고, 세션은 앞의 일을 계속한다(`cancel`은 멈춘다).
+
+`ack`, `reply`, `askDecision`, `completeStep`, `failStep`은 `ToolResult`를 돌려준다. `{ ok: true }` 또는 `{ ok: false, error }`이고 `error`는 한국어 이유다. 잘못된 요청이나, 이 버전이 정의나 메시지 상태를 읽을 수 없는 경우에는 예외를 던지지 않으며, 거부하면 아무것도 바뀌지 않는다. lease를 잃었으면 `LeaseLostError`를 던진다. 글자가 아닌 id, 빠진 인자 같은 형식 오류의 이유는 항상 "요청의 형식이 맞지 않습니다"다. 실행이 끝났으면 이유는 "이미 끝난 실행입니다 (상태)"다. `workId`는 호출하는 쪽이 토큰으로 확인한 업무여야 한다.
 
 | 요청 | 받는다 | 거부한다 |
 |---|---|---|
@@ -573,7 +726,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `completeStep` | 진행 중인 최근 시도이고 `output` 파일이 비어 있지 않을 때. 이미 성공한 단계면 쓰지 않고 `ok` | 모르는 단계, 다른 업무의 단계, 지난 시도, 끝난 실행, 아직 보내지 않은 지시, 산출물이 없거나 비었거나 보관할 수 없음, 형식 오류 |
 | `failStep` | 진행 중인 최근 시도. 이미 실패한 단계면 쓰지 않고 `ok` | 위와 같음(산출물은 보지 않는다). 성공한 단계 |
 
-- 진행 중이란 단계가 `running`이고 실행이 `running`이나 `waiting_session`인 것이다.
+- 진행 중이란 단계가 `running`이고 실행이 `running`이나 `waiting_session`인 것이다. 한도나 확인으로 멈춘(`waiting_limit`, `needs_check`) 단계의 늦은 보고도 받는다. 질문의 답을 기다리는(`waiting_input`) 동안의 보고는 거부한다.
 - 완료하면 `steps.result`에 `{ summary, reportedOutputs, artifact }`를 저장한다. `reportedOutputs`는 보고에 적힌 `outputs`를 기록만 한 것이다. 받을지는 정의의 `output`으로 정하고 `outputs`의 경로는 읽지 않는다. `artifact`는 실제로 받은 산출물 `{ name, sha256 }`이며 `output`이 없는 단계에는 없다.
 - `reason`과 `summary`는 10,000자, `outputs`는 100개와 항목마다 1,000자까지 저장한다. 넘으면 뒤를 자르고 끝에 `[N자 생략]`, `[N개 생략]`을 적으며, 이 표시도 한도에 든다. 글자 수는 JavaScript 문자열 길이(UTF-16)다.
 
@@ -613,14 +766,18 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `works` | id, project_id, type, lifetime, name, status, trashed_at, trashed_from, purged_at, files_removed_at(영구 삭제한 파일을 모두 지운 시각. 비어 있으면 `purgeExpired`가 다시 지운다), restart_required(0), automation_level(`L2`), priority(0), data_policy, current_version | 기본키 id. `project_id`에는 외래 키가 없다(아래 설명) |
 | `work_versions` | work_id, version, definition, files_hash, approved_at | (work_id, version). → works |
 | `work_tokens` | token_hash, work_id, kind, issued_at, revoked_at | 기본키 token_hash. → works |
-| `sessions` | work_id, session_id, status, model, context_used, last_seen_at | 기본키 work_id(업무당 1행). → works |
-| `runs` | id, work_id, version, trigger_kind, request, status, created_at(대기 순서), started_at, ended_at, request_id(실행 시작 요청의 id) | request_id 고유. (work_id, created_at) 색인. → works |
+| `sessions` | work_id, session_id, status(`SessionState`), model, context_used, last_seen_at(10초에 한 번까지만 적는다), instance_id(bridge 프로세스), window_id(마지막으로 받아들인 창), ready_at(확인 메시지에 `ack`가 온 시각), ended_at(`SessionEnd`를 받은 시각). `model`과 `context_used`는 아직 쓰지 않는다 | 기본키 work_id(업무당 1행). → works |
+| `runs` | id, work_id, version, trigger_kind, request, status, created_at(대기 순서), started_at, ended_at, request_id(실행 시작 요청의 id), usage_partial(0. 1이면 받지 못한 사용량이 있을 수 있다) | request_id 고유. (work_id, created_at) 색인, 끝나지 않은 실행의 work_id 색인. → works |
 | `steps` | id, run_id, step_key, kind, status, attempt(1), result, feedback(지난 실패. 수정 요청은 `approvals.reason`), started_at, ended_at | (run_id, step_key, attempt) 고유. → runs |
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at | step_id, state 색인. → steps |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version(1) | step_id 색인. → runs, steps |
-| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, created_at. `state`는 `ApprovalState`, `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }`(`damaged`는 이유 글) | step_id 색인. → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `approvals` | id, work_id, run_id, step_id, kind, request_id, payload, artifact_hash, state, reason, decided_by, decided_via, decided_at, sent_at(도구 승인의 판정을 세션에 보낸 시각), created_at. `state`는 `ApprovalState`. `kind`가 `step`이면 `payload`는 `{ shown: [{ name, sha256, path?, damaged? }] }`(`damaged`는 이유 글), `decision`이면 질문과 선택지(답은 `reason`), `tool`이면 도구 이름, 설명, 가린 입력, 물은 세션과 출처 | step_id, (work_id, kind, request_id), 대기 중인 것의 (work_id, kind) 색인. → works, runs, steps(run_id, step_id는 비울 수 있음) |
 | `effects` | key, run_id, action, target, state, result, planned_path, updated_at | key 고유. 감사 기록이라 외래 키 없음. `state`는 `EffectState`, `target`은 `targets`의 이름, `planned_path`는 저장할(저장한) 전체 경로, `result`는 `{ sha256, path?, found?, foundAt?, reason?, confirmedBy? }`(`found`는 `matched`, `differs`, `missing`, `unreachable`) |
-| `messages` | id, work_id, run_id, step_id, direction, body, state, sent_at | run_id 색인. → works, runs, steps(run_id, step_id는 비울 수 있음) |
+| `messages` | id, work_id, run_id, step_id, kind(`MessageKind`), direction(`out`, `in`), body, state, sent_at, session_key(보낼 때 열려 있던 세션), nudged_at, request_id(사용자 지시의 `Idempotency-Key`), reply_to(답한 메시지), next_run_id(메모를 넘겨받은 실행), created_at | request_id 고유. run_id, step_id, state, reply_to 색인. → works, runs, steps, messages(work_id 외에는 비울 수 있음) |
+| `tool_calls` | id, work_id, run_id, step_id, agent_id, tool_use_id, name, input, output, status(`running`, `done`, `failed`, `denied`, `unfinished`), started_at, ended_at. 입력과 출력은 가리고 64 KB까지. 30일 뒤 지운다 | (work_id, tool_use_id) 고유. 도는 것의 work_id, started_at 색인. → works, runs, steps |
+| `subagent_runs` | id, work_id, run_id, agent_id, agent_type, status(`running`, `done`, `unfinished`), started_at, ended_at. 30일 뒤 지운다 | (work_id, agent_id), started_at 색인. → works, runs |
+| `usage` | id, work_id, run_id, step_id, source(받은 `query_source` 그대로), agent_name, model, input, output, cache_read, cache_creation, request_id, at. 업무를 영구 삭제해도 남긴다 | request_id 고유. run_id 색인. → works, runs, steps |
+| `usage_windows` | work_id, window_id, accepted(업무를 맡은 적이 있는 창이면 1), last_seq, last_at. 창마다 마지막으로 받은 이벤트 번호 | (work_id, window_id). → works |
 | `leases` | name, holder, epoch, expires_at | 기본키 name(이름당 1행) |
 | `events` | seq(자동 증가), type, work_id, run_id, payload, created_at | 추가만 한다. (run_id, seq), (work_id, type) 색인 |
 | `users` | id, name, password_hash, created_at, totp_secret, totp_last_step(0) | name 고유 |
@@ -733,6 +890,51 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `maxActiveSessions: 2` (자체 결정, ARCHITECTURE.md 7장) | 여러 업무가 구독 한도를 한꺼번에 쓰지 않게 한다. 부작용은 나머지 업무의 `agent` 단계가 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | `stopMs` 5000, 입력 복사 동시에 2건 (`engine.ts`, 자체 결정) | 하던 파일 읽기는 취소할 수 없어, 끊긴 네트워크 드라이브의 읽기를 끝없이 기다리지 않게 한다. Runner 요청의 제한 시간과 같다. 2건은 파일 작업의 스레드 4개 중 절반을 남긴 것이다. 부작용: 5초보다 오래 걸리는 읽기 하나는 Hub가 닫힌 뒤에도 끝날 때까지 돈다. 확인 날짜 2026-12-26 | https://nodejs.org/docs/latest-v24.x/api/cli.html#uv_threadpool_sizesize | `fs` API(파일 감시와 동기 함수 제외), `crypto`의 비동기 계산 등은 libuv의 스레드 풀을 함께 쓴다. 하나가 오래 걸리면 다른 것이 느려지며, 기본 크기는 4다 |
 | `ackTimeoutSec: 120` (자체 결정, ARCHITECTURE.md 7장) | 채널은 수신 확인을 주지 않으므로 전달되지 않은 지시를 알아낼 시간이 필요하다. 세션이 바빠 늦은 `ack`는 `unconfirmed`가 된 뒤에도 받는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `maxOpenSessions: 6` (자체 결정, ARCHITECTURE.md 7장) | 열린 세션은 놀고 있어도 메모리를 쓴다. 채우면 `/hooks/launch`가 거절해 창이 열리지 않는다. 이미 열린 세션은 끊지 않는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `maxSubagentsPerWork: 2` (자체 결정, ARCHITECTURE.md 7장) | 세션 하나가 구독 한도를 한꺼번에 쓰지 않게 한다. 세션을 열 때 `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`로 넘기므로 바꾸면 세션을 다시 열어야 한다. 확인 날짜 2026-12-27 | https://code.claude.com/docs/en/env-vars | 동시에 도는 서브에이전트의 수를 제한한다 |
+| `sessions.model: opus` (자체 결정) | 세션을 열 때 `--model`로 넘긴다. 바꾸면 세션을 다시 열어야 한다. 확인 날짜 2026-12-27 | https://code.claude.com/docs/en/cli-reference#cli-flags | `--model`은 이 세션의 모델을 정한다 |
+
+아래는 Claude 세션의 설정이다. 원본은 `scripts/start-work.ps1`, `apps/bridge/src/start-work.ts`, `launch.ts`다. 세션을 열 때마다 `.run/<workId>/settings.json`과 `prompt.md`를 새로 쓰고 나머지는 인자와 환경 변수로 넘기므로, 따로 적지 않은 것은 코드의 그 줄을 고치고 세션을 다시 열면 되돌아간다. 레지스트리와 작업 스케줄러는 바꾸지 않는다. 확인 날짜는 모두 2026-12-27이다.
+
+| 내용 | 이유, 없을 때, 부작용 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `scripts/start-work.ps1`이 `node`로 `start-work.ts`를 실행 (자체 결정) | 긴 인자와 환경을 손으로 맞추지 않는다. 없으면 세션이 업무와 이어지지 않는다. 한글이 있어 UTF-8(BOM)으로 저장한다. 창은 `/exit`로 끝낸다 | 공식 문서에 없음 | 자체 결정 |
+| `--session-id`(새 UUID), `--resume`, `--name` | Hub가 아는 세션으로 열고 이어 간다. 없으면 새 대화로 열려 앞의 일을 모른다. 부작용: 저장된 대화가 없으면 이어서 열 수 없어 `-New`가 필요하다 | https://code.claude.com/docs/en/cli-reference#cli-flags | `--session-id`는 정한 UUID로 대화를 시작하고 `--resume`은 id로 이어서 연다. `--name`은 목록과 터미널 제목에 보인다 |
+| `--permission-mode auto` | 확인 창을 줄인다. `bypassPermissions`는 쓰지 않는다. 부작용: 그래도 확인 창이 뜰 수 있고 사용자가 답한다 | https://code.claude.com/docs/en/cli-reference#cli-flags | 시작할 때의 권한 방식을 정한다 |
+| `--setting-sources project,local` | 개인 설정과 동기화된 플러그인이 섞이지 않고 토큰도 준다. 부작용: 개인 설정의 권한 규칙과 플러그인이 적용되지 않는다 | https://code.claude.com/docs/en/cli-reference#cli-flags , https://code.claude.com/docs/en/plugins/loading | 읽을 설정의 출처를 고른다. `user`를 빼면 동기화된 플러그인을 읽지 않는다 |
+| `--tools`(위의 11개), `--no-chrome` | 필요한 내장 도구만 준다. 없으면 도구 설명이 토큰을 쓰고 외부로 나가는 도구가 열린다. 부작용: 적지 않은 도구는 서브에이전트도 쓰지 못한다 | https://code.claude.com/docs/en/cli-reference#cli-flags , https://code.claude.com/docs/en/tools-reference#web-fetch-subagent | `--tools`는 내장 도구를 제한한다. `web-fetch` 서브에이전트를 쓰는 세션의 메인에는 `WebFetch`가 없다 |
+| `--system-prompt-snapshot off` | 이어서 연 세션도 지금의 공통 지침을 쓴다. 없으면 처음 열 때의 지침이 남는다. 부작용: 지침이 바뀌면 캐시를 다시 만든다 | https://code.claude.com/docs/en/cli-reference#cli-flags | `off`면 요청마다 시스템 프롬프트를 다시 만든다 |
+| `--append-system-prompt-file`(`config/common-prompt.md`의 사본) | 모든 업무에 같은 보고 규칙을 준다. 없으면 `ack`와 보고를 하지 않는다 | https://code.claude.com/docs/en/cli-reference#cli-flags | 파일의 글을 기본 시스템 프롬프트 뒤에 붙인다 |
+| `--agents`(`config/subagents/*.md`) | 사용자 폴더에 설치하지 않고 이 세션에만 `work-*`를 준다. 없으면 맡길 서브에이전트가 없다. 부작용: 명령이 길어진다 | https://code.claude.com/docs/en/sub-agents | JSON으로 준 서브에이전트는 그 세션에만 있고 프로젝트와 사용자의 것보다 우선한다 |
+| `--channels plugin:hub-bridge@hub-local` | Hub의 지시를 받는다. 없으면 지시가 버려진다. 부작용: 아래 관리 정책이 필요하다 | https://code.claude.com/docs/en/channels#security , https://code.claude.com/docs/en/channels-reference#notification-format | 세션마다 `--channels`로 적어야 채널이 열린다. 채널로 읽지 않은 서버의 알림은 오류 없이 버려지고 수신 확인도 없다 |
+| `C:\Program Files\ClaudeCode\managed-settings.json`의 `channelsEnabled: true`, `allowedChannelPlugins`(`hub-bridge@hub-local`)와 `HKLM\SOFTWARE\Policies\Claude`의 `disableWslSessions` = `false`. `scripts/channel-policy.ps1`이 관리자 권한으로 쓴다 | 직접 만든 채널을 경고 없이 쓴다. 없으면 `no_channel`이 된다. 뒤의 값은 관리 설정이 있으면 데스크톱 앱의 WSL 세션이 막히는 것을 푼다. 부작용: 허용 목록이 기본 목록을 대신해 다른 채널 플러그인은 막힌다. `-Remove`로 되돌리며, 이때 `disableWslSessions`는 누가 적었든 `false`면 지우고 빈 `ClaudeCode` 폴더가 남는다. 64비트 PowerShell에서 실행한다 | https://code.claude.com/docs/en/channels#restrict-which-channel-plugins-can-run , https://code.claude.com/docs/en/managed-settings , https://code.claude.com/docs/en/admin-setup#wsl-sessions-in-claude-code-desktop | 허용 목록은 `channelsEnabled`가 참일 때 기본 목록을 대신하고, 목록에 없는 플러그인은 세션은 열리지만 채널이 등록되지 않는다. 관리 설정은 다른 모든 설정보다 앞선다. WSL 세션은 레지스트리 값으로 허용한다 |
+| 플러그인 `hub-bridge@hub-local`을 `--scope local`로 설치 | 이 작업 폴더에서만 bridge가 뜬다. 없으면 도구와 채널이 없다. 되돌리기: 작업 폴더에서 `claude plugin uninstall hub-bridge@hub-local --scope local`, 모두 지울 때는 `claude plugin marketplace remove hub-local` | https://code.claude.com/docs/en/plugins/cli-reference#plugin-install , https://code.claude.com/docs/en/plugins/loading#in-place-and-copied-plugins | `local`은 `.claude/settings.local.json`에 적는다. 로컬 경로로 더한 marketplace의 상대 경로 플러그인은 복사하지 않고 그 자리에서 읽는다. marketplace는 사용자 설정에 적힌다 |
+| `.mcp.json`의 `alwaysLoad: true`, `boot.mjs`가 `HUB_BRIDGE_ENTRY`를 읽음 | 보고 도구를 찾지 않고 바로 쓴다. 세션은 열 때의 bridge를 끝까지 쓴다(자체 결정). 없으면 배포로 파일이 바뀔 때 bridge가 달라진다 | https://code.claude.com/docs/en/mcp#exempt-a-server-from-deferral | `alwaysLoad`가 참이면 그 서버의 도구는 미루지 않고 처음부터 문맥에 넣는다 |
+| `permissions.allow`의 `mcp__plugin_hub-bridge_bridge__*` | 보고할 때마다 묻지 않는다. 부작용: bridge 도구는 확인 없이 실행된다 | https://code.claude.com/docs/en/mcp , https://code.claude.com/docs/en/permissions | 플러그인의 도구 이름은 `mcp__plugin_<플러그인>_<서버>__<도구>`다. `*`로 서버의 도구를 모두 가리킨다 |
+| `permissions.deny`의 경로: 운영 폴더, 작업 폴더의 `.claude`, `~/.claude`의 설정과 로그인, `~/.ssh`, `.env`, 키 파일 | 토큰과 비밀값을 읽거나 설정을 고치지 못하게 한다. 부작용: 작업 폴더의 `.env`도 읽지 못한다. 한계: `grep -r`이나 파일을 직접 여는 프로그램은 막지 못한다 | https://code.claude.com/docs/en/permissions | 거부가 가장 먼저 적용된다. `//`는 절대 경로이고 `C:\`는 `/c/`다. Bash에서는 알아보는 파일 명령만 막는다 |
+| `permissions.deny`의 도구: `Bash(git push *)`, `AskUserQuestion`, 게시와 예약과 알림 도구, Chrome과 Claude Platform의 MCP 도구, `web-fetch`를 뺀 내장 서브에이전트 | 외부 반영은 Hub만 하고, 질문은 `request_decision`으로만 하고, 업무용 서브에이전트만 쓴다. 직접 시험: 막기 전에는 내장 `claude-code-guide`가 스스로 돌아 약 1만 4,700토큰을 썼다. 한계: 다른 모양의 push 명령은 막지 못할 수 있다 | https://code.claude.com/docs/en/permissions , https://code.claude.com/docs/en/sub-agents#disable-specific-subagents | `Agent(이름)`을 거부하면 그 서브에이전트를 쓰지 않는다. `web-fetch`를 거부하면 메인이 `WebFetch`를 직접 쓴다 |
+| `enabledPlugins`의 `claude-platform@builtin: false` | 도구를 거부해도 내장 플러그인의 안내문이 문맥에 들어온다. 되돌리기: 그 키를 지우고 다시 연다 | https://code.claude.com/docs/en/settings-reference#enabledplugins , https://code.claude.com/docs/en/changelog | `enabledPlugins`는 플러그인을 하나씩 켜고 끈다. 2.1.349에서 내장 Claude Platform 플러그인이 생겼다. `@builtin` id는 공식 문서에 없음. 직접 시험(2026-12-27): 끈 뒤 안내문이 없어졌다. Claude Code를 올리면 `/mcp`로 다시 본다 |
+| `disableClaudeAiConnectors`, `disableBundledSkills`, `enableArtifact: false`, `crossSessionInbound: refuse` | 외부로 나가는 길과 토큰을 줄이고, 다른 세션의 메시지가 지시로 들어오지 않게 한다. 부작용: 그 기능을 쓰지 못한다 | https://code.claude.com/docs/en/settings-reference#disableclaudeaiconnectors (같은 문서의 `#disablebundledskills`, `#enableartifact`, `#crosssessioninbound`) | 차례로 claude.ai의 MCP 연결, 내장 skill, Artifact 도구를 끄고, 다른 세션의 메시지를 거절한다 |
+| `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH=1`, `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=0`, `CLAUDE_CODE_FORK_SUBAGENT=0` | 서브에이전트가 다시 맡기지 못하게 하고, 메인과 같은 도구(bridge 포함)를 받는 fork를 막는다 | https://code.claude.com/docs/en/env-vars | 깊이 1이면 겹쳐 띄우지 않는다. 뒤의 두 값은 0이면 꺼진다 |
+| HTTP hook 8개(5초), 헤더 2개, `allowedEnvVars` 2개 | Hub가 세션의 일을 안다. 토큰은 설정 파일에 변수 이름으로만 적는다. 부작용: Hub가 멈추면 도구마다 최대 5초 기다린다. Hub가 꺼져 있으면 취소도 도구를 막지 못한다 | https://code.claude.com/docs/en/hooks | `allowedEnvVars`에 있는 변수만 헤더에서 바뀌고 나머지는 빈 값이 된다. 2xx가 아닌 답과 연결 실패는 막지 않는 오류다 |
+| 명령 hook `SessionStart`, `SessionEnd`(15초) | `SessionStart`는 HTTP를 받지 않고, 창을 닫을 때의 기본 제한이 짧다. 스크립트는 4초 안에 스스로 끝난다(자체 결정). 부작용: Node를 잠깐 띄운다 | https://code.claude.com/docs/en/hooks#sessionstart , https://code.claude.com/docs/en/hooks#sessionend | `SessionStart`는 `command`와 `mcp_tool`만 받는다. `SessionEnd`는 모두 합쳐 1.5초이며 hook의 `timeout`으로 60초까지 늘린다 |
+| `CLAUDE_CODE_ENABLE_TELEMETRY=1`, `OTEL_LOGS_EXPORTER=otlp`, `OTEL_METRICS_EXPORTER=none`, `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json`, `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS` | 토큰 사용량을 이 PC의 Hub에만 보낸다. 없으면 실행의 `usage`가 `null`이다. 창을 닫으면 사라진다. 부작용: 물려받은 `OTEL_*`를 지우므로 다른 수집기로는 가지 않는다 | https://code.claude.com/docs/en/monitoring-usage , https://opentelemetry.io/docs/specs/otlp/ | `claude_code.api_request` 이벤트에 요청마다 토큰 수, 모델, `query_source`가 있고 지시문은 기본으로 빠진다. OTLP는 503이면 다시 보내고 400이면 버린다 |
+| 있으면 열지 않는 환경 변수 20개: `ANTHROPIC_API_KEY` 등 로그인과 서버를 바꾸는 14개, `CLAUDE_CONFIG_DIR`, `DISABLE_TELEMETRY` 등 기능 플래그를 끄는 5개(`start-work.ts`의 `BLOCKED`) | API로 과금되거나, 거부 규칙이 다른 폴더를 보거나, 채널이 꺼지는 것을 막는다. 값이 0이어도 막는다(자체 결정). 부작용: 사용자가 지워야 열린다 | https://code.claude.com/docs/en/env-vars#features-that-need-feature-flag-fetching | `ANTHROPIC_API_KEY`가 있으면 구독보다 먼저 쓴다. 기능 플래그 조회를 끄면 Channels를 쓸 수 없다. `DISABLE_TELEMETRY`는 0이어도 끈 것으로 본다 |
+| 나머지 `CLAUDE_*`, `ANTHROPIC_*`, `OTEL_*`, `HUB_*`는 물려주지 않음 (`cleanEnv`, `CLAUDE_CODE_GIT_BASH_PATH`는 남김, 자체 결정) | 어느 창에서 열어도 같다. 없으면 다른 세션의 id나 모델 설정이 섞인다 | https://code.claude.com/docs/en/env-vars | `CLAUDE_CODE_GIT_BASH_PATH`는 Git Bash의 위치를 정한다 |
+| 명령 길이 32,767자까지 | 넘으면 Windows가 실행하지 못한다. 넘으면 열지 않고 `config/subagents`를 줄이라고 알린다 | https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw | 명령줄은 끝의 NUL까지 32,767자가 한도다 |
+| `-All`은 `cmd.exe`의 `start`로 창을 띄움 | 세션마다 콘솔 창이 필요하다. 되돌리려면 창을 닫는다 | https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/start | 새 창에서 실행하며 따옴표로 감싼 첫 인자는 창 제목이다 |
+| `.run`의 권한: 물려받은 것을 끊고 Hub의 계정, SYSTEM, 관리자만 (`session/protect.ts`, `icacls`) | 토큰을 다른 일반 계정이 읽지 못하게 한다. 없으면 상위 폴더의 권한을 물려받는다. 되돌리기: `icacls <운영 폴더>\.run /reset /T`. Hub를 다시 켜면 또 바뀐다. 부작용: Hub의 계정을 바꾸면 관리자가 풀어야 한다. 실패하면 기록만 남기고 뜬다 | https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/icacls | `/inheritance:r`은 물려받은 권한만 지우고 `/grant:r`은 준 권한을 바꾼다. `/reset`은 물려받은 기본값으로 되돌린다 |
+
+아래는 연결과 기록의 값이다(`apps/bridge/src/hub-link.ts`, `apps/hub/src/session/channel.ts`, `hooks.ts`, `records.ts`, `usage.ts`). 모두 코드의 상수이고 자체 결정이며 PC 설정을 바꾸지 않는다. 되돌리려면 그 상수를 고친다. 공식 문서에 없음.
+
+| 내용 | 이유, 부작용 |
+|---|---|
+| 도구 요청을 60초 보관하고 같은 id로 다시 보냄 | Hub를 다시 켜는 동안의 보고를 잃지 않는다. Hub는 id로 한 번만 처리한다. 부작용: 그동안 도구가 기다린다 |
+| ping 10초, 두 번 답이 없으면 끊음 | 창을 강제로 닫거나 PC가 절전에 들어간 것을 30초 안에 안다 |
+| Hub가 뜬 뒤 10초는 앞의 bridge 자리를 비워 둠 | 다시 켠 Hub에 다른 창이 먼저 붙지 않는다. 부작용: 그동안 새 창을 열면 이미 열려 있다고 나온다 |
+| 확인 메시지를 5분마다 다시 보냄 (`no_channel`인 동안) | 늦게라도 채널이 되면 이어진다. 부작용: 그때마다 짧은 턴을 쓴다 |
+| 30분 조용하면 한 번 물음 | 멈춘 세션을 안다. 부작용: 짧은 턴을 쓴다 |
+| hook 본문 8 MiB, 사용량 4 MiB, 저장 64 KB, 기록 30일 | 큰 출력이 메모리와 DB를 채우지 않는다. 부작용: 긴 출력은 가운데가 빠진다 |
 
 아래는 `script`, `check` 단계의 기본값이다(`packages/protocol/src/definition.ts`). 단계에 값을 적으면 그 값을 쓴다. 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 코드의 기본값이나 단계의 값을 고친다. `JobSpec`으로 넘기며, 지키는 것은 Runner의 `Jobs`다.
 

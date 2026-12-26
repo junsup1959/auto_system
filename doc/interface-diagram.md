@@ -1,13 +1,13 @@
 # 인터페이스 다이어그램
 
-최종 수정일: 2026-12-26
-변경 요약: Hub 프로세스(`main.ts`, `hub.ts`, `loop.ts`)와 그 시작, 종료 순서를 더했다. 앞서 실시간 이벤트, API 경로와 그 규격, HTTP 서버의 경계, 설정 파일, 로그인 모듈을 더했다.
+최종 수정일: 2026-12-27
+변경 요약: Claude 세션과의 연결을 더했다. 세션 모듈의 그림, 세션을 열고 확인하는 순서, 지시와 보고, 취소, 도구 승인, 사용량의 순서다.
 
-실행할 수 있는 것은 Hub 프로세스, Runner 프로세스, 사용자 만들기 명령이다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
+실행할 수 있는 것은 Hub 프로세스, Runner 프로세스, 사용자 만들기 명령, 업무 세션을 여는 명령이다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
 ## 모듈 연결
 
-화살표는 부르거나 읽고 쓰는 방향이다. 모듈 사이의 화살표는 실제로 실행되는 import와 같다. 다만 `server.ts`에서 `jobs.ts`로 가는 화살표와 `prepare`, `job`, `agent`에서 `works`로(버전 폴더 경로), `approval`에서 `artifacts/store.ts`로(사본 확인) 가는 화살표는 import가 아니라 부르는 쪽이 넘겨준 객체를 부르는 것이다. 타입만 가져오는 import는 그리지 않았다. `states.ts`와 `ports.ts`는 타입뿐이라 `transition.ts`와 두 인터페이스로 가는 선만 그렸다.
+화살표는 부르거나 읽고 쓰는 방향이다. 모듈 사이의 화살표는 실제로 실행되는 import와 같다. 다만 `server.ts`에서 `jobs.ts`로 가는 화살표와 `prepare`, `job`, `agent`에서 `works`로(버전 폴더 경로), `approval`에서 `artifacts/store.ts`로(사본 확인) 가는 화살표는 import가 아니라 부르는 쪽이 넘겨준 객체를 부르는 것이다. 타입만 가져오는 import는 그리지 않았다. Claude 세션에 관한 모듈은 아래 "세션 모듈"에 따로 그렸다. `states.ts`와 `ports.ts`는 타입뿐이라 `transition.ts`와 두 인터페이스로 가는 선만 그렸다.
 
 ```mermaid
 flowchart TB
@@ -26,7 +26,7 @@ flowchart TB
     assembly["hub.ts<br/>startHub: 묶기, lease 대기, 닫기"]
     loop["loop.ts<br/>lease 갱신, tick, 정리"]
     works["works/works.ts, git.ts<br/>업무 저장, 상태, 영구 삭제<br/>settled, purgeExpired"]
-    engine["engine/engine.ts<br/>startRun, tick, cancelRun, resolveStep, resumeRun"]
+    engine["engine/engine.ts, messages.ts, queue.ts, turns.ts<br/>startRun, instruct, tick, cancelRun, resolveStep, resumeRun<br/>메시지, 이어서 진행, 질문, 턴의 끝"]
     prepare["engine/prepare.ts<br/>실행 폴더 준비"]
     graphs["engine/graph.ts<br/>다음 단계, 되돌아갈 단계"]
     job["steps/job.ts<br/>script, check"]
@@ -70,7 +70,7 @@ flowchart TB
 
   runnerPort{{"JobRunner"}}
   transportPort{{"SessionTransport"}}
-  bridge["bridge와 Claude 세션<br/>아직 없음"]:::missing
+  channel["session/channel.ts<br/>ChannelTransport (아래 그림)"]
   fakeRunner["FakeRunner<br/>테스트용"]
   fakeTransport["FakeTransport<br/>테스트용"]
 
@@ -130,7 +130,7 @@ flowchart TB
   jobs --> script
   processes --> script
   jobStore --> jobFiles
-  transportPort -.-> bridge
+  transportPort --> channel
   runnerPort --> fakeRunner
   transportPort --> fakeTransport
 
@@ -138,12 +138,153 @@ flowchart TB
 ```
 
 - 상태와 이벤트는 모두 `writeTx`를 거쳐 SQLite에 쓴다. 엔진은 메모리에 진행 상태를 두지 않는다.
-- `JobRunner`, `SessionTransport`는 인터페이스다. `JobRunner`는 `RunnerClient`와 테스트의 가짜(`apps/hub/test/fakes.ts`)가 구현하고, `SessionTransport`를 구현한 것은 테스트의 가짜뿐이다. Runner 프로세스는 `node apps/runner/src/main.ts <데이터 폴더>`로 직접 띄운다. Hub는 `node apps/hub/src/main.ts <운영 폴더>`다. 둘을 자동으로 띄우는 프로세스는 아직 없다.
-- 세션이 Hub를 부르는 길(`ack`, `completeStep`, `failStep`, `sessionChanged`)은 `Engine`의 함수로만 있고, 아직 부르는 곳이 없다. bridge가 없는 동안 Hub는 모든 세션을 `offline`으로 본다.
+- `JobRunner`, `SessionTransport`는 인터페이스다. `JobRunner`는 `RunnerClient`와 테스트의 가짜(`apps/hub/test/fakes.ts`)가 구현하고, `SessionTransport`는 `ChannelTransport`와 테스트의 `FakeTransport`가 구현한다. Runner 프로세스는 `node apps/runner/src/main.ts <데이터 폴더>`로 직접 띄운다. Hub는 `node apps/hub/src/main.ts <운영 폴더>`다. 둘을 자동으로 띄우는 프로세스는 아직 없다.
+- 세션이 Hub를 부르는 길은 둘이다. bridge 도구는 `ChannelTransport`를 거쳐 `Engine`의 함수(`ack`, `reply`, `completeStep`, `failStep`, `askDecision`)로, hook은 `SessionHooks`를 거쳐 `turnEnded`, `turnFailed`, `toolsBlocked`로 간다.
+
+## 세션 모듈
+
+실선은 부르거나 쓰는 방향, 점선은 프로세스를 띄우는 것이다.
+
+```mermaid
+flowchart TB
+  user(["사용자의 PowerShell"])
+  subgraph bridgePkg["apps/bridge (@hub/bridge)"]
+    ps1["scripts/start-work.ps1"]
+    startWork["start-work.ts<br/>확인, 잠금, 플러그인 설치"]
+    launchTs["launch.ts<br/>claude의 인자, 설정, 환경 변수"]
+    boot["marketplace/.../boot.mjs"]
+    bridgeMain["main.ts<br/>MCP 서버(stdio), 채널, 도구 5개"]
+    link["hub-link.ts<br/>연결, 다시 보내기"]
+    sessionHook["session-hook.ts<br/>SessionStart, SessionEnd"]
+  end
+  claude["Claude Code 세션"]
+  subgraph hub["apps/hub: 세션에 관한 모듈"]
+    boundary["api/boundary.ts<br/>업무 토큰 확인"]
+    sessionApi["api/session.ts<br/>/session, /hooks/*, /internal/sessions"]
+    channel["session/channel.ts<br/>ChannelTransport: 연결, 확인 메시지, 상태"]
+    hooks["session/hooks.ts<br/>SessionHooks"]
+    permissions["session/permissions.ts<br/>도구 승인"]
+    records["session/records.ts<br/>도구, 서브에이전트 기록, 가리기"]
+    usage["session/usage.ts<br/>토큰 사용량"]
+    tokens["session/tokens.ts<br/>업무 토큰"]
+    protect["session/protect.ts<br/>.run의 권한(icacls)"]
+    engine["engine/engine.ts"]
+  end
+  sqlite[("SQLite")]
+  runDir[(".run/업무<br/>bridge.token, hook.token<br/>settings.json, prompt.md, 기록")]
+  configFiles[/"config/common-prompt.md<br/>config/subagents/*.md"/]
+
+  user --> ps1 --> startWork --> launchTs
+  startWork -- "GET /hooks/launch, /internal/sessions" --> boundary
+  startWork -- "읽기, 쓰기" --> runDir
+  startWork --> configFiles
+  startWork -. "띄우기" .-> claude
+  claude -. "띄우기" .-> boot
+  boot --> bridgeMain --> link
+  claude <-- "MCP: 도구, 채널, 도구 승인" --> bridgeMain
+  claude -. "띄우기" .-> sessionHook
+  sessionHook -- "POST /hooks/SessionStart, SessionEnd" --> boundary
+  claude -- "HTTP hook 8개, POST /hooks/usage" --> boundary
+  link -- "WebSocket /session" --> boundary
+  link -- "연결마다 토큰 읽기" --> runDir
+  boundary --> tokens
+  boundary --> sessionApi
+  sessionApi --> channel & hooks & usage
+  channel --> engine & permissions
+  hooks --> engine & permissions & records & channel
+  permissions --> records
+  tokens --> runDir
+  protect --> runDir
+  channel & hooks & permissions & records & usage & tokens --> sqlite
+```
+
+- 세션이 하는 요청의 형식은 [interface-spec.md](interface-spec.md)의 "Claude 세션"에 있다.
+- Hub, Runner, bridge는 서로의 프로세스를 띄우지 않는다. 세션은 사용자가 연다.
+
+## 세션을 열고 확인하는 순서
+
+```mermaid
+sequenceDiagram
+  actor user as 사용자
+  participant start as start-work.ts
+  participant hub as Hub
+  participant claude as Claude Code
+  participant bridge as bridge
+
+  user->>start: start-work.ps1 업무 -Root 운영 폴더
+  start->>start: 환경 변수 확인, 업무 잠금
+  start->>hub: GET /hooks/launch (hook 토큰)
+  hub-->>start: 작업 폴더, 이어서 열 세션, 모델
+  opt 처음 여는 폴더
+    start->>claude: plugin marketplace add, plugin install --scope local
+  end
+  start->>claude: claude --session-id 또는 --resume ...
+  opt 처음 여는 폴더
+    claude-->>user: 폴더를 믿는지 묻기
+  end
+  claude->>hub: POST /hooks/SessionStart
+  claude->>bridge: 띄우기, MCP initialize
+  bridge->>hub: WebSocket /session, hello
+  Note over hub: offline → checking
+  hub->>bridge: message (kind probe)
+  bridge->>claude: 채널 알림
+  alt 채널이 등록됨
+    claude->>bridge: ack
+    bridge->>hub: call ack
+    Note over hub: connected, 이제 지시를 보낸다
+  else 120초 안에 ack가 없음
+    Note over hub: no_channel, 5분마다 다시 확인
+  end
+```
+
+## 세션이 단계를 하는 순서
+
+```mermaid
+sequenceDiagram
+  actor user as 사용자
+  participant hub as Hub
+  participant bridge as bridge
+  participant claude as Claude Code
+
+  hub->>bridge: message (kind instruction)
+  bridge->>claude: 채널 알림
+  claude->>hub: ack (bridge를 거쳐)
+  loop 도구마다
+    claude->>hub: POST /hooks/PreToolUse, PostToolUse
+  end
+  opt 도구를 써도 되는지 물음
+    claude->>hub: permission_request (bridge를 거쳐)
+    par 터미널
+      user->>claude: 답
+    and Hub
+      user->>hub: POST /api/approvals/:id/decision (behavior)
+      hub->>claude: verdict (bridge를 거쳐)
+    end
+    Note over claude: 먼저 온 답을 쓰고 다른 쪽은 닫힌다
+  end
+  opt 결정이 필요함
+    claude->>hub: request_decision
+    Note over hub: 실행 waiting_input
+    user->>hub: 답 (Hub에서만)
+    hub->>claude: message (kind answer)
+  end
+  opt 사용자가 취소
+    user->>hub: POST /api/runs/:id/cancel
+    hub->>claude: message (kind cancel)
+    claude->>hub: PreToolUse
+    hub-->>claude: deny (cancel에 ack할 때까지)
+  end
+  claude->>hub: complete_step 또는 fail_step
+  claude->>hub: POST /hooks/Stop
+  opt 보고 없이 턴이 끝남
+    hub-->>claude: decision block (한 번 되묻기)
+  end
+  claude->>hub: POST /hooks/usage (토큰 수)
+```
 
 ## 업무 실행 순서
 
-주간 보고서(`packages/protocol/test/fixtures/weekly-report.yaml`)에서 트리거를 비운 업무가 끝날 때까지의 호출이다. 사용자, 세션, Runner의 몫은 지금 테스트가 대신한다.
+주간 보고서(`packages/protocol/test/fixtures/weekly-report.yaml`)에서 트리거를 비운 업무가 끝날 때까지의 호출이다.
 
 ```mermaid
 sequenceDiagram
@@ -256,6 +397,7 @@ sequenceDiagram
   loop 얻을 때까지 0.5초마다
     hub->>db: acquireLease
   end
+  hub->>hub: .run의 권한 줄이기, 업무 토큰 확인
   hub->>server: 127.0.0.1에 열기
   hub->>repeat: 시작
   hub-->>main: port
@@ -265,7 +407,7 @@ sequenceDiagram
   and 1초마다, 요청이 상태를 바꾼 직후
     repeat->>engine: tick
   and 뜰 때와 1시간마다
-    repeat->>db: 끝난 로그인, 오래된 휴지통 정리
+    repeat->>db: 끝난 로그인, 오래된 휴지통과 도구 기록, 남은 임시 폴더 정리
   end
   alt Ctrl+C
     user->>main: SIGINT
@@ -376,7 +518,7 @@ sequenceDiagram
 
 ## 실제 프로세스로 하는 시험
 
-`apps/hub/test/e2e-server.test.ts`와 `e2e-server-start.test.ts`는 실제 `main.ts`와 Runner를 띄우고 HTTP와 WebSocket으로만 다룬다. 아래 그림은 `agent` 단계까지 가는 `e2e-runner.test.ts`다. `hub-process.ts`는 이 시험만 쓰는 Hub 프로세스로, `startHub`에 가짜 세션을 넣고 lease를 1초로 줄인 것이다. Hub는 Runner 패키지를 import하지 않으므로 시험은 Runner의 `main.ts`를 경로로 띄운다.
+`apps/hub/test/e2e-server.test.ts`와 `e2e-server-start.test.ts`는 실제 `main.ts`와 Runner를 띄우고 HTTP와 WebSocket으로만 다룬다. `e2e-session.test.ts`는 여기에 실제 bridge 프로세스를 더하고 Claude의 몫만 시험이 대신한다. 아래 그림은 `agent` 단계까지 가는 `e2e-runner.test.ts`다. `hub-process.ts`는 이 시험만 쓰는 Hub 프로세스로, `startHub`에 가짜 세션을 넣고 lease를 1초로 줄인 것이다. Hub는 Runner 패키지를 import하지 않으므로 시험은 Runner의 `main.ts`를 경로로 띄운다.
 
 ```mermaid
 flowchart LR

@@ -1,9 +1,9 @@
 # 사용 매뉴얼
 
 최종 수정일: 2026-12-27
-변경 요약: Runner와 Hub를 한 번에 띄우는 개발용 명령(`scripts/dev.mjs`)과 데스크톱 앱의 미리보기 설정(`.claude/launch.json`)을 더했다.
+변경 요약: 업무 세션을 열고 쓰는 방법과 그 문제 해결, 시험용 명령(`dev-api.mjs`, `measure-cli.ts`)을 더했다. 앞서 `scripts/dev.mjs`와 데스크톱 앱의 미리보기 설정을 더했다.
 
-지금 실행할 수 있는 것은 Hub, Runner, 사용자 만들기 명령이다. 화면이 없어 업무는 HTTP API로만 다룰 수 있고, Claude 세션과의 연결이 없어 `agent` 단계는 기다리기만 한다. 평소에 띄울 필요는 아직 없다.
+지금 실행할 수 있는 것은 Hub, Runner, 사용자 만들기 명령, 업무 세션을 여는 명령이다. 화면이 없어 업무는 HTTP API로만 다룰 수 있다. 평소에 띄울 필요는 아직 없다.
 
 ## 처음 띄워 보기
 
@@ -41,6 +41,27 @@ Runner를 띄우고, 준비되면 Hub를 띄운다. 설정 파일이 없으면 �
 
 DB 구조가 바뀐 뒤 Hub가 뜨지 않으면 시험용 데이터(`C:/hub-test/data`)를 지우고 다시 띄운다. 사용자도 다시 만들어야 한다. 실제 운영에는 이 명령을 쓰지 않는다. Hub를 끄면 Runner의 작업도 함께 끝나기 때문이다.
 
+### 화면 대신 명령으로 다루기 (`scripts/dev-api.mjs`)
+
+화면(1-5)이 생기기 전까지 시험용 Hub를 다루는 개발용 명령이다. `C:/hub`에는 쓸 수 없다. 로그인 정보를 `<폴더>/dev-login.json`에 **글자 그대로** 저장하므로 시험용 폴더에만 쓴다.
+
+```powershell
+node scripts/dev-api.mjs C:/hub-test init                                  # Hub를 끈 상태에서 한 번. 사용자나 업무가 이미 있으면 거절한다
+node scripts/dev-api.mjs C:/hub-test register scripts/dev-works/doc-note   # 여기부터는 Hub를 켠 상태에서. 예시 업무를 등록한다
+node scripts/dev-api.mjs C:/hub-test POST api/works/doc-note/activate
+node scripts/dev-api.mjs C:/hub-test POST api/works/doc-note/runs          # 실행. 부를 때마다 새로 실행한다
+node scripts/dev-api.mjs C:/hub-test GET api/snapshot                      # 세션 상태, 실행, 기다리는 승인
+node scripts/dev-api.mjs C:/hub-test GET api/runs/<실행 id>                # 단계, 메시지, 사용량
+node scripts/dev-api.mjs C:/hub-test POST api/approvals/<승인 id>/decision 답.json
+node scripts/dev-api.mjs C:/hub-test usage doc-note                        # 업무가 쓴 토큰 전부
+```
+
+경로는 앞의 `/` 없이 적는다(Git Bash가 바꾸기 때문이다). 보낼 내용은 UTF-8 JSON 파일로 준다. 승인은 `{"verdict":"approve","artifactHash":"..."}`, 도구 승인은 `{"behavior":"allow"}`, 질문의 답은 `{"answer":"..."}`다. `usage`에 `--since 2026-12-27T09:00:00+09:00`를 붙이면 그 뒤의 것만 더한다.
+
+### 일반 CLI의 토큰 재기 (`scripts/measure-cli.ts`)
+
+`node scripts/measure-cli.ts <새 결과 파일>`을 띄우고, 나온 `$env:` 줄을 새 PowerShell 창에 붙여 넣은 뒤 거기서 `claude`를 연다. 끝낼 때는 세션에서 `/exit`를 먼저 하고 이 창에서 Ctrl+C를 누른다. 세션 하나마다 새로 띄운다. 비교한 결과는 [token-comparison.md](token-comparison.md)에 있다.
+
 ## 개발 환경 설치
 
 필요한 것: Windows 11, Node.js 24.16 이상(이 PC는 LTS인 26.15.1), pnpm 12.30.1, Git(PATH의 `git`. Git for Windows 2.54.0에서 시험)
@@ -60,7 +81,7 @@ pnpm install     # 저장소 루트에서
 
 `phase0/`는 별도 npm 프로젝트라 위 명령에 포함되지 않는다.
 
-강제 종료 시험(`apps/hub/test/e2e-crash*.test.ts`)은 업무 하나를 끝까지 실행하면서 쓰기마다 Hub를 꺼 본다. 실패하면 `n=<몇 번째 쓰기> (<마지막으로 저장한 이벤트>)`와 이유가 나온다. `e2e-runner.test.ts`, `e2e-server*.test.ts`와 `apps/runner`의 시험은 Hub, Runner, 스크립트를 실제 프로세스로 띄웠다가 끈다. 테스트는 임시 폴더만 쓰고 Claude를 부르지 않는다. 전체는 1분 안에 끝나야 한다.
+강제 종료 시험(`apps/hub/test/e2e-crash*.test.ts`)은 업무 하나를 끝까지 실행하면서 쓰기마다 Hub를 꺼 본다. 실패하면 `n=<몇 번째 쓰기> (<마지막으로 저장한 이벤트>)`와 이유가 나온다. `e2e-runner.test.ts`, `e2e-server*.test.ts`와 `apps/runner`의 시험은 Hub, Runner, 스크립트를 실제 프로세스로 띄웠다가 끈다. `e2e-session.test.ts`는 실제 bridge도 띄우고 Claude만 흉내 낸다. 테스트는 임시 폴더만 쓰고 Claude를 부르지 않는다. 전체는 1분 안에 끝나야 한다.
 
 ## 사용자 만들기와 비밀번호 분실
 
@@ -92,7 +113,8 @@ Copy-Item config/settings.yaml "C:/hub-test/config/"
 | `web.origins` | 이 서버를 여는 주소가 바뀔 때. 접속을 허용할 IP의 목록이 아니며 어느 IP에서 접속하든 받는다. 브라우저 주소창에 치는 그대로 `https://203.0.113.7:8443`처럼 적는다. 소문자로 적고 끝의 `/`, 경로, 기본 포트(443, 80)는 뺀다 |
 | `hub.port` | 다른 프로그램이 47801을 쓸 때. Hub가 앞단의 Caddy에게서 요청을 받는 포트다. 바깥 접속은 Caddy가 HTTPS로 받을 예정이며 아직 없어서 지금은 이 PC에서만 열린다. 브라우저가 Caddy 없이 Hub를 바로 열면 `web.origins`의 포트도 같이 바꾼다. 안 바꾸면 모든 요청이 403이다 |
 | `workspaceRoot` | 업무가 일하는 폴더를 다른 드라이브에 둘 때. 운영 폴더와 겹치면 안 된다 |
-| `limits` | 동시에 Claude를 쓰는 업무 수(`maxActiveSessions`), 지시를 받았다는 답을 기다리는 초(`ackTimeoutSec`) |
+| `limits` | 한꺼번에 열어 둘 세션 수(`maxOpenSessions`, 6), 동시에 Claude를 쓰는 업무 수(`maxActiveSessions`, 2), 업무 하나가 동시에 쓰는 서브에이전트 수(`maxSubagentsPerWork`, 2), 지시를 받았다는 답을 기다리는 초(`ackTimeoutSec`, 120) |
+| `sessions.model` | 업무 세션의 Claude 모델을 바꿀 때. 기본값은 `opus`. 이 값과 `maxSubagentsPerWork`는 세션을 다시 열어야 바뀐다 |
 
 키의 이름이나 값이 틀리면 어느 키인지 알리고 거절한다. 값의 이유는 [interface-spec.md](interface-spec.md)의 "설정과 스크립트의 근거"에 있다.
 
@@ -133,6 +155,49 @@ node apps/hub/src/main.ts "C:/hub-test"     # 저장소 루트에서
 - 끌 때는 Ctrl+C를 누른다. `Hub를 껐습니다`가 나온다. 도는 스크립트는 Runner에서 계속 돌고, 다시 띄우면 결과를 받아 이어 간다. 로그인도 유지된다.
 - 강제로 끈 뒤에 다시 띄우면 최대 15초 기다린다. 고장이 아니다.
 
+## 업무 세션
+
+`agent` 단계가 있는 업무는 Claude Code 창 하나를 쓴다. Hub는 창을 열지 않는다. 사용자가 연다.
+
+### 준비 (PC에서 한 번)
+
+1. Claude Code 2.1.358 이상을 설치하고 구독 계정으로 로그인한다. API 키 환경 변수(`ANTHROPIC_API_KEY`)는 두지 않는다.
+2. 관리자 PowerShell(64비트)에서 채널을 허용한다. 되돌리려면 `-Remove`를 붙인다.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\project\auto_system\scripts\channel-policy.ps1
+```
+
+### 열기
+
+Hub를 켜고 업무를 활성으로 만든 뒤, 보통 PowerShell 창에서 한다. Claude Code 안의 터미널에서는 하지 않는다.
+
+```powershell
+$s = "C:\project\auto_system\scripts\start-work.ps1"
+powershell -ExecutionPolicy Bypass -File $s doc-note -Root C:\hub-test         # 하나. 앞의 대화가 있으면 이어서 연다
+powershell -ExecutionPolicy Bypass -File $s doc-note -Root C:\hub-test -New    # 새 대화로
+powershell -ExecutionPolicy Bypass -File $s -All -Root C:\hub-test             # 열려 있지 않은 활성 업무마다 새 창
+```
+
+- **폴더 신뢰:** 처음 여는 작업 폴더면 Claude Code가 믿는 폴더인지 묻는다. 창에서 직접 답해야 연결된다. 작업 폴더는 `<workspaceRoot>/<업무 id>`다.
+- **연결 확인:** 열면 짧은 확인 메시지가 오가고 상태가 `connected`가 된다. 그 뒤에 지시가 온다.
+- `-All`은 이미 열린 업무를 건너뛰고 `maxOpenSessions`까지만 연다.
+
+### 쓰는 동안
+
+- **도구를 써도 되는지 물을 때:** 터미널의 확인 창과 Hub 가운데 어느 쪽에서 답해도 된다. 먼저 한 답이 쓰인다. 터미널에서 답하면 Hub의 승인은 `PC에서 처리됨`으로 닫힌다.
+- **세션이 질문할 때:** 답은 **Hub에서** 한다. 터미널에 답을 쳐도 Hub의 질문은 닫히지 않고 실행은 계속 기다린다.
+- **말을 덧붙일 때:** 업무에 지시를 보내면(`POST /api/works/:id/messages`) 진행 중인 실행의 메모로 간다. 진행 중인 실행이 없으면 그 글로 **새 실행이 시작된다.** 메모를 보내기 전에 실행이 끝나도 다음 실행의 요청이 된다. 실행이 취소되거나 실패했으면 전하지 못했다고 표시된다.
+- **터미널에 직접 시킨 일**은 실행으로 기록되지 않는다. 쓴 토큰도 실행 상세에 나오지 않는다.
+- **취소:** 세션이 멈추라는 말을 받을 때까지 새 도구를 쓰지 못한다. 이미 돌던 명령은 끝까지 갈 수 있다.
+- **구독 한도:** 실행이 `waiting_limit`이 된다. 한도가 풀리면 이어서 진행(`POST /api/runs/:id/resume`)한다.
+
+### 닫고 다시 열기
+
+`/exit`, Ctrl+C, 창 닫기 모두 된다. 진행 중이던 실행은 `waiting_session`으로 기다리고, 같은 명령으로 다시 열면 하던 일을 이어 간다. `/clear`는 대화를 비우지만 연결은 그대로이고, 하던 단계는 다시 안내받아 이어 간다.
+
+세션의 설정(모델, 지침, 권한)을 고쳤거나 업무의 `restart_required`가 켜졌으면 창을 닫고 다시 연다.
+
 ## 문제 해결
 
 | 증상 | 해결 |
@@ -155,8 +220,24 @@ node apps/hub/src/main.ts "C:/hub-test"     # 저장소 루트에서
 | 인증 앱의 코드가 계속 틀림 | PC와 휴대폰의 시각이 자동 설정인지 확인한다. 30초가 넘게 다르면 맞지 않는다 |
 | 시험이나 Hub가 가끔 아무 말 없이 꺼짐(종료 코드 `3221226505`) | `node -v`를 확인한다. Windows에서 Node.js 24.0~24.15가 TCP 연결을 많이 열 때 꺼지는 문제다(https://github.com/nodejs/node/issues/63620 ). 24.16.0 이상으로 올린다. 이 PC에서는 26.15.1로 올린 뒤 40번 중 한 번도 나지 않았다 |
 | `ERR_PNPM_IGNORED_BUILDS` | 의존성의 빌드 스크립트가 막힌 것이다. 필요한 패키지인지 확인한 뒤 `pnpm-workspace.yaml`의 `allowBuilds`에 적는다 |
+| 세션이 열렸는데 상태가 `no_channel`(채널 미등록) | 지시가 세션에 가지 않는 것이다. 연결하고 약 2분 뒤에 나온다. ① `C:\Program Files\ClaudeCode\managed-settings.json`이 있는지 보고 없으면 `channel-policy.ps1`을 다시 실행한다. ② 구독 계정으로 로그인했는지 본다. ③ 창을 닫고 다시 연다. 세션이 긴 일을 하느라 답이 늦은 것이면 5분마다 다시 확인해 스스로 풀린다 |
+| 창을 열었는데 상태가 계속 `offline` | 창에 폴더 신뢰를 묻는 화면이 떠 있는지 본다. 답하기 전에는 연결되지 않는다. 떠 있지 않으면 `bridge.log`를 본다 |
+| `이 업무를 연 창이 이미 있습니다` | 다른 창에서 그 업무를 열고 있다. 폴더 신뢰를 묻는 창이 있는지 본다 |
+| `이 업무의 세션이 이미 열려 있습니다` | 열린 창을 쓴다. Hub를 방금 다시 켰으면 10초 뒤에 다시 한다 |
+| `Hub가 127.0.0.1:47801에서 답하지 않습니다` | Hub를 먼저 띄운다. `-Root`가 맞는지도 본다 |
+| `업무 토큰을 읽을 수 없습니다` | 업무 id가 맞는지, 업무를 켰는지, `agent` 단계가 있는지 본다 |
+| `... 환경 변수가 있습니다` | 그 변수를 지우고 새 창에서 다시 한다. 값이 0이어도 지운다. 시스템의 환경 변수에 있으면 거기서도 지운다 |
+| `더 열 수 없습니다` 또는 `열린 세션이 6개라` | 다른 세션을 닫거나 `limits.maxOpenSessions`를 늘리고 Hub를 다시 띄운다 |
+| 이어서 열 대화가 없다며 끝남 | `-New`를 붙여 연다 |
+| `토큰이 없거나 맞지 않는 업무가 ...` | Hub의 기록에서 어느 업무인지 보고 Hub를 다시 켠다 |
+| 실행이 `waiting_session`에 머묾 | 세션이 `connected`가 아니다. 창을 연다. 열려 있으면 위의 `no_channel`을 본다 |
+| 세션에서 `WebFetch` 도구를 쓸 수 없다고 함 | 정상이다. 메인은 내장 `web-fetch` 서브에이전트로 웹 페이지를 읽는다 |
+
+세션의 기록은 `<운영 폴더>/.run/<업무 id>/`의 `bridge.log`(연결)와 `session-hook.log`(창을 열고 닫은 것을 Hub에 알리지 못한 이유)에 있다. 그 폴더의 `*.token`은 다른 사람에게 보이지 않게 한다.
 
 ## 설정과 스크립트의 근거
+
+업무 세션의 명령(`start-work.ps1`, `channel-policy.ps1`)과 설정의 근거는 [interface-spec.md](interface-spec.md)의 "설정과 스크립트의 근거"에 있다. 아래는 개발 환경의 근거다.
 
 확인 날짜: 2026-12-25. `apps/runner`를 더한 항목(package.json의 `type: module`, `scripts.typecheck`, tsconfig.json의 `extends`와 `include`)과 Runner를 더한 두 항목(`@hub/hub`, `.ts` 직접 실행)은 2026-12-26에 다시 확인했다.
 
@@ -189,6 +270,8 @@ node apps/hub/src/main.ts "C:/hub-test"     # 저장소 루트에서
 | `.gitattributes`의 `* text=auto eol=lf` | 파일을 지운다. 그 뒤 새로 꺼내는 파일은 PC의 `core.autocrlf`를 따른다 | 저장소의 글자 파일을 어느 PC에서나 LF로 꺼냄. 없으면 `core.autocrlf=true`인 PC에서 CRLF로 꺼내져 예시 파일을 글자로 비교하는 테스트가 실패한다. 부작용: CRLF가 필요한 파일이 생기면 따로 적어야 한다. 이미 꺼낸 파일의 줄 끝은 다시 꺼낼 때까지 그대로다 | https://git-scm.com/docs/gitattributes#_text , https://git-scm.com/docs/gitattributes#_eol | `text=auto`면 Git이 글자 파일인지 판단해 저장소에는 LF로 넣는다. `eol=lf`면 꺼낼 때 작업 폴더에도 LF를 쓰며, `core.autocrlf`보다 우선한다 |
 | `.claude/launch.json`의 `hub`: `node scripts/dev.mjs C:/hub-test`, `port: 47801`, `autoPort: false` | 파일을 지운다 | 데스크톱 앱에서 Hub를 띄워 화면을 확인함. 없으면 터미널에서 직접 띄워야 한다. 포트를 바꾸면 `web.origins`와 달라져 요청이 403이므로 빈 포트를 고르지 않게 했다. 부작용: 47801을 이미 쓰고 있으면 뜨지 않는다. 확인 2026-12-27 | https://code.claude.com/docs/en/desktop#configure-preview-servers | `runtimeExecutable`과 `runtimeArgs`가 실행할 명령, `port`가 여는 포트다. `autoPort`가 `false`면 포트가 겹칠 때 오류로 알린다 |
 | `scripts/dev.mjs <시험용 운영 폴더>` | 파일을 지운다. 만든 폴더(`C:/hub-test`)도 지운다 | Hub는 Runner가 있어야 준비되고 `launch.json`은 항목마다 명령 하나만 실행하므로 둘을 묶음(자체 결정). 없으면 창 두 개에서 따로 띄운다. 만드는 것: 설정 파일이 없을 때 `config/settings.yaml`. 부작용: 하나가 끝나면 다른 것도 끈다 | 공식 문서에 없음 | 직접 시험(2026-12-27): 둘이 차례로 준비됐고, 끈 뒤 남은 프로세스가 없었다 |
+| `scripts/dev-api.mjs <시험용 운영 폴더> ...` | 파일을 지운다. 만든 것은 시험용 폴더와 함께 지운다 | 화면이 없는 동안 로그인이 필요한 API를 명령으로 부름(자체 결정). 없으면 로그인과 헤더를 손으로 맞춰야 한다. 만드는 것: `dev-test-folder`(표시), `dev-login.json`(비밀번호와 인증 앱의 비밀값), DB의 사용자, `dev-results/`. 표시가 없는 폴더와 `C:/hub`는 거절한다. 부작용: 로그인 정보가 글자 그대로 남는다 | 공식 문서에 없음 | 자체 결정. `apps/hub/test/dev-api.test.ts`가 검사한다 |
+| `scripts/measure-cli.ts <결과 파일>`과 그것이 알려 주는 `CLAUDE_CODE_ENABLE_TELEMETRY`, `OTEL_*` | 창을 닫으면 환경 변수가 사라진다. 결과 파일을 지운다 | 업무 세션과 일반 CLI의 토큰을 같은 방법으로 비교함. 이 PC의 포트 하나를 열고 합계만 파일에 쓴다. 부작용: 그 창의 다른 수집기 설정을 덮는다. 확인 2026-12-27 | https://code.claude.com/docs/en/monitoring-usage | 환경 변수로 켜고 받을 주소를 정한다. API 요청마다 토큰 수를 이벤트로 보내며 지시문은 기본으로 넣지 않는다 |
 | `vitest.config.ts`의 `include: {apps,packages}/*/test/**/*.test.ts` | 파일을 지운다 | `phase0/`를 제외함. 지우면 Vitest 기본 패턴으로 저장소 전체에서 테스트를 찾는다. 부작용: `test/` 밖의 테스트 파일은 실행되지 않는다 | https://vitest.dev/config/include | 테스트 파일로 볼 경로 패턴을 정한다 |
 
 ### 사용자 만들기 명령 (`apps/hub/src/auth/create-user.ts`)
