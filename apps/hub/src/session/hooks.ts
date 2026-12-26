@@ -1,7 +1,8 @@
 // Claude Code의 hook이 알린 것을 엔진, 기록, 승인에 전한다(9.4). 답은 도구를 막거나 턴을 이어 가게 할 때만 있다.
 import { BRIDGE_TOOL_PREFIX, type HookInput, hookInputSchema } from '@hub/protocol'
 import { BadRequest } from '../api/parse.ts'
-import type { Ctx } from '../db/lease.ts'
+import { appendEvent } from '../db/events.ts'
+import { type Ctx, writeTx } from '../db/lease.ts'
 import type { Engine } from '../engine/engine.ts'
 import { NotFound } from '../errors.ts'
 import type { ChannelTransport } from './channel.ts'
@@ -12,6 +13,9 @@ import type { Records } from './records.ts'
 const BACKGROUND: readonly (string | undefined)[] = ['subagent', 'shell']
 /** 공식 문서에는 running만 있다. 모르는 상태는 돌고 있는 것으로 본다. 끝난 것으로 잘못 보면 일하는 세션에 보고를 재촉한다. */
 const OVER = /^(completed|succeeded|done|failed|error|killed|stopped|cancell?ed|timed_?out)$/i
+
+/** 업무마다 기억하는 끝난 세션의 수. 늦은 hook은 바로 앞 세션의 것이다. */
+const MAX_ENDED = 20
 
 /** windowId는 hook이 알린 창이다. 없을 수 있다. */
 type Handler = (workId: string, input: HookInput, windowId: string | undefined) => object | void
@@ -29,8 +33,10 @@ export interface HooksOptions {
 
 export class SessionHooks {
   private readonly opts: HooksOptions
-  /** 업무를 맡은 창 안에서 따로 띄운 Claude의 session_id. 환경 변수를 물려받아 창의 id가 같다. */
-  private readonly nested = new Map<string, Set<string>>()
+  /** 업무를 맡은 창에서 끝난 세션. 늦게 온 hook이 지금 세션을 되돌리지 못하게 한다. */
+  private readonly ended = new Map<string, Set<string>>()
+  /** 창을 알리지 않는 hook이 온 업무 */
+  private readonly windowless = new Set<string>()
   private readonly handlers: Map<string, Handler>
 
   constructor(opts: HooksOptions) {
@@ -70,7 +76,10 @@ export class SessionHooks {
     try {
       const parsed = hookInputSchema.safeParse(body)
       if (!parsed.success) throw new BadRequest(parsed.error.issues.map(({ path, message }) => ({ path: path.join('.'), message })))
-      return handler(workId, parsed.data, windowId) ?? undefined
+      // 허용 목록에 없는 환경 변수는 빈 글이 되고, 바뀌지 않은 이름이 그대로 올 수도 있다.
+      const known = windowId && !windowId.startsWith('$') ? windowId : undefined
+      if (known === undefined) this.quietly(() => this.windowMissing(workId))
+      return handler(workId, parsed.data, known) ?? undefined
     } catch (error) {
       if (error instanceof BadRequest) this.opts.log(`hook의 입력을 읽을 수 없습니다: ${event} (${error.problems.map((p) => p.path).join(', ')})`)
       throw error
@@ -111,19 +120,17 @@ export class SessionHooks {
     this.opts.kick()
   }
 
-  private sessionStart(workId: string, { session_id: sessionId, source = 'startup' }: HookInput, windowId: string | undefined): void {
+  private sessionStart(workId: string, { session_id: sessionId }: HookInput, windowId: string | undefined): void {
     const stored = this.stored(workId, windowId)
     if (!stored) return
-    // 창의 세션은 /clear나 /resume으로만 바뀐다. 처음 시작이 또 오면 그 안에서 띄운 다른 Claude다.
-    if (source === 'startup' && stored.sessionId !== sessionId) {
-      this.nested.set(workId, (this.nested.get(workId) ?? new Set()).add(sessionId))
-      return
-    }
-    this.opts.channel.sessionStarted(workId, sessionId)
+    // /resume으로 앞 세션에 돌아왔을 수 있다.
+    this.ended.get(workId)?.delete(sessionId)
+    this.changed(workId, stored.sessionId, sessionId)
   }
 
   private sessionEnd(workId: string, input: HookInput, windowId: string | undefined): void {
     if (!this.isCurrent(workId, input, windowId)) return
+    this.over(workId, input.session_id)
     this.opts.channel.sessionEnded(workId, input.session_id)
     this.opts.permissions.sessionEnded(workId, input.session_id)
     this.opts.records.unfinished(workId)
@@ -138,18 +145,40 @@ export class SessionHooks {
 
   /** 같은 창의 메인이 턴 안에서 보냈는데 세션이 다르면, Hub가 SessionStart를 놓쳤거나 창이 거절된 동안 바뀐 것이다. */
   private isTurn(workId: string, input: HookInput, windowId: string | undefined): boolean {
-    if (this.isCurrent(workId, input, windowId)) return true
+    const stored = this.stored(workId, windowId)
+    // SessionEnd 뒤에 온 것은 늦은 것이다. 끝나지 않았던 세션이면 channel이 endedAt을 비운다.
+    if (this.isCurrent(workId, input, windowId)) return stored?.endedAt === null
     const { session_id: sessionId, agent_id: agentId } = input
-    if (agentId !== undefined || !this.stored(workId, windowId) || this.nested.get(workId)?.has(sessionId)) return false
-    this.opts.channel.sessionStarted(workId, sessionId)
+    if (agentId !== undefined || !stored || this.ended.get(workId)?.has(sessionId)) return false
+    this.changed(workId, stored.sessionId, sessionId)
     return true
   }
 
+  private changed(workId: string, from: string | null, to: string): void {
+    if (from !== null && from !== to) this.over(workId, from)
+    this.opts.channel.sessionStarted(workId, to)
+  }
+
+  private over(workId: string, sessionId: string): void {
+    const ids = this.ended.get(workId) ?? new Set()
+    this.ended.set(workId, ids.add(sessionId))
+    if (ids.size > MAX_ENDED) ids.delete(ids.values().next().value!)
+  }
+
+  /** 이대로면 턴의 끝을 알 수 없어 실행이 멈춘 채 진행 중으로 보인다. */
+  private windowMissing(workId: string): void {
+    const { ctx, log } = this.opts
+    log(`hook에 X-Hub-Window 헤더가 없어 턴의 끝과 세션의 변경을 처리하지 못합니다: ${workId}`)
+    if (this.windowless.has(workId)) return
+    writeTx(ctx, () => appendEvent(ctx.db, { type: 'sessions.window_missing', workId, payload: {} }, ctx.clock.now()))
+    this.windowless.add(workId)
+  }
+
   /** hello가 저장한 창과 같을 때만 있다. 끊긴 동안에도 마지막 창으로 가린다. */
-  private stored(workId: string, windowId: string | undefined): { sessionId: string | null } | undefined {
+  private stored(workId: string, windowId: string | undefined): { sessionId: string | null; endedAt: number | null } | undefined {
     if (!windowId) return undefined
-    return this.opts.ctx.db.prepare('SELECT session_id AS sessionId FROM sessions WHERE work_id = ? AND window_id = ?').get(workId, windowId) as
-      | { sessionId: string | null }
+    return this.opts.ctx.db.prepare('SELECT session_id AS sessionId, ended_at AS endedAt FROM sessions WHERE work_id = ? AND window_id = ?').get(workId, windowId) as
+      | { sessionId: string | null; endedAt: number | null }
       | undefined
   }
 

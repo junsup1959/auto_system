@@ -22,7 +22,11 @@ describe('redact', () => {
     ...['n', 'r', 't', 'b', 'f', 'u000a'].flatMap((e) => [
       [`{"text":"a\\${e}ghp_secret1234"}`, `{"text":"a\\${e}[가림]"}`], [`{"text":"a\\${e}sk-secret1234"}`, `{"text":"a\\${e}[가림]"}`],
     ] as [string, string][]),
-    ['Authorization: Custom secret1 x', 'Authorization: [가림] x'],
+    ['Authorization: Custom secret1 x, sig="secret2" z\n다음', 'Authorization: [가림]\n다음'],
+    ['curl -H "Authorization: Custom secret1, secret2 x" u', 'curl -H "Authorization: [가림]" u'],
+    ["-H 'Authorization: Custom a=\"secret\", b=\"secret\"' u", "-H 'Authorization: [가림]' u"],
+    ['{"Authorization": "AWS4 Credential=secret, Signature=secret", "a": 1}', '{"Authorization": "[가림]", "a": 1}'],
+    ['{\\"authorization\\":\\"Custom secret secret\\",\\"a\\":1}', '{\\"authorization\\":\\"[가림]\\",\\"a\\":1}'],
     ['Authorization: secret1', 'Authorization: [가림]'],
     ['curl -H "Authorization: secret1" u', 'curl -H "Authorization: [가림]" u'],
     ['"password" => "secret", x', '"password" => [가림], x'],

@@ -23,7 +23,9 @@ const HEX = /[0-9a-f]{64}/gi
 const PASSWORD = /passw(?:or)?d(?:\\{0,16}["']|\\{1,16}u002[27])?[ \t]{0,20}[=:]{1,3}>?[ \t]{0,20}(\\{0,16}["']|\\{1,16}u002[27])?/gi
 /** 아는 방식이면 이름은 남긴다. */
 const AUTHORIZATION =
-  /authorization(?:["'\\]|u002[27]){0,16}[ \t]{0,20}(?:[:=]{1,3}>?|,)[ \t]{0,20}(?:["'\\]|u002[27]){0,16}((?:bearer|basic|digest|token|negotiate)[ \t]{1,20})?/gi
+  /authorization(\\{0,16}["']|\\{1,16}u002[27])?[ \t]{0,20}(?:[:=]{1,3}>?|,)[ \t]{0,20}(\\{0,16}["']|\\{1,16}u002[27])?((?:bearer|basic|token|negotiate)[ \t]{1,20})?/gi
+/** 헤더 전체를 감싼 따옴표. -H "Authorization: ..." */
+const OPENED = /(?:\\{0,16}["']|\\{1,16}u002[27])$/
 /** JSON 안의 줄바꿈은 글자 n이라 단어의 가운데로 보인다. */
 const API_KEY = /(?:(?<![A-Za-z0-9])|(?<=\\(?:[nrtbf]|u[0-9a-f]{4})))(?:gh[pousr]_(?=[A-Za-z0-9])|github_pat_(?=\w)|sk-(?=[\w-]{8}))/g
 const PRIVATE_KEY = /-----BEGIN ([A-Z0-9 ]{0,40})PRIVATE KEY( BLOCK)?-----/g
@@ -52,10 +54,14 @@ export function redact(text: string, isToken: IsToken = () => false): string {
   out = replaceFrom(out, AUTHORIZATION, (t, m) => {
     const from = m.index + m[0].length
     let end = next(t, /[\s"'\\]/g, from)
-    if (m[1] === undefined && end > from) {
-      // 모르는 방식이면 첫 단어가 이름인지 값인지 알 수 없어 둘 다 가린다.
-      const second = next(t, /[^ \t]/g, end)
-      if (second > end) end = next(t, /[\s"'\\]/g, second)
+    if (m[3] === undefined) {
+      // 모르는 방식은 값이 여러 단어일 수 있어 닫는 따옴표나 줄의 끝까지 가린다.
+      const quote = m[2] ?? (m[1] === undefined ? OPENED.exec(t.slice(Math.max(0, m.index - 21), m.index))?.[0] : undefined)
+      end = next(t, /[\r\n]/g, from)
+      if (quote !== undefined) {
+        const closed = quoteEnd(t, from, quote)
+        end = closed >= from + quote.length && t.slice(closed - quote.length, closed) === quote ? closed - quote.length : closed
+      }
     }
     return [m[0] + (end > from ? MASK : ''), end]
   })

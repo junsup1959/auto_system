@@ -182,6 +182,41 @@ describe('세션이 바뀜', () => {
     expect(h.run()).toBe('running')
   })
 
+  test.each(['Stop', 'PreToolUse', 'StopFailure'])('/clear 앞 세션의 늦은 %s는 지금 세션을 바꾸지 않고, /resume으로 돌아오면 다시 받는다', async (event) => {
+    const bridge = await working()
+    const late = () => hook(event, { ...bash(`late${Math.random()}`), background_tasks: [], error: 'rate_limit' })
+    await hook('SessionEnd', { reason: 'clear' })
+    // 새 세션이 시작하기 전에 와도 턴의 끝이 아니다.
+    await late()
+    expect([h.run(), h.events('messages.report_asked')]).toEqual(['waiting_session', []])
+    await hook('SessionStart', { session_id: 's2', source: 'clear' })
+    await bridge.ack(await bridge.message('continue'))
+    bridge.send({ type: 'permission_request', id: 'c1', requestId: 'r1', toolName: 'Bash', description: '', inputPreview: '{}' })
+    await until('저장', () => bridge.results('c1').length === 1)
+    expect(await late()).toMatchObject(empty)
+    await engine.tick()
+    await bridge.call('없는 도구', {})
+    expect([channel.sessionKey('w'), h.run(), bridge.kinds()]).toEqual(['i1:s2', 'running', ['probe', 'instruction', 'continue']])
+    expect(h.db.prepare('SELECT state FROM approvals').pluck().all()).toEqual(['pending'])
+
+    await hook('SessionEnd', { session_id: 's2', reason: 'resume' })
+    await hook('SessionStart', { source: 'resume' })
+    expect(channel.sessionKey('w')).toBe('i1:s1')
+    await hook('Stop', { session_id: 's2', background_tasks: [] })
+    expect(channel.sessionKey('w')).toBe('i1:s1')
+  })
+
+  test('SessionEnd와 SessionStart를 모두 놓쳤어도 앞 세션의 늦은 Stop은 무시하고, 다시 열면 받는다', async () => {
+    await working()
+    await hook('PreToolUse', { ...bash('a'), session_id: 's2' })
+    await stop({ session_id: 's1' })
+    expect(channel.sessionKey('w')).toBe('i1:s2')
+    await hook('SessionStart', { source: 'resume' })
+    await hook('PreToolUse', { ...bash('b'), session_id: 's3' })
+    await hook('SessionStart', { source: 'resume' })
+    expect(channel.sessionKey('w')).toBe('i1:s1')
+  })
+
   test('hook도 last_seen_at을 10초에 한 번 고친다', async () => {
     await ready()
     const start = row().last_seen_at
@@ -277,18 +312,24 @@ describe('다른 창', () => {
     expect([channel.sessionKey('w'), channel.detail('w')]).toEqual(['i2:s3', 'connected'])
   })
 
-  test('세션 안에서 띄운 Claude는 창이 같아도 세션을 바꾸지 않는다', async () => {
-    await refused()
-    const before = state()
-    const nested = { session_id: '안쪽' }
-    await hook('SessionStart', { ...nested, source: 'startup' })
-    await hook('PreToolUse', { ...bash('n'), ...nested })
-    await hook('PermissionRequest', { ...bash(), ...nested, ...SUB })
-    await hook('PostToolUse', { ...bash('n'), ...nested, tool_response: '' })
-    await hook('Stop', { ...nested, background_tasks: [] })
-    await hook('SessionEnd', nested)
-    expect(state()).toBe(before)
-    expect(calls()).toMatchObject([{ run_id: null, step_id: null }])
+  test.each([[''], ['$HUB_WINDOW_ID']])('창을 알리지 않는 hook(%s)은 기록과 이벤트로 드러낸다. 이벤트는 Hub를 켤 때마다 업무에 하나다', async (windowId) => {
+    const missing = () => h.events('sessions.window_missing')
+    await working()
+    await hook('PreToolUse', bash('a'), OTHER)
+    expect([missing(), errors]).toEqual([[], []])
+    for (const id of ['b', 'c']) expect(await hook('PreToolUse', bash(id), windowId)).toMatchObject(empty)
+    expect(await hook('Stop', { background_tasks: [] }, windowId)).toMatchObject(empty)
+    expect([missing(), h.run()]).toEqual([[{}], 'running'])
+    expect(h.db.prepare("SELECT work_id FROM events WHERE type = 'sessions.window_missing'").pluck().all()).toEqual(['w'])
+    expect(new Set(errors)).toEqual(new Set([expect.stringMatching(/X-Hub-Window.*: w\b/)]))
+    await engine.cancelRun(h.stepRow('draft').run_id, '사용자가 취소')
+    expect((await hook('PreToolUse', bash('d'), windowId)).body.hookSpecificOutput.permissionDecision).toBe('deny')
+    await app.close()
+    await engine.stop()
+    h.restart()
+    await boot()
+    await hook('PreToolUse', bash('e'), windowId)
+    expect(missing()).toHaveLength(2)
   })
 })
 
