@@ -12,7 +12,7 @@ import { UnsupportedStep } from '../engine/steps/handler.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
 import { checkRequest, clientIp, sessionCookie } from './boundary.ts'
-import { BadRequest, parseBody } from './parse.ts'
+import { BadRequest, parseBody, StoredDefinition } from './parse.ts'
 import { runRoutes } from './runs.ts'
 import { workRoutes } from './works.ts'
 
@@ -57,6 +57,7 @@ const HEADERS = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-stor
 /** 사용자가 고치거나 기다릴 수 있는 오류의 답. 나머지는 undefined이고 내부 오류다. */
 function explain(error: unknown): { status: number; body: ErrorBody } | undefined {
   if (error instanceof NotFound) return { status: 404, body: { error: error.message } }
+  if (error instanceof StoredDefinition) return { status: 409, body: { error: error.message, problems: error.problems } }
   // UnsupportedStep은 새 버전이 남긴 단계를 이 버전이 다룰 수 없는 것이라 지금 상태의 거절과 같다.
   if (error instanceof Refused || error instanceof VersionConflict || error instanceof UnsupportedStep) {
     return { status: 409, body: { error: error.message } }

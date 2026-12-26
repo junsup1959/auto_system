@@ -26,7 +26,6 @@ export function setupApi() {
   h.db.prepare("INSERT INTO users (id, name, password_hash, created_at, totp_secret) VALUES ('u', 'someone', '-', 0, '-')").run()
   h.db.prepare("INSERT INTO auth_sessions (id, user_id, secret_hash, created_at, expires_at) VALUES ('s', 'u', ?, 0, ?)")
     .run(createHash('sha256').update(COOKIE).digest('hex'), h.clock.now() + 10_000_000_000)
-  h.db.prepare("INSERT INTO projects (id, name) VALUES ('p', '프로젝트')").run()
 
   const send = (method: string, url: string, payload?: unknown, extra: Record<string, string> = {}) =>
     app.inject({ method, url, headers: { ...headers, ...extra }, payload } as InjectOptions) as Promise<LightMyRequestResponse>

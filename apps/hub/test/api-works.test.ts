@@ -2,11 +2,30 @@ import {
   deleteImpactSchema, meSchema, projectsSchema, purgeResultSchema, savedSchema, snapshotSchema, validationSchema,
   versionSchema, versionsSchema, workDetailSchema, worksSchema,
 } from '@hub/protocol'
-import { afterEach, beforeEach, describe, expect, test } from 'vitest'
+import { createHash } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { type Api, refused, setupApi, shaped } from './api-helpers.ts'
 
+/** 지우지 못하게 할 경로 */
+const broken = vi.hoisted(() => ({ path: '' }))
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs/promises')>()
+  return {
+    ...real,
+    rm: async (...args: Parameters<typeof real.rm>) => {
+      if (args[0] === broken.path) throw new Error('EBUSY')
+      return real.rm(...args)
+    },
+  }
+})
+
 let api: Api
-beforeEach(() => { api = setupApi() })
+beforeEach(() => {
+  api = setupApi()
+  broken.path = ''
+})
 afterEach(() => api.close())
 
 const yaml = (d: { id?: string; name?: string; project?: string; run?: string; triggers?: string } = {}) => `# 주석
@@ -84,12 +103,14 @@ describe('업무 만들기와 읽기', () => {
   })
 
   test('등록되지 않은 프로젝트의 업무는 만들 수도 고칠 수도 없다', async () => {
-    const body = refused(await api.post('/api/works', { yaml: yaml({ project: 'none' }), files }), 400)
-    expect(body.problems).toEqual([expect.objectContaining({ path: 'project' })])
+    refused(await api.post('/api/works', { yaml: yaml({ project: 'none' }), files }), 409, '등록되지 않은 프로젝트')
     expect((await api.get('/api/works/w')).statusCode).toBe(404)
     await create()
-    refused(await api.put('/api/works/w/definition', { baseVersion: 1, yaml: yaml({ project: 'none' }), files }), 400)
+    refused(await api.put('/api/works/w/definition', { baseVersion: 1, yaml: yaml({ project: 'none' }), files }), 409, '등록되지 않은 프로젝트')
     expect(version()).toBe(1)
+    api.h.db.prepare("DELETE FROM projects").run()
+    refused(await api.post('/api/works/w/duplicate', { id: 'copy', name: 'x' }), 409, '등록되지 않은 프로젝트')
+    expect(api.kick).toHaveBeenCalledTimes(1)
   })
 
   test('틀린 정의, 긴 id, 모르는 키는 400이다', async () => {
@@ -226,6 +247,45 @@ describe('상태 바꾸기', () => {
   })
 })
 
+describe('저장해 둔 정의가 틀림', () => {
+  /** 저장 때의 검사를 거치지 않고 버전의 정의를 바꾼다. */
+  function store(text: string, v = 1) {
+    writeFileSync(join(api.h.works.versionDir('w', v), 'work.yaml'), text)
+    const entries = Object.entries(files).sort(([a], [b]) => (a < b ? -1 : 1))
+    const hash = createHash('sha256').update(JSON.stringify([text, entries])).digest('hex')
+    api.h.db.prepare("UPDATE work_versions SET files_hash = ?, definition = ? WHERE work_id = 'w' AND version = ?").run(hash, text, v)
+  }
+  const stored = (res: Parameters<typeof refused>[0], path?: string) => {
+    const { problems } = refused(res, 409)
+    expect(problems!.length).toBeGreaterThan(0)
+    if (path !== undefined) expect(problems).toEqual([expect.objectContaining({ path })])
+  }
+
+  test.each<[string, string]>([['resume', 'pause'], ['restore', 'archive']])('%s는 409와 problems다', async (name, before) => {
+    await activated()
+    await api.post(`/api/works/w/${before}`)
+    api.kick.mockClear()
+    store(yaml({ run: 'none.py' }))
+    stored(await api.post(`/api/works/w/${name}`), 'steps.0.run')
+    store('id: [')
+    stored(await api.post(`/api/works/w/${name}`))
+    expect(api.kick).not.toHaveBeenCalled()
+  })
+
+  test('revert는 409와 problems이고, activate는 400이다', async () => {
+    await create({ run: 'none.py' })
+    await api.put('/api/works/w/definition', { baseVersion: 1, yaml: yaml(), files })
+    await api.post('/api/works/w/activate')
+    stored(await api.post('/api/works/w/versions/1/revert', { baseVersion: 2 }), 'steps.0.run')
+    store('id: [')
+    stored(await api.post('/api/works/w/versions/1/revert', { baseVersion: 2 }))
+    expect(version()).toBe(2)
+    await api.post('/api/works/w/archive')
+    store('id: [', 2)
+    refused(await api.post('/api/works/w/activate'), 400)
+  })
+})
+
 describe('삭제', () => {
   const trigger = '[{ kind: work_done, work: w }]'
 
@@ -257,6 +317,20 @@ describe('삭제', () => {
     refused(await api.del('/api/works/none'), 404)
   })
 
+  test('지우지 못한 것이 남으면 다시 영구 삭제할 수 있고, 다 지운 뒤에는 404다', async () => {
+    await create()
+    await api.del('/api/works/w')
+    broken.path = join(api.h.dirs.versions, 'w')
+    const left = { remaining: [{ path: broken.path, reason: 'Error: EBUSY' }] }
+    expect(shaped(purgeResultSchema, await api.del('/api/works/w?permanent=true'))).toEqual(left)
+    refused(await api.get('/api/works/w'), 404)
+    refused(await api.del('/api/works/w'), 404)
+    expect(shaped(purgeResultSchema, await api.del('/api/works/w?permanent=true'))).toEqual(left)
+    broken.path = ''
+    expect(shaped(purgeResultSchema, await api.del('/api/works/w?permanent=true'))).toEqual({ remaining: [] })
+    refused(await api.del('/api/works/w?permanent=true'), 404)
+  })
+
   test('영구 삭제하면 지우지 못한 것을 돌려주고, 그 뒤로는 404다', async () => {
     await create()
     await api.del('/api/works/w?permanent=false')
@@ -286,18 +360,32 @@ describe('snapshot', () => {
     expect(snapshot.works.map((w) => [w.id, w.status])).toEqual([['trashed', 'trashed'], ['two', 'active'], ['w', 'active']])
     expect(snapshot.runs.map((r) => r.id).sort()).toEqual([last, open].sort())
     expect(snapshot.approvals).toEqual([])
-    expect(snapshot.more).toBe(false)
+    expect([snapshot.moreRuns, snapshot.moreApprovals]).toEqual([false, false])
     expect(snapshot.seq).toBe(api.h.db.prepare('SELECT MAX(seq) FROM events').pluck().get())
   })
 
-  test('대기 중인 실행이 아주 많으면 500개까지만 주고 더 있다고 알린다', async () => {
+  const insertRuns = () => api.h.db.prepare(
+    "INSERT INTO runs (id, work_id, version, trigger_kind, status, created_at) VALUES (?, 'w', 1, 'manual', ?, ?)",
+  )
+
+  test('대기 중인 실행이 아주 많아도 일하는 실행과 승인을 기다리는 실행은 남고, 500개까지만 준다', async () => {
+    await activated()
+    const insert = insertRuns()
+    insert.run('working', 'running', 0)
+    insert.run('asking', 'waiting_approval', 1)
+    for (let i = 0; i < 501; i++) insert.run(`r${i}`, 'queued', 10 + i)
+    const snapshot = shaped(snapshotSchema, await api.get('/api/snapshot'))
+    expect([snapshot.runs.length, snapshot.moreRuns, snapshot.moreApprovals]).toEqual([500, true, false])
+    expect(snapshot.runs.slice(0, 3).map((r) => r.id)).toEqual(['asking', 'working', 'r500'])
+  })
+
+  test('대기 중인 승인도 500개까지만 주고 더 있다고 따로 알린다', async () => {
     await activated()
     const insert = api.h.db.prepare(
-      "INSERT INTO runs (id, work_id, version, trigger_kind, status, created_at) VALUES (?, 'w', 1, 'manual', 'queued', ?)",
+      "INSERT INTO approvals (id, work_id, kind, state, created_at) VALUES (?, 'w', 'step', 'pending', ?)",
     )
-    for (let i = 0; i < 501; i++) insert.run(`r${i}`, i)
+    for (let i = 0; i < 501; i++) insert.run(`a${i}`, i)
     const snapshot = shaped(snapshotSchema, await api.get('/api/snapshot'))
-    expect([snapshot.runs.length, snapshot.more]).toEqual([500, true])
-    expect(snapshot.runs[0]!.id).toBe('r500')
+    expect([snapshot.approvals.length, snapshot.moreApprovals, snapshot.moreRuns]).toEqual([500, true, false])
   })
 })

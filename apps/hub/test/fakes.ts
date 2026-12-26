@@ -156,6 +156,8 @@ function blankDb(): Buffer {
   try {
     const db = openDb(join(dir, 'hub.db'))
     migrate(db)
+    // 업무는 등록한 프로젝트의 것이어야 한다.
+    db.prepare("INSERT INTO projects (id, name) VALUES ('p', '프로젝트')").run()
     db.close()
     return (blank = readFileSync(join(dir, 'hub.db')))
   } finally {

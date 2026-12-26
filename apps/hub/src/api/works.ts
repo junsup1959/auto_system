@@ -7,8 +7,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify'
 import { z } from 'zod'
 import { ENDED_SQL } from '../engine/transition.ts'
 import { NotFound } from '../errors.ts'
-import { InvalidDefinition } from '../works/works.ts'
-import { parseBody } from './parse.ts'
+import { onStored, parseBody } from './parse.ts'
 import type { ServerDeps } from './server.ts'
 
 /** 지우는 것은 되돌리기 어려워 정확한 값만 받는다. */
@@ -28,14 +27,8 @@ export function workRoutes(app: FastifyInstance, { ctx, works, kick }: ServerDep
     kick()
     return reply.code(status).send(body)
   }
-  const assertRegistered = (yaml: string) => {
-    const problems = works.unregisteredProject(yaml)
-    if (problems.length > 0) throw new InvalidDefinition(problems)
-  }
-  const create = (reply: FastifyReply, yaml: string, files: Record<string, string>) => {
-    assertRegistered(yaml)
-    return changed(reply, 201, works.create(yaml, files) satisfies Saved)
-  }
+  const create = (reply: FastifyReply, yaml: string, files: Record<string, string>) =>
+    changed(reply, 201, works.create(yaml, files) satisfies Saved)
 
   app.get('/api/projects', async () => ({ projects: works.projects() }))
   app.post('/api/projects', async (request, reply) => {
@@ -54,8 +47,7 @@ export function workRoutes(app: FastifyInstance, { ctx, works, kick }: ServerDep
   })
   app.put<ById>('/api/works/:id/definition', async (request, reply) => {
     const { baseVersion, yaml, files } = parseBody(updateWorkBodySchema, request.body)
-    const { id } = works.summary(request.params.id)
-    assertRegistered(yaml)
+    const { id } = request.params
     const version = works.update(id, baseVersion, yaml, files)
     return changed(reply, 200, { workId: id, version } satisfies Saved)
   })
@@ -64,7 +56,7 @@ export function workRoutes(app: FastifyInstance, { ctx, works, kick }: ServerDep
     const { yaml, files } = parseBody(validateBodySchema, request.body)
     works.assertNotPurged(request.params.id)
     const found = works.validate(yaml, files)
-    const problems = [...found.problems, ...works.definitionIdProblem(yaml, request.params.id), ...works.unregisteredProject(yaml)]
+    const problems = [...works.definitionIdProblem(yaml, request.params.id), ...found.problems]
     return { problems, activation: found.activation }
   })
   app.patch<ById>('/api/works/:id', async (request, reply) => {
@@ -81,9 +73,9 @@ export function workRoutes(app: FastifyInstance, { ctx, works, kick }: ServerDep
   const actions: Record<string, (workId: string) => void> = {
     activate: (id) => works.setStatus(id, 'active'),
     pause: (id) => works.setStatus(id, 'paused'),
-    resume: (id) => works.resume(id),
+    resume: (id) => onStored(() => works.resume(id)),
     archive: (id) => works.setStatus(id, 'archived'),
-    restore: (id) => works.restore(id),
+    restore: (id) => onStored(() => works.restore(id)),
   }
   for (const [name, act] of Object.entries(actions)) {
     app.post<ById>(`/api/works/:id/${name}`, async (request, reply) => {
@@ -104,12 +96,13 @@ export function workRoutes(app: FastifyInstance, { ctx, works, kick }: ServerDep
   })
   app.delete<ById>('/api/works/:id', async (request, reply) => {
     const { permanent } = parseBody(deleteQuerySchema, request.query)
-    // 영구 삭제한 업무는 없는 업무다. 남은 파일은 Hub가 이어서 지운다.
-    const { id } = works.summary(request.params.id)
+    const { id } = request.params
     if (permanent !== 'true') {
+      works.summary(id)
       works.setStatus(id, 'trashed')
       return changed(reply, 204)
     }
+    works.assertPurgeable(id)
     return changed(reply, 200, await works.purge(id))
   })
 
@@ -121,7 +114,8 @@ export function workRoutes(app: FastifyInstance, { ctx, works, kick }: ServerDep
   app.post<ByVersion>('/api/works/:id/versions/:v/revert', async (request, reply) => {
     const { baseVersion } = parseBody(revertBodySchema, request.body)
     const { id, v } = request.params
-    const version = works.revert(id, versionOf(v), baseVersion)
+    const from = versionOf(v)
+    const version = onStored(() => works.revert(id, from, baseVersion))
     return changed(reply, 200, { workId: id, version } satisfies Saved)
   })
 }

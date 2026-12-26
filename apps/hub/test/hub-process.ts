@@ -54,6 +54,7 @@ process.on('disconnect', () => process.exit(1))
 
 const db = openDb(join(hubDir, 'hub.db'))
 migrate(db)
+db.prepare("INSERT OR IGNORE INTO projects (id, name) VALUES ('p', 'p')").run()
 let lease: Lease | null
 while (!(lease = acquireLease(db, `hub-${process.pid}`, LEASE_MS, clock.now()))) await setTimeout(20)
 const ctx: Ctx = { db, clock, lease }

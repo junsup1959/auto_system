@@ -42,6 +42,8 @@ function replaced(text: string, from: string | RegExp, to: string): string {
 /** 주간 보고서 업무와, 거기에 필요한 사용자, 세션, Runner의 작업을 흉내 낸다. 어느 쪽도 Hub와 함께 꺼지지 않는다. */
 export function weeklyReport(scenario: Scenario = {}) {
   const h: Hub = setupHub()
+  // 예시 업무(weekly-report.yaml)의 프로젝트
+  h.db.prepare("INSERT INTO projects (id, name) VALUES ('project-a', 'project-a')").run()
   const reports = join(h.tmp, '보고서 폴더')
   const daily = join(h.tmp, '일일 기록')
   mkdirSync(reports)

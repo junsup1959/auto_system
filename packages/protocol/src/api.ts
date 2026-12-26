@@ -104,8 +104,9 @@ export const snapshotSchema = z.object({
   works: z.array(workSchema),
   runs: z.array(runSchema),
   approvals: z.array(approvalSchema),
-  /** true면 실행이나 승인이 더 있는데 새 것부터 잘라 보냈다. */
-  more: z.boolean(),
+  /** true면 더 있는데 잘라 보냈다. */
+  moreRuns: z.boolean(),
+  moreApprovals: z.boolean(),
   /** 여기까지의 이벤트가 반영돼 있다. */
   seq: z.number(),
 })

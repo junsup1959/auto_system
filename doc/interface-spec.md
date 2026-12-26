@@ -148,43 +148,44 @@
 
 - 모두 로그인이 필요하고, 위 "HTTP 공통 규칙"의 오류를 쓴다. 아래 "거절"은 그 요청에서 주로 나는 것이다.
 - 본문이 없는 `POST`는 본문을 생략하거나 `{}`를 보낸다. `application/json`이라고 하고 빈 본문을 보내면 400이다.
-- 영구 삭제한 업무와 그 아래의 것(실행, 단계, 산출물, 승인, 메시지, 버전)은 어느 주소에서 어느 id로 불러도 404이고, 목록에 나오지 않는다. `:id`, `:v`가 없는 것이어도 404다.
+- 영구 삭제한 업무와 그 아래의 것(실행, 단계, 산출물, 승인, 메시지, 버전)은 어느 주소에서 어느 id로 불러도 404이고(남은 파일을 지우는 `DELETE ?permanent=true`는 예외), 목록에 나오지 않는다. `:id`, `:v`가 없는 것이어도 404다.
 - 상태를 바꾼 요청만 답하기 전에 `deps.kick()`을 부른다. 거절한 요청, `validate`, 로그인, 로그아웃, 반영되지 않은 승인 판정(`applied: false`)은 부르지 않는다.
 - 업무의 `id`와 프로젝트의 `id`는 100자까지다.
-- 저장해 둔 정의를 이 버전이 읽지 못해 실행 시작이나 승인 판정이 안 되면 400이 아니라 409와 이유다.
+- 저장해 둔 정의를 쓸 수 없어서 `resume`, `restore`, `revert`, 실행 시작, 승인 판정이 안 되면 400이 아니라 409와 이유, `problems`다. `activate`만 400이다.
+- 업무는 등록한 프로젝트의 것이어야 한다. `Works`가 저장하는 트랜잭션에서 확인하며, 아니면 409다.
 
 | 요청 | 본문 | 성공 | 거절 |
 |---|---|---|---|
 | `GET /api/me` | | 200 `{ name, expiresAt }` | |
 | `POST /api/auth/logout` | 없음 | 204. 이 로그인만 끊고 `Set-Cookie`(`Max-Age=0`)로 쿠키를 지운다 | |
-| `GET /api/snapshot` | | 200 `{ projects, works, runs, approvals, more, seq }`. 한 읽기 트랜잭션에서 읽는다. `works`는 휴지통 포함. `runs`는 끝나지 않은 실행과 업무마다 마지막 실행, `approvals`는 대기 중인 것. 둘 다 새 것부터 500개까지이고 더 있으면 `more: true`. `seq`는 마지막 이벤트 번호 | |
+| `GET /api/snapshot` | | 200 `{ projects, works, runs, approvals, moreRuns, moreApprovals, seq }`. 한 읽기 트랜잭션에서 읽는다. `works`는 휴지통 포함. `runs`는 끝나지 않은 실행과 업무마다 마지막 실행이며, 일하거나 기다리는 것, 대기(`queued`), 끝난 것의 순서이고 그 안에서는 새 것부터다. `approvals`는 대기 중인 것을 새 것부터 준다. 둘 다 500개까지이고 더 있으면 각각 `moreRuns`, `moreApprovals`가 `true`다. `seq`는 마지막 이벤트 번호 | |
 | `GET /api/projects` | | 200 `{ projects: [{ id, name }] }` | |
 | `POST /api/projects` | `{ id(영문, 숫자, `_`, `-`, 영문이나 숫자로 시작), name(1~100자) }` | 201, 본문 없음. 이벤트 `projects.created` | 이미 있으면 409 |
 | `GET /api/works` | | 200 `{ works }`. 우선순위 높은 것부터, 같으면 id 순 | |
-| `POST /api/works` | `{ yaml, files? }` | 201 `{ workId, version: 1 }`. 초안이다 | 정의가 틀리거나 등록되지 않은 `project`면 400, 쓴 적 있는 id면 409 |
+| `POST /api/works` | `{ yaml, files? }` | 201 `{ workId, version: 1 }`. 초안이다 | 정의가 틀리면 400, 쓴 적 있는 id거나 등록되지 않은 `project`면 409 |
 | `GET /api/works/:id` | | 200 `{ work, yaml, files }`(현재 버전) | 버전 폴더가 바뀌었으면 409 |
-| `PUT /api/works/:id/definition` | `{ baseVersion, yaml, files? }` | 200 `{ workId, version }` | 400(위와 같음), 다른 곳에서 먼저 저장했거나 보관, 휴지통이면 409 |
+| `PUT /api/works/:id/definition` | `{ baseVersion, yaml, files? }` | 200 `{ workId, version }` | 400(위와 같음), 등록되지 않은 `project`, 다른 곳에서 먼저 저장함, 보관이나 휴지통이면 409 |
 | `POST /api/works/:id/validate` | `{ yaml, files? }` | 200 `{ problems, activation }`. 저장하지 않는다. `problems`는 저장할 수 없는 것(주소의 id와 다른 `id`, 등록되지 않은 `project` 포함), `activation`은 실행할 수 없는 것. 아직 없는 id도 받는다 | |
 | `PATCH /api/works/:id` | `{ priority(정수) }` | 204. 이벤트 `works.priority` | |
 | `POST /api/works/:id/duplicate` | `{ id, name }` | 201 `{ workId, version: 1 }`. 현재 버전의 정의에서 `id`, `name`만 바꾼 초안. 주석은 남는다 | `POST /api/works`와 같다 |
 | `POST /api/works/:id/activate` | 없음 | 204 | 검사에 걸리면 400과 `problems`, 할 수 없는 상태면 409 |
 | `POST /api/works/:id/pause` | 없음 | 204 | `active`가 아니면 409 |
-| `POST /api/works/:id/resume` | 없음 | 204 | `paused`가 아니면 409, 검사에 걸리면 400 |
+| `POST /api/works/:id/resume` | 없음 | 204 | `paused`가 아니면 409, 검사에 걸리면 409와 `problems` |
 | `POST /api/works/:id/archive` | 없음 | 204 | 끝나지 않은 실행이 있으면 409 |
-| `POST /api/works/:id/restore` | 없음 | 204. 보관이면 검사를 거쳐 `active`, 휴지통이면 지우기 전 상태 | 그 밖의 상태면 409, 검사에 걸리면 400 |
+| `POST /api/works/:id/restore` | 없음 | 204. 보관이면 검사를 거쳐 `active`, 휴지통이면 지우기 전 상태 | 그 밖의 상태면 409, 검사에 걸리면 409와 `problems` |
 | `GET /api/works/:id/delete-impact` | | 200 `{ openRuns, records, waiting: [{ id, name }] }`. 끝나지 않은 실행 수, 영구 삭제해도 남는 외부 반영 기록 수, `work_done`으로 이 업무를 기다리는 업무 | |
 | `DELETE /api/works/:id` | 질의 `permanent`(`true`, `false`) | 204(휴지통) | 초안이나 보관이 아니거나 기다리는 업무가 있으면 409. 모르는 질의는 400 |
-| `DELETE /api/works/:id?permanent=true` | | 200 `{ remaining: [{ path, reason }] }` | 휴지통에 없거나 스크립트가 돌 수 있으면 409 |
+| `DELETE /api/works/:id?permanent=true` | | 200 `{ remaining: [{ path, reason }] }`. 지우지 못한 것이 있으면 영구 삭제한 뒤에도 다시 부를 수 있다 | 휴지통에 없거나 스크립트가 돌 수 있으면 409. 모두 지운 뒤에는 404 |
 | `GET /api/works/:id/versions` | | 200 `{ versions: [{ version, current }] }`. 새 것부터 | |
 | `GET /api/works/:id/versions/:v` | | 200 `{ version, yaml, files }` | 버전 폴더가 바뀌었으면 409 |
-| `POST /api/works/:id/versions/:v/revert` | `{ baseVersion }` | 200 `{ workId, version }` | `PUT`과 같다 |
+| `POST /api/works/:id/versions/:v/revert` | `{ baseVersion }` | 200 `{ workId, version }` | `PUT`과 같되, 되돌릴 버전의 정의를 쓸 수 없으면 400이 아니라 409와 `problems` |
 | `POST /api/works/:id/runs` | `{ request?(1~10000자) }`와 헤더 `Idempotency-Key`(1~100자) | 201 `{ runId }`. 같은 키로 다시 보내면 실행은 하나이고 답이 같다 | 키가 없으면 400. `active`가 아니거나 키를 다른 업무나 요청에 썼으면 409 |
 | `GET /api/runs/:id` | | 200 `{ run, steps, jobs, artifacts, approvals, messages, events, moreEvents }`. 이벤트는 마지막 200개를 오래된 것부터 주고, 더 있으면 `moreEvents: true`. 지시의 본문, 작업의 명령, 서버의 파일 경로 필드는 없다(이벤트와 단계 결과의 글에는 있을 수 있다). `artifacts[].name`은 산출물 파일 이름이고 정의를 읽을 수 없으면 단계 id | |
 | `POST /api/runs/:id/cancel` | 없음 | 204 | 끝난 실행이면 409 |
 | `POST /api/runs/:id/resume` | 없음 | 204 | `needs_check`가 아니면 409 |
 | `POST /api/steps/:id/resolve` | `{ outcome: succeeded \| failed }` | 204 | 확정할 수 없으면 409와 이유(Runner가 답한 것 포함) |
 | `POST /api/approvals/:id/decision` | `{ verdict: approve \| changes \| reject, reason?, artifactHash }` | 200 `{ applied, state }`. `by`는 로그인한 사용자, `via`는 `web`으로 Hub가 정한다. 이미 판정했으면 `applied: false`와 그 상태, 해시가 다르면 `applied: false`, `invalidated`이고 새 승인이 생긴다 | `by`, `via`를 넣으면 400. 반려나 수정 요청에 사유가 없으면 409 |
-| `GET /api/artifacts/:id` | | 200 파일. `Content-Type: application/octet-stream`, `Content-Length`, `Content-Disposition: attachment; filename="..."; filename*=UTF-8''...`, `Content-Security-Policy: sandbox`. 보내기 전에 해시를 확인하고 확인한 파일을 그대로 보낸다 | 사본이 없거나 바뀌었으면 409 |
+| `GET /api/artifacts/:id` | | 200 파일. `Content-Type: application/octet-stream`, `Content-Length`, `Content-Disposition: attachment; filename="..."; filename*=UTF-8''...`, `Content-Security-Policy: sandbox`. 보내기 전에 해시를 확인하고 확인할 때 연 파일에서 보낸다. 그사이 사본을 바꿔치거나 지워도 안전하지만, 다른 프로그램이 같은 파일에 덮어쓰는 것은 알아내지 못한다 | 사본이 없거나 바뀌었으면 409 |
 | `POST /api/messages/:id/resend` | 없음 | 204 | `unconfirmed`가 아니거나 보낼 수 없으면 409 |
 
 ## 내부 인터페이스 (`@hub/protocol`)
@@ -407,8 +408,8 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `validate(yaml, files)` | `{ problems, activation }`. 저장하지 않는다 |
 | `copyOf(workId, id, name)` | 현재 버전에서 `id`, `name`만 바꾼 `{ yaml, files }` |
 | `waitingFor(workId)` | `work_done`으로 이 업무를 기다리는, 휴지통에 없는 업무 |
-| `projects()`, `createProject({ id, name })` | 있는 id면 `Refused` |
-| `unregisteredProject(yaml)`, `definitionIdProblem(yaml, workId)`, `assertNotPurged(workId)` | API가 쓰는 검사. 앞의 둘은 문제 목록 |
+| `projects()`, `createProject({ id, name })` | 있는 id면 `Refused`. `create`, `update`, `revert`는 등록하지 않은 프로젝트면 `Refused`이고 `validate`는 `problems`(`project`)로 알린다 |
+| `definitionIdProblem(yaml, workId)`, `assertNotPurged(workId)`, `assertPurgeable(workId)` | API가 쓰는 검사. 첫째는 문제 목록 |
 | `purge(workId)` | promise. `{ remaining: { path, reason }[] }`. 비어 있으면 모두 지웠다. 휴지통에 없거나 스크립트가 아직 돌 수 있으면 `Refused`이고 아무것도 지우지 않는다. 지우는 사이에 lease를 잃으면 `LeaseLostError` |
 | `purgeExpired()` | promise. 휴지통에서 30일이 지난 업무와 파일이 남은 업무를 지운다. 거절된 업무는 건너뛴다. 다른 오류는 모두 본 뒤 던진다(여러 건이면 `AggregateError`) |
 | `settled()` | promise. 뒤에서 하던 `works/` 복사와 커밋이, 기다리는 동안 더해진 것까지 끝나면 풀린다. 거부되지 않는다 |

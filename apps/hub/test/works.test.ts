@@ -778,3 +778,16 @@ test('지우는 사이에 lease를 잃으면 멈추고 다 지웠다고 적지 �
   expect(work().files_removed_at).toBeNull()
   expect(existsSync(join(dirs.works, id))).toBe(true)
 })
+
+test('등록하지 않은 프로젝트의 업무는 만들거나 고치거나 되돌릴 수 없고 아무것도 남지 않는다', () => {
+  const count = () => db.prepare('SELECT COUNT(*) FROM work_versions').pluck().get()
+  expect(() => create({ project: 'none' })).toThrow(Refused)
+  expect(count()).toBe(0)
+  create()
+  expect(() => works.update(id, 1, yaml({ project: 'none' }), files)).toThrow(Refused)
+  works.update(id, 1, yaml({ project: 'q' }), files)
+  db.prepare("DELETE FROM projects WHERE id = 'p'").run()
+  expect(() => works.revert(id, 1, 2)).toThrow(Refused)
+  expect(count()).toBe(2)
+  expect(works.validate(yaml(), files).problems).toEqual([{ path: 'project', message: expect.any(String) }])
+})

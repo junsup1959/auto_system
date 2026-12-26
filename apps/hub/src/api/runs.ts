@@ -9,8 +9,7 @@ import {
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import { ENDED_SQL } from '../engine/transition.ts'
 import { NotFound, Refused } from '../errors.ts'
-import { InvalidDefinition } from '../works/works.ts'
-import { BadRequest, parseBody } from './parse.ts'
+import { BadRequest, onStored, parseBody } from './parse.ts'
 import type { ServerDeps } from './server.ts'
 
 /** 한 번에 주는 양. 더 있으면 있다고 알린다. */
@@ -34,16 +33,6 @@ const APPROVAL = `a.id, a.work_id AS workId, a.run_id AS runId, a.step_id AS ste
   a.artifact_hash AS artifactHash, a.created_at AS createdAt`
 
 const json = (text: string | null): unknown => (text === null ? null : JSON.parse(text))
-
-/** 저장해 둔 정의를 이 버전이 읽지 못한 것은 요청이 틀린 것이 아니다. */
-function onStored<T>(work: () => T): T {
-  try {
-    return work()
-  } catch (error) {
-    if (error instanceof InvalidDefinition) throw new Refused(error.message)
-    throw error
-  }
-}
 
 /** 단계의 산출물 파일 이름. 정의를 읽을 수 없으면 단계 이름이다. */
 function outputNames(definition: string): (stepKey: string) => string {
@@ -103,12 +92,13 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
 
   app.get('/api/snapshot', async (): Promise<Snapshot> =>
     read(() => {
-      // 끝나지 않은 실행과 업무마다 마지막 실행
+      // 끝나지 않은 실행과 업무마다 마지막 실행. 잘라야 하면 일하거나 기다리는 실행을 가장 늦게, 대기열보다 뒤에 자른다.
       const runs = db
         .prepare(
           `${RUN} FROM runs r JOIN works w ON w.id = r.work_id
            WHERE w.purged_at IS NULL AND (r.status NOT IN ${ENDED_SQL} OR r.rowid IN (SELECT MAX(rowid) FROM runs GROUP BY work_id))
-           ORDER BY r.created_at DESC, r.rowid DESC LIMIT ?`,
+           ORDER BY CASE WHEN r.status IN ${ENDED_SQL} THEN 2 WHEN r.status = 'queued' THEN 1 ELSE 0 END,
+             r.created_at DESC, r.rowid DESC LIMIT ?`,
         )
         .all(MAX_SNAPSHOT_ROWS + 1) as Snapshot['runs']
       const approvals = db
@@ -122,7 +112,8 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
         works: works.list(),
         runs: runs.slice(0, MAX_SNAPSHOT_ROWS),
         approvals: approvals.slice(0, MAX_SNAPSHOT_ROWS),
-        more: runs.length > MAX_SNAPSHOT_ROWS || approvals.length > MAX_SNAPSHOT_ROWS,
+        moreRuns: runs.length > MAX_SNAPSHOT_ROWS,
+        moreApprovals: approvals.length > MAX_SNAPSHOT_ROWS,
         seq: db.prepare('SELECT COALESCE(MAX(seq), 0) FROM events').pluck().get() as number,
       }
     }))

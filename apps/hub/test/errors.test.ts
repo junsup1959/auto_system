@@ -109,7 +109,7 @@ test('onCommit은 커밋한 뒤에만 부른다', () => {
   h.ctx.onCommit = () => void seen.push([h.db.inTransaction, count('SELECT COUNT(*) FROM projects')])
   const insert = () => h.db.prepare("INSERT INTO projects (id, name) VALUES (?, 'n')").run(randomUUID())
   writeTx(h.ctx, () => void insert())
-  expect(seen).toEqual([[false, 1]])
+  expect(seen).toEqual([[false, 2]])
   expect(() =>
     writeTx(h.ctx, () => {
       insert()

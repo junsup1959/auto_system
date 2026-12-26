@@ -44,6 +44,7 @@ interface WorkRow {
   current_version: number
   trashed_from: WorkStatus | null
   purged_at: number | null
+  files_removed_at: number | null
 }
 
 /** 저장할 내용 전체. work.yaml은 받은 그대로다. */
@@ -218,13 +219,6 @@ export class Works {
     })
   }
 
-  /** 정의가 등록하지 않은 프로젝트를 가리키면 그 문제. API가 오타로 프로젝트가 늘지 않게 하는 데 쓴다. */
-  unregisteredProject(yaml: string): Problem[] {
-    const parsed = parseDefinition(yaml)
-    if (!parsed.ok || this.ctx.db.prepare('SELECT 1 FROM projects WHERE id = ?').get(parsed.value.project)) return []
-    return [{ path: 'project', message: '등록되지 않은 프로젝트입니다' }]
-  }
-
   /** 휴지통의 것을 포함한 업무 목록 */
   list(): Work[] {
     return (this.ctx.db.prepare(`${SUMMARY} ORDER BY priority DESC, id`).all() as Parameters<typeof toWork>[0][]).map(toWork)
@@ -246,6 +240,12 @@ export class Works {
   /** 영구 삭제한 업무의 id면 NotFound. 아직 없는 id는 괜찮다. */
   assertNotPurged(workId: string): void {
     if (this.row(workId)) this.work(workId)
+  }
+
+  /** 영구 삭제를 부를 수 있는 업무인지. 영구 삭제했어도 지우지 못한 파일이 남았으면 다시 부를 수 있다. 아니면 NotFound */
+  assertPurgeable(workId: string): void {
+    const work = this.row(workId)
+    if (!work || (work.purged_at !== null && work.files_removed_at !== null)) this.work(workId)
   }
 
   /** 정의의 id가 workId와 다르면 그 문제 */
@@ -270,7 +270,9 @@ export class Works {
   /** 저장하지 않고 검사한다. problems는 저장할 수 없는 것, activation은 저장은 되지만 실행할 수 없는 것이다. */
   validate(yaml: string, files: WorkFiles): Validation {
     try {
-      return { problems: [], activation: runProblems(check(yaml, files)) }
+      const content = check(yaml, files)
+      const project = this.projectProblem(content.def.project)
+      return { problems: project ? [{ path: 'project', message: project }] : [], activation: runProblems(content) }
     } catch (error) {
       if (!(error instanceof InvalidDefinition)) throw error
       return { problems: error.problems, activation: [] }
@@ -308,6 +310,17 @@ export class Works {
     this.setStatus(workId, 'active')
   }
 
+  /** 업무가 쓸 수 없는 프로젝트면 그 이유. 등록한 것만 받아 오타로 프로젝트가 늘지 않게 한다. */
+  private projectProblem(projectId: string): string | undefined {
+    if (this.ctx.db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId)) return undefined
+    return `등록되지 않은 프로젝트입니다: ${projectId}`
+  }
+
+  private assertProject(projectId: string): void {
+    const problem = this.projectProblem(projectId)
+    if (problem) throw new Refused(problem)
+  }
+
   create(yaml: string, files: WorkFiles): { workId: string; version: number } {
     const content = check(yaml, files)
     const { def } = content
@@ -316,7 +329,12 @@ export class Works {
     }
     taken()
 
-    this.saveVersion(content, 1, taken, () => {
+    const verify = () => {
+      taken()
+      this.assertProject(def.project)
+    }
+
+    this.saveVersion(content, 1, verify, () => {
       this.ctx.db
         .prepare(
           `INSERT INTO works (id, project_id, type, lifetime, name, status, data_policy, current_version)
@@ -360,7 +378,12 @@ export class Works {
     const restart = def.type !== work.type || def.dataPolicy !== work.data_policy
     const version = baseVersion + 1
 
-    this.saveVersion(content, version, editable, () => {
+    const verify = () => {
+      editable()
+      this.assertProject(def.project)
+    }
+
+    this.saveVersion(content, version, verify, () => {
       this.ctx.db
         .prepare(
           `UPDATE works SET project_id = ?, type = ?, lifetime = ?, name = ?, data_policy = ?, current_version = ?,

@@ -1,6 +1,8 @@
 // 요청의 값을 규격대로 읽는다.
 import type { Problem } from '@hub/protocol'
 import { z } from 'zod'
+import { Refused } from '../errors.ts'
+import { InvalidDefinition } from '../works/works.ts'
 
 const MAX_PROBLEMS = 20
 
@@ -11,6 +13,25 @@ export class BadRequest extends Error {
   constructor(problems: Problem[]) {
     super('요청 형식이 맞지 않습니다')
     this.problems = problems
+  }
+}
+
+/** 저장해 둔 정의를 쓸 수 없다. 요청이 틀린 것이 아니라 지금 상태에서 할 수 없는 것이다. */
+export class StoredDefinition extends Refused {
+  readonly problems: Problem[]
+
+  constructor(cause: InvalidDefinition) {
+    super(cause.message, { cause })
+    this.problems = cause.problems
+  }
+}
+
+export function onStored<T>(work: () => T): T {
+  try {
+    return work()
+  } catch (error) {
+    if (error instanceof InvalidDefinition) throw new StoredDefinition(error)
+    throw error
   }
 }
 

@@ -50,6 +50,7 @@ export function setup(commit?: ConstructorParameters<typeof Works>[3]) {
   const tmp = mkdtempSync(join(tmpdir(), 'hub 업무 '))
   const db = openDb(join(tmp, 'hub.db'))
   migrate(db)
+  db.prepare("INSERT INTO projects (id, name) VALUES ('p', 'p'), ('q', 'q')").run()
   const clock = new FakeClock(1000)
   const ctx: Ctx = { db, clock, lease: acquireLease(db, 'a', 60_000, 0)! }
   const dirs = { works: join(tmp, 'works'), versions: join(tmp, 'versions'), workspaces: join(tmp, 'workspaces'), jobs: join(tmp, 'runner', 'jobs') }

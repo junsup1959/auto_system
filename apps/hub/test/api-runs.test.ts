@@ -106,7 +106,7 @@ describe('실행 시작', () => {
     refused(await start({}, 'k'), 409)
     api.h.works.activate('w')
     api.h.db.prepare("UPDATE work_versions SET definition = 'id: ['").run()
-    refused(await start({}, 'k'), 409, 'YAML')
+    expect(refused(await start({}, 'k'), 409, 'YAML').problems!.length).toBeGreaterThan(0)
     expect(api.kick).not.toHaveBeenCalled()
   })
 })
@@ -176,7 +176,7 @@ describe('실행 상세와 승인', () => {
     const body = refused(
       await api.post(`/api/approvals/${approval.id}/decision`, { verdict: 'approve', artifactHash: approval.artifactHash }), 409, 'YAML',
     )
-    expect(body.problems).toBeUndefined()
+    expect(body.problems!.length).toBeGreaterThan(0)
     refused(await api.post('/api/approvals/none/decision', { verdict: 'approve', artifactHash: 'x' }), 404)
   })
 })
