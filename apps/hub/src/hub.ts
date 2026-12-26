@@ -17,6 +17,9 @@ import { Refused } from './errors.ts'
 import { Loop, withoutRepeats } from './loop.ts'
 import { RunnerClient } from './runner/client.ts'
 import { ChannelTransport } from './session/channel.ts'
+import { SessionHooks } from './session/hooks.ts'
+import { Permissions } from './session/permissions.ts'
+import { Records } from './session/records.ts'
 import { WorkTokens } from './session/tokens.ts'
 import { Works } from './works/works.ts'
 
@@ -98,18 +101,22 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const logRunError = withoutRepeats((what, err) => log(what, err))
   const logSession = withoutRepeats((what, err) => log(what, err))
   const channel = opts.transport ? undefined : new ChannelTransport({
-    ctx, ackTimeoutSec: limits.ackTimeoutSec, engine: () => engine, kick: () => kick(), log: (what, error) => logSession(what, error),
+    ctx, ackTimeoutSec: limits.ackTimeoutSec, engine: () => engine, permissions: () => permissions, kick: () => kick(), log: (what, error) => logSession(what, error),
   })
+  const transport = opts.transport ?? channel!
   const engine: Engine = new Engine({
-    ctx, works, artifacts, runner, workspaceRoot, limits, transport: opts.transport ?? channel!,
+    ctx, works, artifacts, runner, workspaceRoot, limits, transport,
     onRunError: (id, error) => logRunError(id === undefined ? '세션에 메시지를 보내지 못했습니다' : `실행을 진행하지 못했습니다: ${id}`, error),
   })
+  const records = new Records(ctx)
+  const permissions: Permissions = new Permissions({ ctx, transport, engine, records })
   let loop: Loop | undefined
   const log = (what: string, err: unknown) => app.log.error({ err }, what)
   let lost = false
   const kick = () => loop?.kick()
+  const hooks = channel && new SessionHooks({ ctx, engine, channel, permissions, records, kick, log: (what, error) => logSession(what, error) })
   const app = buildServer({
-    ctx, auth, tokens, works, engine, artifacts, settings, kick, log: opts.log, lost: () => lost,
+    ctx, auth, tokens, works, engine, artifacts, settings, kick, hooks, permissions, log: opts.log, lost: () => lost,
     session: channel && sessionUpgrade(channel, tokens),
     async ready() {
       // DB도 읽어 본다.
@@ -129,6 +136,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   try {
     // 앞의 Hub가 토큰을 바꾸다 꺼졌을 수 있다. 세션이 붙기 전에 맞춘다.
     tokens.ensureAll()
+    channel?.listening()
     await app.listen({ host: '127.0.0.1', port: settings.hub.port })
     opts.signal?.throwIfAborted()
   } catch (error) {
@@ -144,7 +152,10 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
     tick: () => engine.tick(),
     async housekeep() {
       // 하나가 계속 실패해도 다른 것은 한다.
-      for (const [what, work] of [['끝난 로그인', () => auth.deleteEnded()], ['휴지통', () => works.purgeExpired()]] as const) {
+      const chores = [
+        ['끝난 로그인', () => auth.deleteEnded()], ['휴지통', () => works.purgeExpired()], ['도구 기록', () => records.deleteOld()],
+      ] as const
+      for (const [what, work] of chores) {
         try {
           await work()
         } catch (error) {

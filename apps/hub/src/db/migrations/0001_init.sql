@@ -61,7 +61,9 @@ CREATE TABLE sessions (
   -- 확인 메시지에 ack가 온 시각
   ready_at      INTEGER,
   -- 마지막으로 받은 사용량 이벤트의 번호. 건너뛰면 빠진 것이 있다.
-  usage_seq     INTEGER
+  usage_seq     INTEGER,
+  -- SessionEnd를 받은 시각. 세션이 다시 시작하거나 살아 있음을 보이면 비운다.
+  ended_at      INTEGER
 );
 
 CREATE TABLE runs (
@@ -79,6 +81,8 @@ CREATE TABLE runs (
 );
 
 CREATE INDEX runs_by_work ON runs (work_id, created_at);
+-- 도구를 쓸 때마다 지금 하는 실행을 찾는다. 조건은 ENDED_SQL과 글자까지 같아야 쓰인다.
+CREATE INDEX runs_open ON runs (work_id) WHERE status NOT IN ('succeeded', 'failed', 'cancelled');
 
 -- 다시 실행할 때는 attempt를 올린 새 행을 넣는다.
 CREATE TABLE steps (
@@ -137,10 +141,14 @@ CREATE TABLE approvals (
   decided_by     TEXT,
   decided_via    TEXT,
   decided_at     INTEGER,
+  -- 도구 승인의 판정을 세션에 보낸 시각. 판정했는데 비어 있으면 아직 전하지 못했다.
+  sent_at        INTEGER,
   created_at     INTEGER NOT NULL
 );
 
 CREATE INDEX approvals_by_step ON approvals (step_id);
+CREATE INDEX approvals_by_request ON approvals (work_id, kind, request_id);
+CREATE INDEX approvals_pending ON approvals (work_id, kind) WHERE state = 'pending';
 
 -- 감사 기록이라 업무나 실행을 지워도 남는다. 그래서 외래 키를 두지 않는다.
 CREATE TABLE effects (
@@ -177,15 +185,20 @@ CREATE INDEX messages_by_step ON messages (step_id);
 -- 엔진이 1초마다 보낼 메시지와 ack를 기다리는 메시지를 찾는다.
 CREATE INDEX messages_by_state ON messages (state);
 
+-- 사용자가 터미널에서 직접 시킨 일은 실행이 없다.
 CREATE TABLE subagent_runs (
   id          TEXT PRIMARY KEY NOT NULL,
-  run_id      TEXT NOT NULL REFERENCES runs (id),
+  work_id     TEXT NOT NULL REFERENCES works (id),
+  run_id      TEXT REFERENCES runs (id),
   agent_id    TEXT NOT NULL,
   agent_type  TEXT NOT NULL,
   status      TEXT NOT NULL,
   started_at  INTEGER,
   ended_at    INTEGER
 );
+
+CREATE INDEX subagent_runs_by_agent ON subagent_runs (work_id, agent_id);
+CREATE INDEX subagent_runs_by_start ON subagent_runs (started_at);
 
 -- 사용자가 터미널에서 직접 시킨 일은 실행과 단계가 없다.
 CREATE TABLE tool_calls (
@@ -194,13 +207,21 @@ CREATE TABLE tool_calls (
   run_id      TEXT REFERENCES runs (id),
   step_id     TEXT REFERENCES steps (id),
   agent_id    TEXT,
+  -- Claude가 붙인 호출의 id
+  tool_use_id TEXT,
   name        TEXT NOT NULL,
+  -- 비밀값을 가리고 64KB까지만 넣는다.
   input       TEXT,
   output      TEXT,
   status      TEXT NOT NULL,
   started_at  INTEGER,
-  ended_at    INTEGER
+  ended_at    INTEGER,
+  UNIQUE (work_id, tool_use_id)
 );
+
+CREATE INDEX tool_calls_running ON tool_calls (work_id) WHERE status = 'running';
+-- 30일이 지난 것을 지운다.
+CREATE INDEX tool_calls_by_start ON tool_calls (started_at);
 
 -- 토큰 수. 업무를 영구 삭제해도 남긴다.
 CREATE TABLE usage (

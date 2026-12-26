@@ -41,6 +41,10 @@ export const decisionBodySchema = z.strictObject({
   reason: z.string().optional(),
   artifactHash: z.string().min(1),
 })
+/** 질문(decision)의 답 */
+export const answerBodySchema = z.strictObject({ answer: z.string().min(1) })
+/** 도구 승인(tool)의 판정. 이 요청 하나에만 적용한다. */
+export const toolDecisionBodySchema = z.strictObject({ behavior: z.enum(['allow', 'deny']) })
 export const resolveBodySchema = z.strictObject({ outcome: z.enum(['succeeded', 'failed']) })
 
 // 응답. 상태 이름은 새 버전이 더 쓸 수 있어(16.4) 글자로 받는다.
@@ -77,7 +81,12 @@ export const purgeResultSchema = z.object({ remaining: z.array(z.object({ path: 
 export const versionsSchema = z.object({ versions: z.array(z.object({ version, current: z.boolean() })) })
 export const versionSchema = z.object({ version, yaml: z.string(), files: workFiles })
 export const startedSchema = z.object({ runId: z.string() })
-export const decisionResultSchema = z.object({ applied: z.boolean(), state: z.string() })
+export const decisionResultSchema = z.object({
+  applied: z.boolean(),
+  state: z.string(),
+  /** 도구 승인을 반영했을 때만 있다. false면 세션에 아직 전하지 못했고, 같은 세션이 다시 연결되면 보낸다. */
+  sent: z.boolean().optional(),
+})
 
 export const runSchema = z.object({
   id: z.string(),
@@ -98,6 +107,20 @@ const approvalSchema = z.object({
   state: z.string(),
   artifactHash: z.string().nullable(),
   createdAt: z.number(),
+  /** 도구 승인(tool)이 보여 줄 것. 세션이 보낸 글이라 믿지 않고 글자로만 보여 준다. */
+  tool: z.object({
+    name: z.string(),
+    description: z.string(),
+    input: z.string(),
+    /** 생략했거나 가린 것이 있어 전체 내용이 아니다. */
+    truncated: z.boolean(),
+    /** main, subagent, unknown(출처 불명) */
+    source: z.string(),
+    /** 서브에이전트의 이름 */
+    agent: z.string().nullable(),
+    /** 판정을 세션에 보냈다. */
+    sent: z.boolean(),
+  }).nullable(),
 })
 export const snapshotSchema = z.object({
   projects: z.array(projectSchema),
@@ -142,10 +165,14 @@ export const runDetailSchema = z.object({
       decidedAt: z.number().nullable(),
       /** 보여 주고 판정받는 것. damaged가 있으면 그 사본을 보여 줄 수 없다. */
       shown: z.array(z.object({ name: z.string(), sha256: z.string(), damaged: z.string().optional() })),
+      /** 질문(decision)과 선택지. 답은 reason이다. */
+      question: z.object({ question: z.string(), options: z.array(z.string()) }).nullable(),
     }),
   ),
   messages: z.array(
-    z.object({ id: z.string(), stepId: z.string().nullable(), direction: z.string(), state: z.string(), sentAt: z.number().nullable() }),
+    z.object({
+      id: z.string(), stepId: z.string().nullable(), kind: z.string(), direction: z.string(), state: z.string(), sentAt: z.number().nullable(),
+    }),
   ),
   /** 마지막 것들. 오래된 것부터다. */
   events: z.array(z.object({ seq: z.number(), type: z.string(), payload: z.unknown(), createdAt: z.number() })),

@@ -461,6 +461,7 @@ test('질문하면 답을 기다리고, 답하면 세션에 보내고 이어 간
   expect(ask()).toEqual(OK)
   expect(ask({ question: '다른 질문' })).toEqual(refused('이미 쓴'))
   expect(ask({ callId: 'c2' })).toEqual(refused('답을 기다리'))
+  expect(ask({ callId: 'c2' })).toEqual(refused('이미 등록'))
   expect(questions()).toHaveLength(1)
 
   expect(reply()).toEqual({ applied: true, state: 'approved' })

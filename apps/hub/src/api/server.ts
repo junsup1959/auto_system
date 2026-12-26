@@ -13,12 +13,15 @@ import type { Engine } from '../engine/engine.ts'
 import { UnsupportedStep } from '../engine/steps/handler.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { withoutRepeats } from '../loop.ts'
+import type { SessionHooks } from '../session/hooks.ts'
+import type { Permissions } from '../session/permissions.ts'
 import type { WorkTokens } from '../session/tokens.ts'
 import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
 import { answerSocket, checkRequest, clientIp, HEADERS, pathOf, sessionCookie, TAKEN_OVER, tokenKindOf, type Verdict } from './boundary.ts'
 import { attachEvents, CLOSE_MS } from './events.ts'
 import { BadRequest, parseBody, StoredDefinition } from './parse.ts'
 import { runRoutes } from './runs.ts'
+import { hookRoutes } from './session.ts'
 import { workRoutes } from './works.ts'
 
 declare module 'fastify' {
@@ -45,6 +48,9 @@ export interface ServerDeps {
   settings: Settings
   /** bridge의 연결 요청(/session)을 받는다. workId는 토큰으로 확인한 업무다. 없으면 404로 답한다. */
   session?(req: IncomingMessage, socket: Duplex, head: Buffer, workId: string): void
+  /** 업무 세션의 hook(/hooks)을 받는다. 없으면 404로 답한다. */
+  hooks?: SessionHooks | undefined
+  permissions: Permissions
   /** 상태를 바꾼 뒤 부른다. 엔진이 바로 다음 일을 한다. */
   kick(): void
   ready(): Promise<Ready>
@@ -263,5 +269,6 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   })
   workRoutes(app, deps)
   runRoutes(app, deps)
+  hookRoutes(app, deps)
   return app
 }

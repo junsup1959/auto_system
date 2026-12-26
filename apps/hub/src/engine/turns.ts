@@ -20,7 +20,7 @@ const MAX_QUESTION = 10_000
 /** 이유에 남기는 오류의 글자 수 */
 const MAX_ERROR = 200
 
-export const ANSWER_FIRST = '앞의 질문에 답을 기다리는 중입니다. 답은 채널로 옵니다. 답을 받은 뒤에 다시 부르세요'
+export const ANSWER_FIRST = '이 단계에서 앞서 한 질문이 이미 등록되어 답을 기다리는 중입니다. 같은 질문을 다시 하지 마세요. 답은 채널로 메시지가 옵니다. 답을 받은 뒤에 이어서 하세요'
 
 interface Question {
   question: string

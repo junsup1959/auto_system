@@ -225,9 +225,9 @@ test('뜰 때 활성 업무의 토큰을 맞추고, 다시 떠도 같은 토큰�
   const { port } = await start()
   const session = (token: string) => call(port, 'GET', '/session', { host: `127.0.0.1:${port}`, authorization: `Bearer ${token}` })
   const post = (token: string) => call(port, 'POST', '/hooks/Stop', { host: `127.0.0.1:${port}`, authorization: `Bearer ${token}` }, {})
-  // 처리하는 곳은 아직 없다. 404면 토큰은 통한 것이다.
+  // 404(WebSocket이 아님)와 400(hook의 입력이 아님)이면 토큰은 통한 것이다.
   expect((await session(bridge)).status).toBe(404)
   expect((await post(hook)).status).toBe(401)
-  expect((await post(readFileSync(file('hook'), 'utf8'))).status).toBe(404)
+  expect((await post(readFileSync(file('hook'), 'utf8'))).status).toBe(400)
   for (const token of [bridge, hook, readFileSync(file('hook'), 'utf8')]) expect(log).not.toContain(token)
 })

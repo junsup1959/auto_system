@@ -1,0 +1,130 @@
+import { afterEach, beforeEach, describe, expect, test } from 'vitest'
+import { Records, redact } from '../src/session/records.ts'
+import { type Hub, setupHub } from './fakes.ts'
+import { tokenOf } from './session-client.ts'
+
+const DAY = 86_400_000
+const KB64 = 64 * 1024
+
+describe('redact', () => {
+  const PEM = '-----BEGIN RSA PRIVATE KEY-----\nMIIEsecret\nsecret==\n-----END RSA PRIVATE KEY-----'
+
+  test.each([
+    ['password=hunter-secret', 'password=[가림]'],
+    ['DB_PASSWORD=hunter-secret; ls', 'DB_PASSWORD=[가림]; ls'],
+    ['{"password": "hunter \\"secret\\" two", "a": 1}', '{"password": [가림], "a": 1}'],
+    ['{\\"password\\":\\"hunter secret\\",\\"a\\":1}', '{\\"password\\":[가림],\\"a\\":1}'],
+    ["passwd: 'hunter secret' # x", 'passwd: [가림] # x'],
+    ['password="hunter secret\n다음 줄', 'password=[가림]\n다음 줄'],
+    ['curl -H "Authorization: Bearer abc.secret" u', 'curl -H "Authorization: Bearer [가림]" u'],
+    ['{"authorization":"Basic c2VjcmV0"}', '{"authorization":"Basic [가림]"}'],
+    ['token ghp_secret1234567890 end', 'token [가림] end'],
+    ['OPENAI=sk-proj-secret_1234', 'OPENAI=[가림]'],
+    [`a\n${PEM}\nb`, 'a\n[가림]\nb'],
+    // 끝이 잘린 키도 남기지 않는다.
+    ['-----BEGIN PRIVATE KEY-----\nMIIEsecret', '[가림]'],
+  ])('%s', (text, clean) => {
+    expect(redact(text)).toBe(clean)
+    expect(clean).not.toContain('secret')
+  })
+
+  test.each([
+    'highp_float', 'task-list-of-things', 'password를 바꾸세요', '-----BEGIN PUBLIC KEY-----\nabc', `${'a1'.repeat(32)}  report.docx`, '',
+  ])('비밀값이 아닌 글은 그대로다: %s', (text) => {
+    expect(redact(text)).toBe(text)
+  })
+
+  test('8 MB의 까다로운 글도 hook의 기한 안에 끝난다', () => {
+    const big = (unit: string) => unit.repeat(Math.ceil(8_000_000 / unit.length))
+    for (const unit of ['password="', 'password ', 'authorization: a', '-----BEGIN PRIVATE KEY-', 'a1', `${'0f'.repeat(40)} `, '\\', 'password=\\"', 'sk-']) {
+      const began = performance.now()
+      redact(big(unit), () => false)
+      expect([unit, performance.now() - began < 3000]).toEqual([unit, true])
+    }
+    // 값 하나가 몇 MB여도 끝까지 가린다.
+    for (const start of ['password=', 'password="', 'password=\\"', 'Authorization: Bearer ', 'ghp_', 'sk-', '-----BEGIN PRIVATE KEY-----']) {
+      expect(redact(start + big('xy')).length).toBeLessThan(60)
+    }
+  })
+})
+
+describe('기록', () => {
+  let h: Hub
+  let records: Records
+  beforeEach(() => {
+    h = setupHub()
+    h.clock.advance(100 * DAY)
+    h.register('id: w\nname: n\nproject: p\ntype: document\nlifetime: recurring\ndataPolicy: external_ok\nsteps:\n  - { id: a, kind: agent, goal: g }\n')
+    records = new Records(h.ctx)
+  })
+  afterEach(() => h.close())
+  const calls = () => h.db.prepare('SELECT * FROM tool_calls ORDER BY rowid').all() as Record<string, any>[]
+  const pre = (id: string, more = {}) => ({ session_id: 's1', tool_name: 'Bash', tool_input: { command: 'ls' }, tool_use_id: id, ...more })
+
+  test('살아 있는 업무 토큰은 가리고, 같은 모양의 파일 해시는 그대로 둔다', () => {
+    const [bridge, hook, hash] = [tokenOf(h), tokenOf(h, 'w', 'hook'), 'ab'.repeat(32)]
+    expect(records.clean(`HUB_HOOK_TOKEN=${hook}\n${hash}  a.txt`)).toBe(`HUB_HOOK_TOKEN=[가림]\n${hash}  a.txt`)
+    // 줄바꿈 없는 파일 둘을 함께 읽은 것과, 앞에 다른 글자가 붙은 것
+    expect(records.clean(bridge + hook)).not.toMatch(new RegExp(`${bridge}|${hook}`))
+    expect(records.clean(`f${hook}`)).not.toContain(hook)
+    expect(records.clean(hook.toUpperCase())).toBe('[가림]')
+  })
+
+  test('객체는 깊은 곳과 키의 이름까지 보고 가린다', () => {
+    const value = { a: [{ password: 'x1', headers: { Authorization: 'y1' } }, 'password=z1'], n: 3, ok: true, none: null, ['__proto__x']: 1 }
+    expect(records.cleanValue(value)).toEqual({
+      a: [{ password: '[가림]', headers: { Authorization: '[가림]' } }, 'password=[가림]'], n: 3, ok: true, none: null, ['__proto__x']: 1,
+    })
+  })
+
+  test('가린 뒤에 64KB로 자르므로 잘린 자리에 비밀값의 반쪽이 남지 않는다', () => {
+    const hook = tokenOf(h, 'w', 'hook')
+    for (let shift = 0; shift < 80; shift += 7) {
+      const output = `${'가'.repeat(10_900)}${'x'.repeat(shift)} ${hook} ${'끝'.repeat(100_000)}`
+      records.ended('w', { ...pre(`t${shift}`), tool_response: { stdout: output } }, 'done')
+      const { output: saved } = calls().at(-1)!
+      expect(Buffer.byteLength(saved)).toBeLessThanOrEqual(KB64)
+      expect(saved).toContain('생략')
+      for (let i = 0; i + 8 <= 64; i += 8) expect(saved).not.toContain(hook.slice(i, i + 8))
+      expect(saved).not.toContain('\uFFFD')
+    }
+  })
+
+  test('30일이 지난 기록만 지운다', async () => {
+    records.started('w', pre('old'), false)
+    records.agentStarted('w', { session_id: 's1', agent_id: 'old', agent_type: 'Explore' })
+    h.clock.advance(1)
+    records.started('w', pre('new'), false)
+    records.agentStarted('w', { session_id: 's1', agent_id: 'new', agent_type: 'Explore' })
+    h.clock.advance(30 * DAY - 1)
+    await records.deleteOld()
+    expect(calls().map((c) => c.tool_use_id)).toEqual(['new'])
+    expect(h.db.prepare('SELECT agent_id FROM subagent_runs').pluck().all()).toEqual(['new'])
+  })
+
+  test('한 번에 지우는 수보다 많아도 모두 지운다', async () => {
+    h.db.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1201)
+       INSERT INTO tool_calls (id, work_id, name, status, started_at) SELECT 'x' || i, 'w', 'Bash', 'done', 1 FROM n`,
+    ).run()
+    await records.deleteOld()
+    expect(calls()).toEqual([])
+  })
+
+  test('도구를 쓸 때마다 보는 조회는 표를 처음부터 훑지 않는다', () => {
+    const seen: string[] = []
+    const prepare = h.db.prepare.bind(h.db)
+    h.db.prepare = ((sql: string) => (seen.push(sql), prepare(sql))) as typeof h.db.prepare
+    records.started('w', pre('a'), false)
+    records.ended('w', { ...pre('a'), tool_response: 'x' }, 'done')
+    records.unfinished('w')
+    h.engine.toolsBlocked('w')
+    h.db.prepare = prepare
+    const plans = [...new Set(seen)].filter((sql) => /^\s*(SELECT|UPDATE|DELETE)/.test(sql)).map((sql) =>
+      (prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array<null>((sql.match(/\?/g) ?? []).length).fill(null)) as { detail: string }[]).map((p) => p.detail))
+    expect(plans.length).toBeGreaterThan(3)
+    expect(plans.flat().filter((d) => /^SCAN/.test(d) && !/CONSTANT ROW/.test(d))).toEqual([])
+    // 업무의 끝난 실행을 모두 읽지 않는다.
+    expect(plans.flat().join('\n')).toContain('runs_open')
+  })
+})

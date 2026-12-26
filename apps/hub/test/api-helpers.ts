@@ -4,6 +4,8 @@ import type { InjectOptions, LightMyRequestResponse } from 'fastify'
 import { expect, vi } from 'vitest'
 import { buildServer, type ServerDeps } from '../src/api/server.ts'
 import { Auth } from '../src/auth/auth.ts'
+import { Permissions } from '../src/session/permissions.ts'
+import { Records } from '../src/session/records.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
 export const ORIGIN = 'http://localhost:47801'
@@ -21,6 +23,7 @@ export function setupApi() {
       limits: { maxOpenSessions: 6, maxActiveSessions: 2, maxSubagentsPerWork: 2, ackTimeoutSec: 120 },
       sessions: { model: 'opus' },
     },
+    permissions: new Permissions({ ctx: h.ctx, transport: h.transport, engine: h.engine, records: new Records(h.ctx) }),
     kick, ready: async () => ({ problems: [] }),
   }
   const app = buildServer(deps)

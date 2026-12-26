@@ -81,6 +81,9 @@ export const TOOL_INPUTS = {
   fail_step: z.object({ ...step, reason: z.string() }),
 }
 
+/** Claude Code가 bridge의 도구에 붙이는 이름의 앞부분. plugin_<플러그인>_<서버>다(apps/bridge/marketplace). */
+export const BRIDGE_TOOL_PREFIX = 'mcp__plugin_hub-bridge_bridge__'
+
 /** hook이 보내는 입력에서 Hub가 쓰는 것. 이벤트마다 있는 항목이 달라 session_id 외에는 없을 수 있다. */
 export const hookInputSchema = z.object({
   session_id: id,

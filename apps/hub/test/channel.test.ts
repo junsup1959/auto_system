@@ -5,19 +5,17 @@ import { type HubMessage, hubMessageSchema, SESSION_CLOSE } from '@hub/protocol'
 import type { FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { WebSocket } from 'ws'
-import { buildServer } from '../src/api/server.ts'
-import { serveSessions, sessionUpgrade } from '../src/api/session.ts'
-import { Auth } from '../src/auth/auth.ts'
 import { writeTx } from '../src/db/lease.ts'
-import { Engine } from '../src/engine/engine.ts'
+import type { Engine } from '../src/engine/engine.ts'
 import { queueMessage } from '../src/engine/queue.ts'
 import { startHub } from '../src/hub.ts'
 import { openDb } from '../src/db/open.ts'
 import { hubPaths } from '../src/config.ts'
-import { ChannelTransport } from '../src/session/channel.ts'
+import type { ChannelTransport } from '../src/session/channel.ts'
 import { type Hub, setupHub } from './fakes.ts'
 import { until } from './processes.ts'
 import { makeRoot } from './server-client.ts'
+import { bootSessions, Bridge, bridges, type Message } from './session-client.ts'
 
 const ACK_SEC = 120
 const PING_MS = 10_000
@@ -31,92 +29,17 @@ steps:
   - { id: draft, kind: agent, goal: 보고서를 쓴다${more} }
 `
 
-type Message = Extract<HubMessage, { type: 'message' }>
-type Result = Extract<HubMessage, { type: 'result' }>
-
-/** bridge를 대신하는 ws 클라이언트 */
-class Bridge {
-  readonly ws: WebSocket
-  readonly got: HubMessage[] = []
-  code: number | undefined
-  private calls = 0
-  private readonly name: string
-
-  constructor(port: number, token: string, options: { autoPong?: boolean } = {}) {
-    this.name = `b${bridges.length}`
-    this.ws = new WebSocket(`ws://127.0.0.1:${port}/session`, { ...options, headers: { authorization: `Bearer ${token}` } })
-    this.ws.on('message', (data) => {
-      const raw = JSON.parse(String(data)) as unknown
-      const message = hubMessageSchema.parse(raw)
-      expect(message).toEqual(raw)
-      this.got.push(message)
-    })
-    this.ws.on('close', (code) => (this.code = code))
-    bridges.push(this)
-  }
-
-  opened(): Promise<void> {
-    return new Promise((resolve, reject) => void this.ws.once('open', resolve).once('error', reject))
-  }
-  send(message: object): void {
-    this.ws.send(JSON.stringify(message))
-  }
-  hello(instanceId = 'i1', sessionId = 's1', protocol = 1): void {
-    this.send({ type: 'hello', protocol, instanceId, sessionId, pid: 1, negotiated: '2025-11-25' })
-  }
-  get messages(): Message[] {
-    return this.got.filter((m) => m.type === 'message')
-  }
-  kinds(): string[] {
-    return this.messages.map((m) => m.meta.kind)
-  }
-  results(id: string): Result[] {
-    return this.got.filter((m): m is Result => m.type === 'result' && m.id === id)
-  }
-  message(kind: string): Promise<Message> {
-    return until(`${kind} 메시지`, () => this.messages.find((m) => m.meta.kind === kind), 5000)
-  }
-  async call(tool: string, args: object, id = `${this.name}-${++this.calls}`): Promise<Result> {
-    const before = this.results(id).length
-    this.send({ type: 'call', id, tool, args })
-    return until(`${tool}의 답`, () => this.results(id)[before], 5000)
-  }
-  ack(message: Message, id?: string): Promise<Result> {
-    return this.call('ack', { message_id: message.meta.message_id }, id)
-  }
-  closed(): Promise<number> {
-    return until('닫힘', () => this.code, 5000)
-  }
-}
-
 let h: Hub
 let app: FastifyInstance
 let channel: ChannelTransport
 let engine: Engine
 let port: number
 let errors: string[]
-let bridges: Bridge[]
 let sendMs: number | undefined
 
 /** 지금의 DB로 Hub의 세션 쪽을 띄운다. */
 async function boot(): Promise<void> {
-  channel = new ChannelTransport({
-    ctx: h.ctx, ackTimeoutSec: ACK_SEC, engine: () => engine, sendMs,
-    kick: () => void engine.tick().catch((error: unknown) => void errors.push(String(error))),
-    log: (what, error) => void errors.push(`${what} ${error === undefined ? '' : String(error)}`),
-  })
-  engine = new Engine({ ctx: h.ctx, works: h.works, artifacts: h.artifacts, runner: h.runner, transport: channel, workspaceRoot: h.dirs.workspaces })
-  app = buildServer({
-    ctx: h.ctx, auth: new Auth(h.ctx), tokens: h.tokens, works: h.works, engine, artifacts: h.artifacts,
-    settings: {
-      hub: { port: 0 }, web: { origins: ['http://localhost:1'] }, workspaceRoot: h.dirs.workspaces,
-      limits: { maxOpenSessions: 6, maxActiveSessions: 2, maxSubagentsPerWork: 2, ackTimeoutSec: ACK_SEC }, sessions: { model: 'opus' },
-    },
-    kick: () => {}, ready: async () => ({ problems: [] }), session: sessionUpgrade(channel, h.tokens),
-  })
-  serveSessions(app, h.ctx, channel)
-  await app.listen({ host: '127.0.0.1', port: 0 })
-  port = (app.server.address() as { port: number }).port
+  ({ channel, engine, app, port } = await bootSessions(h, { errors, sendMs, ackSec: ACK_SEC }))
 }
 async function shut(): Promise<void> {
   await app.close()
@@ -134,7 +57,7 @@ beforeEach(async () => {
   // 10초 간격의 확인만 시험이 돌린다.
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
   errors = []
-  bridges = []
+  bridges.length = 0
   sendMs = undefined
   h = setupHub()
   h.register(work())
@@ -203,7 +126,6 @@ describe('확인 메시지', () => {
     expect(row()).toMatchObject({ session_id: 's1', instance_id: 'i1', ready_at: null, status: 'checking' })
     await engine.tick()
     await expect(channel.send('w', { messageId: 'x', kind: 'note', body: 'b' })).rejects.toThrow('연결되어 있지')
-    await expect(channel.answerPermission('w', 'p', 'allow')).rejects.toThrow('연결되어 있지')
     expect(bridge.kinds()).toEqual(['probe'])
 
     expect(await bridge.ack(probe)).toMatchObject({ ok: true })
@@ -787,6 +709,57 @@ describe('세션의 시작과 끝', () => {
     expect(() => channel.sessionStarted('없음', 's', 'startup')).not.toThrow()
     channel.sessionEnded('없음', 's')
     expect(channel.detail('없음')).toBe('offline')
+  })
+})
+
+describe('Hub를 켠 직후의 자리', () => {
+  const HOLD = 10_000
+
+  test('앞의 세션이 끝났다고 알려지지 않았으면 10초 동안 다른 세션을 4409로 거절한다', async () => {
+    await ready()
+    await reboot()
+    channel.listening()
+    const second = await connect()
+    second.hello('i2', 's2')
+    expect(await second.closed()).toBe(SESSION_CLOSE.taken)
+    expect(row()).toMatchObject({ instance_id: 'i1', session_id: 's1' })
+    // 앞의 세션은 확인 없이 돌아온다. 그 뒤에 나가면 새 세션을 바로 받는다.
+    const first = await joined()
+    expect(channel.detail('w')).toBe('connected')
+    await leave(first)
+    await joined('i2', 's2')
+  })
+
+  test('10초가 지나면 받는다', async () => {
+    await ready()
+    await reboot()
+    channel.listening()
+    h.clock.advance(HOLD)
+    await joined('i2', 's2')
+  })
+
+  test('끝났다고 알린 세션의 자리는 바로 내준다. 연결이 먼저 끊겨도, Hub를 켠 뒤에 알려도 같다', async () => {
+    await leave(await ready())
+    channel.sessionEnded('w', 's1')
+    await reboot()
+    channel.listening()
+    const second = await ready('i2', 's2')
+    await reboot()
+    channel.listening()
+    channel.sessionEnded('w', 's2')
+    await joined('i3', 's3')
+    expect(second.code).toBe(1001)
+  })
+
+  test('/clear 뒤에 이어진 세션은 끝난 것이 아니다', async () => {
+    await ready()
+    channel.sessionEnded('w', 's1')
+    channel.sessionStarted('w', 's2', 'clear')
+    await reboot()
+    channel.listening()
+    const other = await connect()
+    other.hello('i2', 's9')
+    expect(await other.closed()).toBe(SESSION_CLOSE.taken)
   })
 })
 

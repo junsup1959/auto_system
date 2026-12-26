@@ -525,12 +525,12 @@ export class Works {
         db.prepare('UPDATE works SET purged_at = ? WHERE id = ?').run(clock.now(), workId)
         db.prepare(`UPDATE work_versions SET definition = '' WHERE work_id = ?`).run(workId)
         db.prepare(`UPDATE messages SET body = '' WHERE work_id = ?`).run(workId)
-        // 질문과 답은 대화다. 누가 언제 답했는지는 남긴다.
-        db.prepare(`UPDATE approvals SET payload = NULL, reason = NULL WHERE work_id = ? AND kind = 'decision'`).run(workId)
+        // 질문과 답은 대화이고 도구 승인에는 명령이 있다. 누가 언제 정했는지는 남긴다.
+        db.prepare(`UPDATE approvals SET payload = NULL, reason = NULL WHERE work_id = ? AND kind IN ('decision', 'tool')`).run(workId)
         db.prepare('DELETE FROM work_tokens WHERE work_id = ?').run(workId)
         // 사용량은 내용이 없는 숫자라 남긴다.
         db.prepare('DELETE FROM tool_calls WHERE work_id = ?').run(workId)
-        db.prepare('DELETE FROM subagent_runs WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)').run(workId)
+        db.prepare('DELETE FROM subagent_runs WHERE work_id = ?').run(workId)
         db.prepare('UPDATE runs SET request = NULL WHERE work_id = ?').run(workId)
         db.prepare('UPDATE steps SET result = NULL, feedback = NULL WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)').run(workId)
         db.prepare(`UPDATE artifacts SET path = '' WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)`).run(workId)

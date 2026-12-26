@@ -132,7 +132,7 @@ export function isKnownStatus(kind: Kind, status: string): boolean {
  * 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 바뀌면 딸린 것도 함께 바꾼다.
  * - 실패나 취소로 끝나면 끝나지 않은 단계와 메시지를 취소한다. 취소면 일하던 세션에 알릴 메시지를 넣는다.
  * - 성공으로 끝나면 보내지 않은 메모, 답, 묻기를 취소한다.
- * - 실패, 취소, needs_check가 되면 기다리던 승인을 무효로 한다.
+ * - 실패, 취소, needs_check가 되면 기다리던 승인을 무효로 한다. 도구 승인은 두고, 업무를 보관하거나 버릴 때 무효로 한다.
  */
 export function transition(
   ctx: Ctx,
@@ -183,6 +183,11 @@ export function transition(
       now,
     )
 
+    if (kind === 'work' && (to === 'archived' || to === 'trashed')) {
+      // 세션의 토큰이 폐기되어 판정을 전할 수 없다.
+      const asked = db.prepare(`SELECT id FROM approvals WHERE work_id = ? AND kind = 'tool' AND state = 'pending' ORDER BY rowid`).pluck().all(id)
+      for (const approval of asked as string[]) transition(ctx, 'approval', approval, 'invalidated', { reason: '업무를 더 하지 않습니다' })
+    }
     if (kind !== 'run') return
     const ended = `실행이 끝났습니다 (${to})`
     if (to === 'failed' || to === 'cancelled') {
@@ -214,7 +219,8 @@ export function transition(
     // 상태를 알 수 없는 동안에는 승인할 수 없다.
     if (to === 'failed' || to === 'cancelled' || to === 'needs_check') {
       const reason = to === 'needs_check' ? '실행을 확인해야 합니다' : ended
-      const pending = db.prepare(`SELECT id FROM approvals WHERE run_id = ? AND state = 'pending' ORDER BY rowid`).pluck().all(id)
+      // 도구 승인의 확인 창은 실행이 끝나도 터미널에 떠 있다. 사용자가 거절해 세션을 풀 수 있게 둔다.
+      const pending = db.prepare(`SELECT id FROM approvals WHERE run_id = ? AND kind <> 'tool' AND state = 'pending' ORDER BY rowid`).pluck().all(id)
       for (const approval of pending as string[]) transition(ctx, 'approval', approval, 'invalidated', { reason })
     }
   })()

@@ -15,6 +15,8 @@ import { LeaseLostError } from '../src/db/lease.ts'
 import { UnsupportedStep } from '../src/engine/steps/handler.ts'
 import { NotFound, Refused } from '../src/errors.ts'
 import { InvalidDefinition, VersionConflict } from '../src/works/works.ts'
+import { Permissions } from '../src/session/permissions.ts'
+import { Records } from '../src/session/records.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
 const ORIGIN = 'https://hub.example:8443'
@@ -43,6 +45,7 @@ beforeEach(() => {
       limits: { maxOpenSessions: 6, maxActiveSessions: 2, maxSubagentsPerWork: 2, ackTimeoutSec: 120 },
       sessions: { model: 'opus' },
     },
+    permissions: new Permissions({ ctx: hub.ctx, transport: hub.transport, engine: hub.engine, records: new Records(hub.ctx) }),
     kick: () => {}, ready: async () => ready, log: { write: (line) => void (log += line) },
   }
   app = buildServer(deps)

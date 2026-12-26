@@ -13,6 +13,7 @@ import type { Engine, ToolResult } from '../engine/engine.ts'
 import { NO_SESSION } from '../engine/messages.ts'
 import { queueMessage } from '../engine/queue.ts'
 import { transition } from '../engine/transition.ts'
+import type { Permissions } from './permissions.ts'
 
 /** 살아 있는지 확인하는 간격. 두 번 답이 없으면 끊으므로 멈춘 세션은 20~30초 뒤에 자리를 내놓는다. */
 const PING_MS = 10_000
@@ -28,6 +29,8 @@ const SEND_MS = 4000
 const REPROBE_MS = 5 * 60_000
 /** last_seen_at을 쓰는 가장 짧은 간격 */
 const SEEN_MS = 10_000
+/** Hub를 켠 뒤 앞의 세션에 자리를 남겨 두는 시간. bridge는 3초 안에 다시 연결하므로 두 번째 창이 먼저 붙지 못한다. (자체 결정) */
+const HOLD_MS = 10_000
 /** 업무마다 기억하는 답의 수와 답 하나, 요청 id의 글자 수. 업무 하나에 2 MB쯤이 상한이다. bridge는 요청을 60초까지만 다시 보낸다. */
 const MAX_RESULTS = 1000
 const MAX_RESULT = 2000
@@ -80,6 +83,8 @@ export interface ChannelOptions {
   ackTimeoutSec: number
   /** 엔진도 이 transport를 받아 만들므로 부를 때 가져온다. */
   engine(): Pick<Engine, 'ack' | 'askDecision' | 'completeStep' | 'failStep' | 'sessionChanged'>
+  /** 도구 승인도 이 transport로 답하므로 부를 때 가져온다. */
+  permissions(): Pick<Permissions, 'requested' | 'sessionOpened'>
   /** 엔진이 바로 다음 일을 하게 한다. */
   kick(): void
   log(what: string, error?: unknown): void
@@ -97,6 +102,9 @@ export class ChannelTransport implements SessionTransport {
   /** 업무마다 마지막 bridge에 준 답. 다시 연결해 같은 요청을 보내면 같은 답을 준다. */
   private readonly results = new Map<string, { instanceId: string; byCall: Map<string, { request: string; result: Result }> }>()
   private readonly seenAt = new Map<string, number>()
+  /** Hub를 켜기 전의 세션이 돌아올 자리. 업무 id -> instanceId */
+  private readonly reserved = new Map<string, string>()
+  private reservedUntil = 0
   private readonly timer: NodeJS.Timeout
   private rechecking = false
   private isClosed = false
@@ -115,6 +123,14 @@ export class ChannelTransport implements SessionTransport {
     this.timer.unref()
   }
 
+  /** 포트를 열 때 부른다. 끝났다고 알려지지 않은 세션의 자리를 HOLD_MS 동안 남겨 둔다. */
+  listening(): void {
+    const { db, clock } = this.ctx
+    this.reservedUntil = clock.now() + HOLD_MS
+    const rows = db.prepare('SELECT work_id, instance_id FROM sessions WHERE instance_id IS NOT NULL AND ended_at IS NULL').all()
+    for (const { work_id: workId, instance_id: instanceId } of rows as { work_id: string; instance_id: string }[]) this.reserved.set(workId, instanceId)
+  }
+
   get closed(): boolean {
     return this.isClosed
   }
@@ -130,7 +146,10 @@ export class ChannelTransport implements SessionTransport {
   }
 
   async answerPermission(workId: string, requestId: string, behavior: 'allow' | 'deny'): Promise<void> {
-    await this.post(this.connected(workId), { type: 'verdict', requestId, behavior })
+    // 물은 세션은 채널이 등록된 것이므로 확인 메시지에 답하기 전이라도 보낸다. 확인 창에 막혀 ack를 못 할 수도 있다.
+    const conn = this.links.get(workId)
+    if (!conn || this.detail(workId) === 'offline') throw new Error(NO_SESSION)
+    await this.post(conn, { type: 'verdict', requestId, behavior })
   }
 
   status(workId: string): 'offline' | 'connected' {
@@ -249,6 +268,7 @@ export class ChannelTransport implements SessionTransport {
   private alive(conn: Conn): void {
     if (!conn.session?.ended) return
     conn.session.ended = undefined
+    this.setEnded(conn.workId, null)
     this.settle(conn.workId)
   }
 
@@ -261,8 +281,21 @@ export class ChannelTransport implements SessionTransport {
     if (message.type === 'hello') return this.hello(conn, message)
     this.alive(conn)
     if (message.type === 'call') return this.call(conn, message)
-    // 터미널에도 확인 창이 떠 있어 사용자는 거기서 답할 수 있다.
-    this.opts.log(`도구 승인 요청은 아직 처리하지 않습니다: ${conn.workId}`)
+    this.permission(conn, message)
+  }
+
+  /** 저장한 뒤에 답한다. 답이 없으면 bridge가 다시 연결했을 때 같은 id로 다시 보낸다. */
+  private permission(conn: Conn, request: Extract<BridgeMessage, { type: 'permission_request' }>): void {
+    const { workId } = conn
+    try {
+      this.seen(workId)
+      this.opts.permissions().requested(workId, this.sessionKey(workId)!, request)
+    } catch (error) {
+      if (error instanceof LeaseLostError) throw error
+      // 터미널에도 확인 창이 떠 있어 사용자는 거기서 답할 수 있다.
+      return this.opts.log(`도구 승인 요청을 저장하지 못했습니다: ${workId}`, error)
+    }
+    this.post(conn, { type: 'result', id: request.id, ok: true, text: '' }).catch(() => {})
   }
 
   private hello(conn: Conn, { protocol, instanceId, sessionId }: Extract<BridgeMessage, { type: 'hello' }>): void {
@@ -276,9 +309,15 @@ export class ChannelTransport implements SessionTransport {
       this.opts.log(`이미 열린 세션이 있어 새 세션을 거절했습니다: ${workId}`)
       return this.drop(conn, SESSION_CLOSE.taken)
     }
-
     const { db, clock } = this.ctx
     const now = clock.now()
+    const expected = this.reserved.get(workId)
+    if (expected !== undefined && expected !== instanceId && now < this.reservedUntil) {
+      this.opts.log(`앞의 세션이 돌아올 수 있어 새 세션을 잠시 거절했습니다: ${workId}`)
+      return this.drop(conn, SESSION_CLOSE.taken)
+    }
+    this.reserved.delete(workId)
+
     const session = writeTx(this.ctx, (): NonNullable<Conn['session']> => {
       const row = this.row(workId)
       const same = row?.instance_id === instanceId
@@ -286,7 +325,7 @@ export class ChannelTransport implements SessionTransport {
       const current = (same && row.session_id) || sessionId
       db.prepare(
         `INSERT INTO sessions (work_id, session_id, status, instance_id) VALUES (?, ?, 'offline', ?)
-         ON CONFLICT (work_id) DO UPDATE SET session_id = excluded.session_id, instance_id = excluded.instance_id,
+         ON CONFLICT (work_id) DO UPDATE SET session_id = excluded.session_id, instance_id = excluded.instance_id, ended_at = NULL,
            ready_at = CASE WHEN ? THEN ready_at END`,
       ).run(workId, current, instanceId, Number(same))
       if (same && row.ready_at !== null) {
@@ -311,6 +350,7 @@ export class ChannelTransport implements SessionTransport {
     this.links.set(workId, conn)
     if (other) this.drop(other, SESSION_CLOSE.replaced)
     this.postProbe(conn)
+    this.opts.permissions().sessionOpened(workId, this.sessionKey(workId)!)
     this.announce(workId)
   }
 
@@ -445,7 +485,7 @@ export class ChannelTransport implements SessionTransport {
     writeTx(this.ctx, () => {
       db.prepare(
         `INSERT INTO sessions (work_id, session_id, status) VALUES (?, ?, 'offline')
-         ON CONFLICT (work_id) DO UPDATE SET session_id = excluded.session_id`,
+         ON CONFLICT (work_id) DO UPDATE SET session_id = excluded.session_id, ended_at = NULL`,
       ).run(workId, sessionId)
     })
     this.seen(workId)
@@ -454,15 +494,23 @@ export class ChannelTransport implements SessionTransport {
     conn.session.sessionId = sessionId
     conn.session.ended = undefined
     // 앞 세션이 받은 확인은 새 세션의 대화에 없다.
-    if (changed) this.repeatProbe(conn)
+    if (changed) {
+      this.repeatProbe(conn)
+      this.opts.permissions().sessionOpened(workId, this.sessionKey(workId)!)
+    }
     this.settle(workId)
   }
 
   /** 지금 세션의 끝이면 새 세션이 시작되거나, 이 세션이 요청이나 ENDED_MS 뒤의 pong으로 살아 있음을 보일 때까지 보내지 않는다. */
   sessionEnded(workId: string, sessionId: string): void {
+    if (this.row(workId)?.session_id !== sessionId) return
+    const now = this.ctx.clock.now()
+    // 창을 닫으면 연결이 SessionEnd보다 먼저 끊긴다.
+    this.setEnded(workId, now)
+    this.reserved.delete(workId)
     const conn = this.links.get(workId)
     if (conn?.session?.sessionId !== sessionId) return
-    conn.session.ended = { at: this.ctx.clock.now() }
+    conn.session.ended = { at: now }
     this.settle(workId)
   }
 
@@ -478,6 +526,10 @@ export class ChannelTransport implements SessionTransport {
     if (from !== undefined && from !== to) transition(this.ctx, 'session', workId, to)
   }
 
+  private setEnded(workId: string, at: number | null): void {
+    writeTx(this.ctx, () => void this.ctx.db.prepare('UPDATE sessions SET ended_at = ? WHERE work_id = ?').run(at, workId))
+  }
+
   /** 저장한 상태를 지금 연결에 맞추고 엔진에 알린다. */
   private settle(workId: string): void {
     const state = this.detail(workId)
@@ -490,7 +542,8 @@ export class ChannelTransport implements SessionTransport {
     this.opts.kick()
   }
 
-  private seen(workId: string): void {
+  /** 세션에서 무엇이든 왔다. 요청과 hook이 부른다. */
+  seen(workId: string): void {
     const now = this.ctx.clock.now()
     if (now - (this.seenAt.get(workId) ?? -Infinity) < SEEN_MS) return
     writeTx(this.ctx, () => void this.ctx.db.prepare('UPDATE sessions SET last_seen_at = ? WHERE work_id = ?').run(now, workId))
@@ -528,7 +581,7 @@ function parse(text: string | undefined): BridgeMessage | undefined {
     return undefined
   }
   const { success, data } = bridgeMessageSchema.safeParse(raw)
-  return success && !(data.type === 'call' && data.id.length > MAX_CALL_ID) ? data : undefined
+  return success && !(data.type !== 'hello' && data.id.length > MAX_CALL_ID) ? data : undefined
 }
 
 /** 오류에는 세션이 보낸 글이 그대로 들어갈 수 있어 자른다. */
