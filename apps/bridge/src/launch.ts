@@ -107,7 +107,7 @@ export function buildLaunch(input: LaunchInput): { args: string[]; settings: Set
     disableClaudeAiConnectors: true,
     disableBundledSkills: true,
     enableArtifact: false,
-    // 도구를 거부해도 내장 플러그인의 안내문은 문맥에 들어온다. 다른 플러그인의 설정과는 키마다 합쳐진다.
+    // 도구를 거부해도 내장 플러그인의 안내문은 문맥에 들어온다. 공식 문서에 없는 id라(설치된 CLI의 기록에서 확인) CLI를 올리면 /mcp로 다시 본다.
     enabledPlugins: { 'claude-platform@builtin': false },
     env: {
       CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: String(maxSubagents),
