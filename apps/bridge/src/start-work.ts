@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:net'
+import { connect, createServer } from 'node:net'
 import { basename, delimiter, join, resolve } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
 import { DEFAULT_HUB_PORT, type HubSessions, hubSessionsSchema, type Launch, launchRefusalSchema, launchSchema, parseYaml } from '@hub/protocol'
@@ -17,6 +17,12 @@ const MARKETPLACE = join(REPO, 'apps', 'bridge', 'marketplace')
 const MIN_VERSION = [2, 1, 358]
 const HUB_TIMEOUT_MS = 5000
 const CLAUDE_TIMEOUT_MS = 60_000
+/** 잠금을 쥔 창이 답할 때까지. 창을 여는 동안 잠깐 바쁠 수 있다. */
+const GREETING_TIMEOUT_MS = 3000
+/** 잠금을 쥔 쪽이 보내는 글. 이름만 같은 다른 프로그램을 열린 창으로 보지 않게 한다. */
+const GREETING = 'hub-work-lock 1\n'
+/** 물어보는 사이에 앞의 창이 끝났을 때 다시 잠그는 횟수 */
+const LOCK_TRIES = 5
 /** 업무 정의의 id와 같은 규칙. 폴더 이름과 새 창의 명령에 들어간다. */
 const WORK_ID = /^[a-z0-9][a-z0-9-]*$/
 
@@ -170,10 +176,10 @@ function checkEnv(env: NodeJS.ProcessEnv): void {
 /**
  * 세션을 바꾸는 변수를 물려주지 않아 어느 창에서 열어도 같다.
  * OTEL_*는 지시문까지 기록하거나 다른 곳으로 보낼 수 있다. 다른 Claude Code 세션이 물려준 CLAUDE_*에는 hook을 끄는 것(CLAUDE_CODE_SIMPLE)과
- * 그 세션의 id와 통신 토큰이 있다. Git Bash의 위치는 사용자가 정하는 것이라 남긴다.
+ * 그 세션의 id와 통신 토큰이 있다. ANTHROPIC_*는 모델을 바꾸거나 요청에 헤더를 더한다. Git Bash의 위치는 사용자가 정하는 것이라 남긴다.
  */
 function cleanEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const inherited = /^(?:(?:OTEL|HUB|CLAUDE)_|CLAUDECODE$|AI_AGENT$|WORK_ID$|WORK_TOKEN_FILE$)/i
+  const inherited = /^(?:(?:OTEL|HUB|CLAUDE|ANTHROPIC)_|CLAUDECODE$|AI_AGENT$|WORK_ID$|WORK_TOKEN_FILE$)/i
   return Object.fromEntries(Object.entries(base).filter(([name]) => !inherited.test(name) || name.toUpperCase() === 'CLAUDE_CODE_GIT_BASH_PATH'))
 }
 
@@ -183,17 +189,45 @@ function cleanEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  */
 async function lockWork(root: string, workId: string): Promise<() => void> {
   const key = JSON.stringify([realpathSync.native(root).toLowerCase(), workId])
-  const server = createServer((socket) => socket.destroy())
-  try {
-    server.listen(`\\\\.\\pipe\\hub-work-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`)
-    await once(server, 'listening')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw new CannotStart(`업무를 잠그지 못했습니다: ${reasonOf(error)}`)
-    throw new AlreadyOpen(`이 업무를 연 창이 이미 있습니다: ${workId}. 폴더 신뢰를 묻고 있는 창이 있는지 보세요`)
+  const pipe = `\\\\.\\pipe\\hub-work-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`
+  for (let tries = 1; ; tries++) {
+    // 붙은 쪽의 오류는 잠금과 관계없다. 받는 곳이 없으면 세션을 기다리던 이 프로세스가 끝난다.
+    const server = createServer((socket) => void socket.on('error', () => {}).end(GREETING, () => socket.destroy()))
+    try {
+      server.listen(pipe)
+      await once(server, 'listening')
+      server.on('error', () => {})
+      return () => void server.close()
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw new CannotStart(`업무를 잠그지 못했습니다: ${reasonOf(error)}`)
+    }
+    const holder = await askHolder(pipe)
+    if (holder === 'window') throw new AlreadyOpen(`이 업무를 연 창이 이미 있습니다: ${workId}. 폴더 신뢰를 묻고 있는 창이 있는지 보세요`)
+    if (holder === 'other' || tries === LOCK_TRIES) {
+      throw new CannotStart(`업무를 잠그지 못했습니다. 이 잠금의 이름을 쓰는 다른 프로그램이 있거나, 먼저 연 창이 답하지 않습니다: ${pipe}`)
+    }
   }
-  // 잠근 뒤의 오류(다른 프로그램이 붙다 실패한 것)는 잠금과 관계없다. 받는 곳이 없으면 세션을 기다리던 이 프로세스가 끝난다.
-  server.on('error', () => {})
-  return () => void server.close()
+}
+
+/** 잠금을 쥔 것이 업무를 연 창인지 묻는다. gone은 그사이 끝난 것이다. */
+function askHolder(pipe: string): Promise<'window' | 'other' | 'gone'> {
+  return new Promise((resolve) => {
+    let text = ''
+    const socket = connect(pipe)
+    const done = (holder: 'window' | 'other' | 'gone') => {
+      clearTimeout(limit)
+      socket.destroy()
+      resolve(holder)
+    }
+    const limit = setTimeout(() => done('other'), GREETING_TIMEOUT_MS)
+    socket.setEncoding('utf8').on('data', (chunk) => {
+      text += chunk
+      if (text.length >= GREETING.length) done(text === GREETING ? 'window' : 'other')
+    })
+    // 아무 글 없이 닫혔으면 끝나는 중인 창일 수 있어 다시 잠가 본다.
+    socket.on('close', () => done(text === '' ? 'gone' : 'other'))
+    socket.on('error', (error: NodeJS.ErrnoException) => done(error.code === 'ENOENT' ? 'gone' : 'other'))
+  })
 }
 
 const portSchema = z.object({ hub: z.object({ port: z.int().min(0).max(65535).default(DEFAULT_HUB_PORT) }).prefault({}) })

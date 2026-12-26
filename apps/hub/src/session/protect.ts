@@ -31,7 +31,7 @@ export async function protectFolder(path: string): Promise<void> {
   mkdirSync(dir, { recursive: true })
   // icacls는 junction 너머까지 바꾸고 읽는다.
   const link = readdirSync(dir, { recursive: true, withFileTypes: true }).find((entry) => entry.isSymbolicLink())
-  if (link) throw new Refused(`링크가 있어 권한을 바꾸지 않았습니다. 링크를 지우세요: ${join(link.parentPath, link.name)}`)
+  if (link) throw new Refused(`링크가 있어 권한을 바꾸지 않았습니다. 링크를 지우고 Hub를 다시 켜세요: ${join(link.parentPath, link.name)}`)
 
   const { stdout } = await system('whoami.exe', ['/user', '/fo', 'csv', '/nh'])
   const user = /S-1-[\d-]+/.exec(stdout)?.[0]

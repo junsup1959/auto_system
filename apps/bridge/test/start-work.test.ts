@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { type AddressInfo, createServer as createPipe } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -92,6 +93,8 @@ test('새 세션을 연다: 인자가 그대로 도착하고 설정 파일에는
     OTEL_LOG_USER_PROMPTS: '1', otel_resource_attributes: 'x', HUB_WINDOW_ID: 'old',
     // 다른 Claude Code 세션 안에서 띄우면 물려받는다. SIMPLE은 hook과 플러그인을 끈다.
     CLAUDECODE: '1', claude_code_simple: '1', CLAUDE_CODE_SESSION_ID: 'x', CLAUDE_EFFORT: 'low', AI_AGENT: 'x', CLAUDE_CODE_GIT_BASH_PATH: 'C:\\g\\bash.exe',
+    // 모델을 바꾸거나 요청에 헤더를 더한다.
+    ANTHROPIC_DEFAULT_OPUS_MODEL: 'x', anthropic_custom_headers: 'x', ANTHROPIC_MODEL: 'x',
   })
   expect(await startWork('w', options())).toBe(7)
 
@@ -112,7 +115,7 @@ test('새 세션을 연다: 인자가 그대로 도착하고 설정 파일에는
     'OTEL_EXPORTER_OTLP_HEADERS', 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT', 'OTEL_EXPORTER_OTLP_LOGS_PROTOCOL', 'OTEL_LOGS_EXPORTER', 'OTEL_METRICS_EXPORTER',
   ])
   for (const call of calls()) {
-    expect(Object.keys(call.env).filter((name) => /^(claude|ai_agent)/i.test(name) && name !== 'CLAUDE_CODE_ENABLE_TELEMETRY')).toEqual(['CLAUDE_CODE_GIT_BASH_PATH'])
+    expect(Object.keys(call.env).filter((name) => /^(claude|anthropic|ai_agent)/i.test(name) && name !== 'CLAUDE_CODE_ENABLE_TELEMETRY')).toEqual(['CLAUDE_CODE_GIT_BASH_PATH'])
   }
   for (const text of [settings, printed.join('\n'), JSON.stringify(calls().map((call) => call.args))]) expect(text).not.toContain('hook-w')
 })
@@ -214,10 +217,33 @@ test('시작 스크립트가 강제로 끝나면 다시 열 수 있다', async (
     const ended = new Promise((resolve) => child.on('exit', resolve))
     child.kill('SIGKILL')
     await ended
+    // 가짜 세션은 아직 떠 있다. 잠금이 풀린 것은 시작 스크립트가 끝났기 때문이다.
+    const again = startWork('w', options())
+    await until(() => sessions().length === 2)
+    release()
+    expect(await again).toBe(0)
   } finally {
+    child.kill('SIGKILL')
     release()
   }
-  expect(await startWork('w', options())).toBe(0)
+})
+
+test('다른 프로그램이 잠금의 이름을 쓰고 있으면 열린 창으로 보지 않는다', async () => {
+  addWork('a')
+  addWork('b')
+  const key = JSON.stringify([realpathSync.native(root).toLowerCase(), 'a'])
+  const greet = ['', 'hello\n']
+  const pipe = createPipe((socket) => void socket.on('error', () => {}).end(greet.shift()))
+  await new Promise<void>((resolve) => pipe.listen(`\\\\.\\pipe\\hub-work-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`, resolve))
+  try {
+    await expect(startWork('a', options())).rejects.toThrow('다른 프로그램')
+    const opened: string[] = []
+    expect(await startAll({ ...options(), open: async (id) => void opened.push(id) })).toBe(1)
+    expect(opened).toEqual(['b'])
+    expect(printed.join('\n')).toMatch(/a: 열지 못했습니다. .*다른 프로그램/)
+  } finally {
+    await new Promise((resolve) => pipe.close(resolve))
+  }
 })
 
 test('Hub의 답 하나가 이상한 것은 Hub가 꺼진 것이 아니다', async () => {

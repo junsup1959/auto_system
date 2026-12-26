@@ -77,6 +77,6 @@ test('안에 링크가 있으면 링크 너머의 권한을 바꾸지 않고 거
   mkdirSync(join(tmp, '.run'))
   symlinkSync(other, join(tmp, '.run', 'w'), 'junction')
   const before = rights(other)
-  await expect(protectFolder(join(tmp, '.run'))).rejects.toThrow('링크')
+  await expect(protectFolder(join(tmp, '.run'))).rejects.toThrow(/링크를 지우고 Hub를 다시 켜세요: .*\.run.*w$/)
   expect(rights(other)).toEqual(before)
 })
