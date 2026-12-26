@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: 실시간 이벤트 `/ws`를 더했다. 앞서 프로젝트, 업무, 실행, 승인, 산출물, snapshot의 HTTP API와 그 규격(`api.ts`), `Works`의 조회와 복제 함수를 더했다. 내부 주소와 Host, Origin, `Expect` 검사를 좁혔다. HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`, `Auth`, `hubPaths`, `releaseLease`를 더했다.
+변경 요약: 실시간 이벤트 `/ws`를 더했고, 서버를 닫을 때 끝나지 않는 연결을 2초 뒤에 끊는다. 앞서 프로젝트, 업무, 실행, 승인, 산출물, snapshot의 HTTP API와 그 규격(`api.ts`), `Works`의 조회와 복제 함수를 더했다. 내부 주소와 Host, Origin, `Expect` 검사를 좁혔다. HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`, `Auth`, `hubPaths`, `releaseLease`를 더했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. HTTP 서버를 만드는 `buildServer`와 그 API는 있지만 이를 여는 프로세스는 없다. 지시 보내기(`/api/works/:id/messages`), bridge 도구, hook은 아직 없다.
 
@@ -116,6 +116,7 @@
 
 - 본문은 `application/json`만, 1 MiB까지 받는다. 모르는 키가 있으면 거절한다.
 - 모든 응답에 `X-Content-Type-Options: nosniff`와 `Cache-Control: no-store`가 있다. 예외는 서버를 닫는 동안 이미 열려 있던 연결로 온 요청에 Fastify가 보내는 503이다.
+- 서버를 닫기 시작하면 2초 안에 끝난 요청은 답을 받고, 그때까지 끝나지 않은 연결은 답 없이 끊는다. 다 보내지 않은 요청, 아무것도 보내지 않은 연결, 내려받는 중인 산출물도 같다.
 - 오류의 본문은 `{ "error": "<이유>", "problems"?: [{ "path", "message" }] }`다. 받은 값과 모르는 키의 이름은 옮기지 않는다.
 
 | 상태 | 뜻 |
@@ -222,11 +223,17 @@
 
 | 닫기 코드 | 상황 | 화면이 할 일 |
 |---|---|---|
-| 4401 (`SIGNED_OUT_CODE`) | 로그아웃했거나 로그인 기한이 지남. 로그아웃은 바로, 기한은 다음 이벤트를 보내기 전이나 30초 확인 때 끊는다 | 로그인 화면 |
+| 4401 (`SIGNED_OUT_CODE`) | 열려 있는 동안 로그아웃했거나 로그인 기한이 지남. 로그아웃은 바로, 기한은 다음 이벤트를 보내기 전이나 30초 확인 때 끊는다 | 로그인 화면 |
 | 1001 | Hub를 닫음 | 마지막 `seq`로 다시 연결 |
 | 1009 | 1 KiB보다 큰 메시지를 보냄 | |
 | 1011 | 이벤트를 읽거나 보내다 오류. 이유는 로그에 있다 | 마지막 `seq`로 다시 연결 |
-| 1006 (끊김) | 30초마다 보내는 ping에 다음 확인까지 답하지 않음 | 마지막 `seq`로 다시 연결 |
+| 1006 (닫기 코드 없이 끊김) | 위의 표로 연결을 거절함(401, 503 포함), 30초마다 보내는 ping에 다음 확인까지 답하지 않음, 끊겠다고 알린 뒤 2초 안에 답하지 않음, 네트워크가 끊기거나 Hub가 꺼짐 | 아래 순서 |
+
+브라우저의 화면은 거절한 HTTP 상태를 볼 수 없고 모두 1006으로 보인다. 그래서 1006이거나 연결하지 못했으면 바로 다시 연결하지 않고 아래 순서를 따른다. 그러지 않으면 로그인 기한이 지난 화면이 끝없이 다시 연결한다.
+
+1. `GET /api/me`를 먼저 부른다.
+2. 401이면 로그인 화면으로 간다.
+3. 200이거나 답이 없으면 기다렸다가 마지막 `seq`로 다시 연결한다. 실패할 때마다 기다리는 시간을 늘린다.
 
 끊겠다고 알린 뒤 2초 안에 답이 없으면 연결을 없앤다. 연결과 거절은 로그에 남기지 않고 내부 오류만 남긴다.
 
@@ -652,7 +659,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | 업무 id 100자, 실행 지시 10000자, `Idempotency-Key` 100자 (자체 결정) | 업무 id는 폴더 이름과 주소에 쓰고, 지시는 줄이지 않고 세션에 보낸다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | `@hub/protocol`의 `exports`에 `./api` | 화면이 Node 모듈을 쓰는 다른 파일 없이 API 규격만 가져온다. 부작용은 없다 | https://nodejs.org/docs/latest-v24.x/api/packages.html#subpath-exports | `exports`에 하위 경로를 적으면 적은 경로만 가져올 수 있다. |
 
-아래는 실시간 이벤트의 설정이다(`apps/hub/src/api/events.ts`). 이 프로세스에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 고친다. 확인 날짜는 2026-12-26이다.
+아래는 실시간 이벤트와 서버를 닫을 때의 설정이다(`apps/hub/src/api/events.ts`, `server.ts`). 이 프로세스에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 고친다. 확인 날짜는 2026-12-26이다.
 
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|
@@ -668,6 +675,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | 30초마다 ping과 로그인 확인 (자체 결정) | 끊긴 것을 모르는 연결과 기한이 지난 로그인을 정리한다. 부작용은 1분 안에 1 MiB를 받지 못하는 느린 기기가 끊겼다가 다시 이어받는 것이다 | https://www.rfc-editor.org/rfc/rfc6455.txt (5.5.2, 5.5.3) | ping을 받으면 가능한 한 빨리 pong으로 답해야 한다. 연결이 살아 있는지 확인하는 데 쓸 수 있다. |
 | 닫기 코드 4401(값은 자체 결정), 1001, 1011 | 화면이 다시 연결할지 로그인할지 구분한다 | https://www.rfc-editor.org/rfc/rfc6455.txt (7.4.1, 7.4.2) | 1001은 서버가 내려감, 1009는 너무 큰 메시지, 1011은 서버의 예상하지 못한 오류다. 4000~4999는 응용 프로그램이 정해 쓴다. |
 | 서버를 닫을 때 `onClose`가 아니라 `preClose`에서 연결을 끊음 | `onClose`는 모든 연결이 끝난 뒤에 불려, 열린 WebSocket이 있으면 서버가 닫히지 않는다 | https://fastify.dev/docs/latest/Reference/Hooks/#preclose | `preClose`는 서버가 듣기를 멈추기 전에 부르며, WebSocket처럼 닫기를 막는 것을 정리하는 데 쓴다. |
+| 서버를 닫기 시작하고 2초 뒤에 남은 모든 연결을 끊음 (값은 자체 결정) | 로그인하지 않은 쪽도 요청을 다 보내지 않는 것만으로 Hub가 닫히지 못하게 할 수 있다. `closeAllConnections()`는 WebSocket으로 바꾼 연결을 빼놓으므로 연결을 직접 센다. 부작용은 2초보다 오래 걸리는 내려받기가 끊기는 것이다 | https://nodejs.org/docs/latest-v24.x/api/http.html#servercloseallconnections | `close()`는 요청 중이 아닌 연결만 닫는다. `closeAllConnections()`는 요청 중인 연결도 닫지만 WebSocket처럼 다른 프로토콜로 바꾼 소켓은 없애지 않는다. |
 | 이벤트를 `iterate()`로 한 건씩 읽음 | 큰 이벤트 200건을 한꺼번에 메모리에 올리지 않고, 가득 차면 바로 그만둔다 | https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md | 행을 하나씩 돌려주며, 예제가 도중에 `break`로 그만둔다. |
 
 아래는 `limits`의 기본값이다(`apps/hub/src/config.ts`, `engine/engine.ts`). 설정 파일의 `limits`로 바꾸고, `Engine`에는 `limits`로 넘긴다. PC 설정은 바꾸지 않는다.

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { request } from 'node:http'
-import { connect as connectTcp } from 'node:net'
+import { connect as connectTcp, type Socket } from 'node:net'
 import { setImmediate, setTimeout } from 'node:timers/promises'
 import { SIGNED_OUT_CODE, type StreamMessage, streamMessageSchema } from '@hub/protocol'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
@@ -480,5 +480,45 @@ describe('끊기', () => {
     expect(client.code).toBe(1001)
     // 닫은 뒤의 커밋도 문제가 없다.
     emit()
+  })
+
+  const upgradeLines = Object.entries({ ...headers, ...UPGRADE }).map(([name, value]) => `${name}: ${value}`).join('\r\n')
+  test.each<[string, string]>([
+    ['다 보내지 않은 연결 요청', `GET /ws HTTP/1.1\r\n${upgradeLines}\r\n`],
+    ['다 보내지 않은 보통 요청', 'GET /api/me HTTP/1.1\r\nhost: x\r\n'],
+    ['본문을 다 보내지 않은 로그인', `POST /api/auth/login HTTP/1.1\r\nhost: ${headers.host}\r\norigin: ${ORIGIN}\r\ncontent-type: application/json\r\ncontent-length: 9\r\n\r\n{`],
+    ['아무것도 보내지 않은 연결', ''],
+  ])('서버를 닫으면 끝나지 않는 요청이 있어도 끝난다: %s', async (_name, text) => {
+    const accepted = new Promise<Socket>((resolve) => api.app.server.once('connection', resolve))
+    const client = connectTcp(port, '127.0.0.1', () => void client.write(text))
+    client.on('error', () => {})
+    const gone = new Promise((resolve) => client.on('close', resolve))
+    try {
+      const server = await accepted
+      await until(() => server.bytesRead === Buffer.byteLength(text))
+      await api.app.close()
+      await gone
+    } finally {
+      client.destroy()
+    }
+  })
+
+  test('서버를 닫는 동안 끝난 요청은 답을 받고, 남은 기한을 기다리지 않는다', async () => {
+    const work = Promise.withResolvers<{ problems: [] }>()
+    const ready = vi.spyOn(api.deps, 'ready').mockReturnValue(work.promise)
+    const [set, clear] = [vi.spyOn(globalThis, 'setTimeout'), vi.spyOn(globalThis, 'clearTimeout')]
+    const answer = new Promise<number>((resolve, reject) => {
+      request({ host: '127.0.0.1', port, path: '/internal/ready', agent: false }, (res) => {
+        res.resume().on('end', () => resolve(res.statusCode!))
+      }).on('error', reject).end()
+    })
+    await until(() => ready.mock.calls.length === 1)
+    const closing = api.app.close()
+    const graces = () => set.mock.results.filter((_, i) => set.mock.calls[i]![1] === 2000).map((r) => r.value)
+    await until(() => graces().length === 1)
+    work.resolve({ problems: [] })
+    expect(await answer).toBe(200)
+    await closing
+    expect(clear.mock.calls.flat()).toContain(graces()[0])
   })
 })

@@ -19,8 +19,8 @@ const MAX_REPLAY = 10_000
 /** 사용자는 1명이다. 기기마다 창을 여러 개 열어도 남고, 모두 멈춰도 쌓이는 것은 20 MiB쯤이다. */
 const MAX_CLIENTS = 20
 const PING_MS = 30_000
-/** 끊겠다고 알린 뒤 답을 기다리는 시간. 지나면 연결을 없앤다. */
-const CLOSE_MS = 2000
+/** 끊겠다고 알린 뒤나 서버를 닫기 시작한 뒤 기다리는 시간. 지나면 연결을 없앤다. */
+export const CLOSE_MS = 2000
 
 interface Client {
   ws: WebSocket

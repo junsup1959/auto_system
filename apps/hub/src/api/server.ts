@@ -1,6 +1,7 @@
 // Hub의 HTTP 서버. 경로를 부르기 전의 검사와 오류의 답을 한곳에서 한다.
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Socket } from 'node:net'
 import { emptyBodySchema, loginBodySchema, type Me, type Problem } from '@hub/protocol'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 import type { ArtifactStore } from '../artifacts/store.ts'
@@ -12,7 +13,7 @@ import { UnsupportedStep } from '../engine/steps/handler.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
 import { answerSocket, checkRequest, clientIp, HEADERS, sessionCookie } from './boundary.ts'
-import { attachEvents } from './events.ts'
+import { attachEvents, CLOSE_MS } from './events.ts'
 import { BadRequest, parseBody, StoredDefinition } from './parse.ts'
 import { runRoutes } from './runs.ts'
 import { workRoutes } from './works.ts'
@@ -160,8 +161,22 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
 
   const events = attachEvents(app, deps)
   ctx.onCommit = events.notify
-  // onClose는 서버가 모든 연결이 끝나기를 기다린 뒤에 부른다. 열린 WebSocket이 있으면 그때가 오지 않는다.
-  app.addHook('preClose', async () => events.close())
+  // 서버는 모든 연결이 끝나야 닫힌다. 요청을 다 보내지 않는 연결은 스스로 끝나지 않으므로 기한 뒤에 끊는다.
+  // closeAllConnections는 WebSocket으로 바꾼 연결을 빼놓아 직접 센다.
+  const sockets = new Set<Socket>()
+  app.server.on('connection', (socket: Socket) => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+  })
+  let grace: NodeJS.Timeout | undefined
+  // onClose는 모든 연결이 끝난 뒤에 부르므로 그 전에 끊기 시작한다.
+  app.addHook('preClose', async () => {
+    events.close()
+    grace = setTimeout(() => {
+      for (const socket of sockets) socket.destroy()
+    }, CLOSE_MS)
+  })
+  app.addHook('onClose', async () => clearTimeout(grace))
 
   app.get('/internal/health', async () => ({ ok: true }))
   app.get('/internal/ready', async (_request, reply) => {
