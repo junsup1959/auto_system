@@ -29,7 +29,9 @@ const OPENED = /(?:\\{0,16}["']|\\{1,16}u002[27])$/
 /** JSON 안의 줄바꿈은 글자 n이라 단어의 가운데로 보인다. */
 const API_KEY = /(?:(?<![A-Za-z0-9])|(?<=\\(?:[nrtbf]|u[0-9a-f]{4})))(?:gh[pousr]_(?=[A-Za-z0-9])|github_pat_(?=\w)|sk-(?=[\w-]{8}))/g
 const PRIVATE_KEY = /-----BEGIN ([A-Z0-9 ]{0,40})PRIVATE KEY( BLOCK)?-----/g
-const SECRET_NAME = /passw(?:or)?d|^authorization$/i
+const SECRET_NAME = /passw(?:or)?d|authorization$/i
+/** 따옴표가 있는 이름 뒤에 그대로 적힌 JSON의 값 */
+const LITERAL = /(?:null|true|false|-?\d[\d.eE+-]{0,40})(?=\s{0,20}[,}\]])/y
 
 type IsToken = (hex: string) => boolean
 
@@ -48,7 +50,7 @@ export function redact(text: string, isToken: IsToken = () => false): string {
   })
   out = replaceFrom(out, PASSWORD, (t, m) => {
     const from = m.index + m[0].length
-    const end = m[1] === undefined ? next(t, /[\s;&|]/g, from) : quoteEnd(t, from, m[1])
+    const end = m[1] === undefined ? Math.max(listEnd(t, from), next(t, /[\s;&|]/g, from)) : quoteEnd(t, from, m[1])
     return [m[0].slice(0, m[0].length - (m[1]?.length ?? 0)) + (m[1] !== undefined || end > from ? MASK : ''), end]
   })
   out = replaceFrom(out, AUTHORIZATION, (t, m) => {
@@ -58,8 +60,12 @@ export function redact(text: string, isToken: IsToken = () => false): string {
       // 모르는 방식은 값이 여러 단어일 수 있어 닫는 따옴표나 줄의 끝까지 가린다.
       const quote = m[2] ?? (m[1] === undefined ? OPENED.exec(t.slice(Math.max(0, m.index - 21), m.index))?.[0] : undefined)
       if (quote === undefined) {
-        // 이름에만 따옴표가 있으면 JSON의 null이나 숫자다. 같은 줄의 나머지는 남긴다.
-        end = next(t, m[1] === undefined ? /[\r\n]/g : /[,}\]\r\n]/g, from)
+        const list = listEnd(t, from)
+        LITERAL.lastIndex = from
+        // JSON의 목록이나 null, 숫자면 같은 줄의 나머지는 남긴다.
+        if (m[1] !== undefined && list > from) end = list
+        else if (m[1] !== undefined && LITERAL.test(t)) end = LITERAL.lastIndex
+        else end = Math.max(list, next(t, /[\r\n]/g, from))
       } else {
         const closed = quoteEnd(t, from, quote)
         end = closed >= from + quote.length && t.slice(closed - quote.length, closed) === quote ? closed - quote.length : closed
@@ -95,6 +101,20 @@ function quoteEnd(text: string, from: number, quote: string): number {
   for (let m = stop.exec(text); m; m = stop.exec(text)) {
     if (m[0] === quote) return stop.lastIndex
     if (m[0] === '\n' || m[0] === '\r') return m.index
+  }
+  return text.length
+}
+
+/** from에서 시작하는 [ ]나 { }의 뒤. 여러 줄일 수 있다. 시작하지 않으면 from이고, 닫히지 않으면 잘린 것이라 글의 끝이다. */
+function listEnd(text: string, from: number): number {
+  if (text[from] !== '[' && text[from] !== '{') return from
+  const token = /\\{0,16}["']|\\{1,16}u002[27]|[[\]{}]/g
+  token.lastIndex = from
+  let depth = 0
+  for (let m = token.exec(text); m; m = token.exec(text)) {
+    if (m[0] === '[' || m[0] === '{') depth++
+    else if (m[0] !== ']' && m[0] !== '}') token.lastIndex = quoteEnd(text, token.lastIndex, m[0])
+    else if (--depth === 0) return token.lastIndex
   }
   return text.length
 }
@@ -174,7 +194,8 @@ export class Records {
       if (typeof v !== 'object' || v === null) return v
       return Object.fromEntries(
         Object.entries(v).map(([key, item]) => {
-          const secret = SECRET_NAME.test(key) && (typeof item === 'string' || typeof item === 'number')
+          // 헤더의 값은 목록일 때가 많다.
+          const secret = SECRET_NAME.test(key) && item !== null && typeof item !== 'boolean'
           return [redact(key, isToken), secret ? MASK : walk(item, depth + 1)]
         }),
       )

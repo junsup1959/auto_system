@@ -35,6 +35,19 @@ describe('redact', () => {
     [String.raw`\u0022authorization\u0022:\u0022Bearer secret\u0022`, String.raw`\u0022authorization\u0022:\u0022Bearer [가림]\u0022`],
     ['{"authorization": null, "a": 1}', '{"authorization": [가림], "a": 1}'],
     ['[{"Authorization":123},{"a":[1]}]', '[{"Authorization":[가림]},{"a":[1]}]'],
+    ...([
+      ['{"Authorization":["AWS4 Credential=secret, Signature=secret2"],"a":1}', '{"Authorization":[가림],"a":1}'],
+      ['{"Authorization":["x","Bearer secret"]}', '{"Authorization":[가림]}'],
+      ['{"Authorization": AWS4 Credential=a, Signature=secret2}', '{"Authorization": [가림]'],
+      ['{"Authorization":true,"a":1}', '{"Authorization":[가림],"a":1}'],
+      ['{"password": ["secret", "secret"], "a": 1}', '{"password": [가림], "a": 1}'],
+      ['{"password":{"value": "secret ]}", "b": ["secret"]}, "a": 1}', '{"password":[가림], "a": 1}'],
+    ] as [string, string][]).flatMap(([text, clean]) => [[text, clean], [text.replaceAll('"', '\\"'), clean.replaceAll('"', '\\"')]] as [string, string][]),
+    // 여러 줄로 적은 목록과 끝이 잘린 목록
+    ['{\n  "Authorization": [\n    "Bearer secret"\n  ],\n  "a": 1\n}', '{\n  "Authorization": [가림],\n  "a": 1\n}'],
+    ["{ password: [\n  'secret', 'secret' ], a: 1 }", '{ password: [가림], a: 1 }'],
+    ['"password": [\n"secret",\n"secret', '"password": [가림]'],
+    ['Authorization:[Bearer secret] X:1\nb', 'Authorization:[가림]\nb'],
     ['OPENAI=sk-proj-secret_1234', 'OPENAI=[가림]'],
     [`a\n${PEM}\nb`, 'a\n[가림]\nb'],
     // 끝이 잘린 키도 남기지 않는다.
@@ -60,6 +73,8 @@ describe('redact', () => {
       '{"authorization":"AWS4 secret"},', '{"authorization":"Bearer secret"},', '{"authorization":null},', '{\\"authorization\\":\\"AWS4 secret\\"},',
       '\\u0022authorization\\u0022:\\u0022AWS4 secret\\u0022,', '"Authorization: AWS4 secret" ', "'authorization: x' ", 'authorization: a', 'authorization: x, ',
       'authorization: Bearer x, ', 'authorization: "x ', '"authorization: x ', 'authorization:"', 'authorization ',
+      '{"authorization":["AWS4 a","b"]},', '{\\"authorization\\":[\\"AWS4 a\\"]},', '{"password":["x"]},', '{"password":{"a":"x"}},',
+      '"authorization":[', 'authorization:["', 'password={', '"password":["x', '"authorization":AWS4 a,', '"authorization":1', 'password:[x]',
       '-----BEGIN PRIVATE KEY-', '-----BEGIN PRIVATE KEY----- ', '-----BEGIN RSA PRIVATE KEY----- x -----END RSA PRIVATE KEY-----', '-----BEGIN A PRIVATE KEY----------END B PRIVATE KEY-----',
       'a1', `${'0f'.repeat(40)} `, `${'0f'.repeat(31)} `, '\\', '"', 'sk-', 'sk-12345678 ', 'ghp_', 'ghp_a ', '\\nghp_a',
     ]) {
@@ -71,7 +86,8 @@ describe('redact', () => {
     }
     expect(slow).toEqual([])
     // 값 하나가 몇 MB여도 끝까지 가린다.
-    for (const start of ['password=', 'password="', 'password=\\"', 'Authorization: Bearer ', 'ghp_', 'sk-', '-----BEGIN PRIVATE KEY-----']) {
+    expect(redact(`"authorization":${big('1')}`)).toBe('"authorization":[가림]')
+    for (const start of ['password=[', '"Authorization":["', 'password=', 'password="', 'password=\\"', 'Authorization: Bearer ', 'ghp_', 'sk-', '-----BEGIN PRIVATE KEY-----']) {
       expect(redact(start + big('xy')).length).toBeLessThan(60)
     }
   }, 60_000)
@@ -111,6 +127,17 @@ describe('기록', () => {
     records.ended('w', { ...pre('deep'), tool_input: deep, tool_response: deep }, { status: 'done', current: true })
     expect(calls()[0]).toMatchObject({ input: expect.stringContaining('너무 깊어'), output: expect.stringContaining('너무 깊어') })
     expect(calls()[0]!.input).not.toContain('x1')
+  })
+
+  test('비밀값의 키에 든 목록과 객체도 통째로 가리고, null과 참거짓은 남긴다', () => {
+    const secret = ['Bearer secret', { a: 'secret' }]
+    expect(records.cleanValue({
+      headers: { Authorization: secret, 'Proxy-Authorization': 'Basic secret' }, password: secret, db_password: { value: 'secret' }, passwd: 1, a: ['x'],
+      b: { password: null, authorization: false },
+    })).toEqual({
+      headers: { Authorization: '[가림]', 'Proxy-Authorization': '[가림]' }, password: '[가림]', db_password: '[가림]', passwd: '[가림]', a: ['x'],
+      b: { password: null, authorization: false },
+    })
   })
 
   test('가린 뒤에 64KB로 자르므로 잘린 자리에 비밀값의 반쪽이 남지 않는다', () => {
