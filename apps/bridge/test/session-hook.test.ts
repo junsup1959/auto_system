@@ -41,20 +41,23 @@ async function listen(status?: number): Promise<string> {
   return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 }
 
+/** 바쁜 PC처럼 스크립트가 2.5초 늦게 시작하고, 끝날 때 프로세스가 산 시간(ms)을 적는다. */
+const SLOW_START = `data:text/javascript,${encodeURIComponent(`import { writeSync } from 'node:fs'
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2500)
+process.on('exit', () => writeSync(2, 'lived ' + performance.now()))`)}`
+
 /** endInput이 false면 stdin을 닫지 않는다. */
-async function run(args: string[], { token = TOKEN, windowId = 'v1', endInput = true }: { token?: string; windowId?: string; endInput?: boolean } = {}) {
-  const child = spawn(process.execPath, [HOOK, ...args], { env: { ...process.env, HUB_HOOK_TOKEN: token, HUB_WINDOW_ID: windowId }, windowsHide: true })
+async function run(args: string[], { token = TOKEN, windowId = 'v1', endInput = true, node = [] }: { token?: string; windowId?: string; endInput?: boolean; node?: string[] } = {}) {
+  const child = spawn(process.execPath, [...node, HOOK, ...args], { env: { ...process.env, HUB_HOOK_TOKEN: token, HUB_WINDOW_ID: windowId }, windowsHide: true })
   let [stdout, stderr] = ['', '']
   child.stdout.on('data', (text) => (stdout += text))
   child.stderr.on('data', (text) => (stderr += text))
   child.stdin.on('error', () => {})
   child.stdin.write(INPUT)
   if (endInput) child.stdin.end()
-  const began = performance.now()
   const code = await new Promise((resolve) => child.on('close', resolve))
   child.stdin.destroy()
   expect([code, stdout]).toEqual([0, ''])
-  expect(performance.now() - began).toBeLessThan(5000)
   return stderr
 }
 const log = () => (existsSync(join(dir, 'session-hook.log')) ? readFileSync(join(dir, 'session-hook.log'), 'utf8') : '')
@@ -66,7 +69,7 @@ test.each(['SessionStart', 'SessionEnd'])('%s를 Hub에 그대로 전하고 아�
   expect(log()).toBe('')
 })
 
-test('Hub가 없거나 거절하거나 답하지 않아도 5초 안에 0으로 끝나고 이유만 남긴다', async () => {
+test('Hub가 없거나 거절하거나 답하지 않아도, 늦게 떴어도 5초 안에 0으로 끝나고 이유만 남긴다', async () => {
   const url = await listen(401)
   await run(['SessionStart', url, dir])
   expect(log()).toContain('401')
@@ -75,21 +78,38 @@ test('Hub가 없거나 거절하거나 답하지 않아도 5초 안에 0으로 �
   await run(['SessionStart', url, dir])
   expect(log()).toContain('ECONNREFUSED')
   const silent = await listen()
-  await Promise.all([run(['SessionEnd', silent, dir]), run(['SessionStart', url, dir], { endInput: false })])
+  const slow = { node: ['--import', SLOW_START] }
+  const said = await Promise.all([run(['SessionEnd', silent, dir], slow), run(['SessionStart', url, dir], { ...slow, endInput: false })])
+  for (const text of said) expect(Number(/lived (.+)/.exec(text)?.[1])).toBeLessThan(5000)
   expect(log().match(/timeout/g)).toHaveLength(2)
   expect(log()).not.toMatch(new RegExp(`${TOKEN}|비밀|답의 내용`))
 }, 20_000)
 
-test('받은 것이 틀려도 0으로 끝난다', async () => {
-  const url = await listen(200)
-  await run(['SessionStart', url, dir], { token: '' })
-  await run(['SessionStart', url, dir], { token: '한글\ntoken' })
-  await run(['SessionStart', url, dir], { windowId: '' })
-  await run(['Stop', url, dir])
-  await run(['SessionStart', '주소 아님', dir])
-  expect(log().trim().split('\n')).toHaveLength(5)
+// 한 시험에 프로세스 하나만 띄운다. PC가 바쁘면 Node가 뜨는 데만 몇 초가 걸린다.
+test.each<[string, string, { token?: string; windowId?: string }]>([
+  ['토큰이 없음', 'SessionStart', { token: '' }],
+  ['헤더에 넣을 수 없는 토큰', 'SessionStart', { token: '한글\ntoken' }],
+  ['창 id가 없음', 'SessionStart', { windowId: '' }],
+  ['모르는 이벤트', 'Stop', {}],
+])('받은 것이 틀리면(%s) 보내지 않고 이유를 남기며 0으로 끝난다', async (_, event, options) => {
+  await run([event, await listen(200), dir], options)
+  expect(log().trim().split('\n')).toHaveLength(1)
+  expect(log()).toContain('session_hook_failed')
   expect(log()).not.toContain('한글')
-  expect(await run([])).not.toBe('')
-  expect(await run(['SessionStart', 'http://127.0.0.1:1', join(tmp, '없는 폴더')])).not.toContain(TOKEN)
   expect(got).toEqual([])
+})
+
+test('Hub의 주소가 틀려도 이유를 남기고 0으로 끝난다', async () => {
+  await run(['SessionStart', '주소 아님', dir])
+  expect(log().trim().split('\n')).toHaveLength(1)
+})
+
+test('인자가 없으면 stderr에 이유를 쓰고 0으로 끝난다', async () => {
+  expect(await run([])).not.toBe('')
+})
+
+test('기록할 폴더가 없으면 토큰 없이 stderr에 이유를 쓰고 0으로 끝난다', async () => {
+  const said = await run(['SessionStart', 'http://127.0.0.1:1', join(tmp, '없는 폴더')])
+  expect(said).toContain('session_hook_failed')
+  expect(said).not.toContain(TOKEN)
 })

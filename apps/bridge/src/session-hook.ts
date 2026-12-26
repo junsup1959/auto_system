@@ -5,8 +5,12 @@ import { type ClientRequest, request } from 'node:http'
 import { join } from 'node:path'
 import { bridgeLog, kindOf } from './log.ts'
 
-/** stdin을 읽는 것부터 답을 받을 때까지. Claude Code에 주는 기한(5초)보다 짧게 둔다. */
-const LIMIT_MS = 3000
+/**
+ * 프로세스가 시작한 때부터 끝날 때까지. Claude Code에 주는 기한(5초)보다 짧게 두어, 끊기기 전에 이유를 남긴다.
+ * PC가 바쁘면 Node가 뜨는 데만 몇 초가 걸리므로 그 시간도 센다. 늦게 떴어도 한 번은 보내 본다.
+ */
+const LIMIT_MS = 4000
+const MIN_MS = 500
 
 const [event = '', url = '', dir] = process.argv.slice(2)
 const token = process.env.HUB_HOOK_TOKEN ?? ''
@@ -29,7 +33,7 @@ function finish(problem?: string): void {
 }
 
 const EVENTS = ['SessionStart', 'SessionEnd']
-const limit = setTimeout(() => finish('timeout'), LIMIT_MS)
+const limit = setTimeout(() => finish('timeout'), Math.max(MIN_MS, LIMIT_MS - performance.now()))
 process.on('uncaughtException', (error) => finish(kindOf(error)))
 
 function send(body: Buffer): void {
