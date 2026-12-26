@@ -50,7 +50,8 @@ export function setup(commit?: ConstructorParameters<typeof Works>[3]) {
   const tmp = mkdtempSync(join(tmpdir(), 'hub 업무 '))
   const db = openDb(join(tmp, 'hub.db'))
   migrate(db)
-  const ctx: Ctx = { db, clock: new FakeClock(1000), lease: acquireLease(db, 'a', 60_000, 0)! }
+  const clock = new FakeClock(1000)
+  const ctx: Ctx = { db, clock, lease: acquireLease(db, 'a', 60_000, 0)! }
   const dirs = { works: join(tmp, 'works'), versions: join(tmp, 'versions'), workspaces: join(tmp, 'workspaces'), jobs: join(tmp, 'runner', 'jobs') }
   const store = new ArtifactStore(join(tmp, 'artifacts'))
   const works = new Works(ctx, dirs, store, commit)
@@ -58,7 +59,7 @@ export function setup(commit?: ConstructorParameters<typeof Works>[3]) {
     db.close()
     rmSync(tmp, { recursive: true, force: true })
   }
-  return { tmp, db, ctx, dirs, store, works, close }
+  return { tmp, db, ctx, clock, dirs, store, works, close }
 }
 
 /**

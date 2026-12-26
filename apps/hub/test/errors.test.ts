@@ -63,7 +63,7 @@ test('영구 삭제한 업무의 요청을 다시 보내면 NotFound이고, 요�
   await h.engine.cancelRun(run, '그만')
   h.works.setStatus('w', 'archived')
   h.works.setStatus('w', 'trashed')
-  h.works.purge('w')
+  await h.works.purge('w')
   expect(() => h.engine.startRun('w', { request: '요청', requestId: 'r1' })).toThrow(NotFound)
   expect(h.db.prepare('SELECT request, request_id FROM runs').get()).toEqual({ request: null, request_id: 'r1' })
   h.register(yaml('w2'))
@@ -75,7 +75,7 @@ test('지금 상태에서 할 수 없는 요청은 Refused다', async () => {
   expect(() => h.works.setStatus('w', 'archived')).toThrow(Refused)
   expect(() => h.works.create(yaml(), files)).toThrow(Refused)
   expect(() => h.works.restore('w')).toThrow(Refused)
-  expect(() => h.works.purge('w')).toThrow(Refused)
+  await expect(h.works.purge('w')).rejects.toThrow(Refused)
   expect(() => h.engine.resumeRun(run)).toThrow(Refused)
   await expect(h.engine.resolveStep(h.stepRow('a').id, 'succeeded')).rejects.toThrow(Refused)
   await h.engine.cancelRun(run, '그만')
@@ -87,7 +87,7 @@ test('지금 상태에서 할 수 없는 요청은 Refused다', async () => {
 test('없는 업무, 실행, 단계, 승인, 메시지, 버전은 NotFound다', async () => {
   h.register(yaml())
   const decision = { verdict: 'approve', artifactHash: 'x', by: 'me', via: 'web' } as const
-  expect(() => h.works.purge('없음')).toThrow(NotFound)
+  await expect(h.works.purge('없음')).rejects.toThrow(NotFound)
   expect(() => h.works.setStatus('없음', 'paused')).toThrow(NotFound)
   expect(() => h.works.revert('w', 9, 1)).toThrow(NotFound)
   await expect(h.engine.cancelRun('없음', '그만')).rejects.toThrow(NotFound)
@@ -97,10 +97,10 @@ test('없는 업무, 실행, 단계, 승인, 메시지, 버전은 NotFound다', 
   expect(() => h.engine.resend('없음')).toThrow(NotFound)
 })
 
-test('영구 삭제한 업무는 없는 업무다', () => {
+test('영구 삭제한 업무는 없는 업무다', async () => {
   h.works.create(yaml(), files)
   h.works.setStatus('w', 'trashed')
-  h.works.purge('w')
+  await h.works.purge('w')
   expect(thrown(() => h.works.setStatus('w', 'active'))).toBeInstanceOf(NotFound)
 })
 

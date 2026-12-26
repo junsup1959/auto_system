@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: `startRun`의 `requestId`, `NotFound`와 `Refused` 오류, `Ctx.onCommit`, `0001_init.sql`에 더한 컬럼과 색인을 반영했다.
+변경 요약: `startRun`의 `requestId`, `NotFound`와 `Refused` 오류, `Ctx.onCommit`, `0001_init.sql`에 더한 컬럼과 색인을 반영했다. `Works.settled`, `purgeExpired`와 `purge`의 결과, 비동기 `commit`, `tick`이 끝나는 때를 반영했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. API, WebSocket, bridge 도구, hook은 아직 없다.
 
@@ -258,18 +258,21 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 | 함수 | 결과와 오류 |
 |---|---|
-| `new Works(ctx, { works, versions, workspaces, jobs }, artifacts, commit?)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더. `jobs`는 Runner의 작업 폴더들이 든 `<데이터 폴더>/runner/jobs`이며 영구 삭제만 쓴다. `commit(dir, message, exclude)`은 커밋 단계이며 기본값은 git, 테스트가 바꿔 넣는다 |
+| `new Works(ctx, { works, versions, workspaces, jobs }, artifacts, commit?)` | `workspaces`는 `<workId>/` 폴더를 담는 폴더. `jobs`는 Runner의 작업 폴더들이 든 `<데이터 폴더>/runner/jobs`이며 영구 삭제만 쓴다. `commit(dir, message, exclude)`은 promise를 돌려주는 커밋 단계이며 기본값은 git, 테스트가 바꿔 넣는다 |
 | `create(yaml, files)` | `{ workId, version: 1 }`. `InvalidDefinition`(`problems`), 쓴 적 있는 ID면 `Refused` |
 | `update(workId, baseVersion, yaml, files)` | 새 버전 번호. `VersionConflict`, `InvalidDefinition` |
 | `revert(workId, version, baseVersion)` | 새 버전 번호. 없는 버전이면 `NotFound`, 버전 폴더가 바뀌었으면 `Refused` |
 | `activate(workId)` | `Problem[]`. 비어 있으면 `active`로 바꿨다 |
 | `setStatus(workId, to)` | `to`는 `active`, `paused`, `archived`, `trashed`. `active`의 검사 실패는 `InvalidDefinition` |
-| `restore(workId)`, `purge(workId)` | `purge`는 지우지 못한 파일이 있거나, 스크립트가 아직 돌 수 있어 지우지 않았으면 `Refused`. `restore`는 휴지통에 없으면 `Refused` |
+| `restore(workId)` | 휴지통에 없으면 `Refused` |
+| `purge(workId)` | promise. `{ remaining: { path, reason }[] }`. 비어 있으면 모두 지웠다. 휴지통에 없거나 스크립트가 아직 돌 수 있으면 `Refused`이고 아무것도 지우지 않는다. 지우는 사이에 lease를 잃으면 `LeaseLostError` |
+| `purgeExpired()` | promise. 휴지통에서 30일이 지난 업무와 파일이 남은 업무를 지운다. 거절된 업무는 건너뛴다. 다른 오류는 모두 본 뒤 던진다(여러 건이면 `AggregateError`) |
+| `settled()` | promise. 뒤에서 하던 `works/` 복사와 커밋이, 기다리는 동안 더해진 것까지 끝나면 풀린다. 거부되지 않는다 |
 | `versionDir(workId, version)` | 버전 폴더의 절대 경로 |
-| `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)` |
+| `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)`, `pathOf(sha256)` |
 | `resolveInside(base, rel)` | `base` 안의 절대 경로. 밖, 특수 이름, 밖을 가리키는 링크면 `Error` |
 
-`purge`를 뺀 모든 함수는 영구 삭제한 업무를 `NotFound`로 거부한다. 없는 업무도 `NotFound`다. `update`는 보관하거나 삭제한 업무면, `setStatus`는 허용하지 않는 전이거나 진행 중인 실행이 있는 업무의 보관이면 `Refused`다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`, 스크립트가 아직 돌 수 있으면 `path`는 그 작업 폴더)다.
+`purge`를 뺀 모든 함수는 영구 삭제한 업무를 `NotFound`로 거부한다. 없는 업무도 `NotFound`다. `update`는 보관하거나 삭제한 업무면, `setStatus`는 허용하지 않는 전이거나 진행 중인 실행이 있는 업무의 보관이면 `Refused`다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`, 스크립트가 아직 돌 수 있으면 `path`는 그 작업 폴더. 업무마다 같은 `path`와 `message`는 한 번만)다. `create`, `update`, `revert`는 DB와 버전 폴더까지 저장하고 돌아오며 `works/` 복사와 커밋은 기다리지 않는다.
 
 ### 실행 엔진
 
@@ -280,7 +283,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | 함수 | 결과와 오류 |
 |---|---|
 | `startRun(workId, { request?, requestId })` | 실행 id. 같은 `requestId`로 다시 부르면 처음 만든 실행 id. 없는 업무면 `NotFound`, 활성 업무가 아니거나 `requestId`를 다른 업무나 `request`에 썼으면 `Refused`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
-| `tick()` | 할 일이 없을 때까지 진행한다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
+| `tick()` | 할 일이 없고 시작한 입력 복사도 끝날 때까지 진행한다. 그 전에 다시 부르면 바로 한 번 더 보고 같은 promise를 돌려준다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
 | `cancelRun(runId, reason)` | 없는 실행이면 `NotFound`, 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
 | `resolveStep(stepId, 'succeeded' \| 'failed')` | `Promise<void>`. `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Refused`. 없는 단계면 `NotFound`. 성공으로 확정하다 산출물을 읽거나 보관하지 못하면(파일이 잠김, 디스크 부족 등) 이유가 든 `StoreError`(`Refused`를 상속)이며 단계와 실행은 그대로여서 고친 뒤 다시 확정할 수 있다. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Refused`. 작업이 있는 단계의 `succeeded`는 Runner의 답이 `running`이나 `exited`이거나 연결 오류여도 `Refused`. lease를 잃었으면 `LeaseLostError` |
 | `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Refused`. 없는 실행이면 `NotFound` |
@@ -374,7 +377,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | 테이블 | 컬럼 | 키와 참조 |
 |---|---|---|
 | `projects` | id, name, folders, origin_url, base_branch, merge_policy, config | 기본키 id |
-| `works` | id, project_id, type, lifetime, name, status, trashed_at, trashed_from, purged_at, files_removed_at(영구 삭제한 파일을 모두 지운 시각. 아직 쓰는 코드는 없다), restart_required(0), automation_level(`L2`), priority(0), data_policy, current_version | 기본키 id. `project_id`에는 외래 키가 없다(아래 설명) |
+| `works` | id, project_id, type, lifetime, name, status, trashed_at, trashed_from, purged_at, files_removed_at(영구 삭제한 파일을 모두 지운 시각. 비어 있으면 `purgeExpired`가 다시 지운다), restart_required(0), automation_level(`L2`), priority(0), data_policy, current_version | 기본키 id. `project_id`에는 외래 키가 없다(아래 설명) |
 | `work_versions` | work_id, version, definition, files_hash, approved_at | (work_id, version). → works |
 | `work_tokens` | token_hash, work_id, kind, issued_at, revoked_at | 기본키 token_hash. → works |
 | `sessions` | work_id, session_id, status, model, context_used, last_seen_at | 기본키 work_id(업무당 1행). → works |

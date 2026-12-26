@@ -62,7 +62,7 @@ const workspaceRoot = join(hubDir, 'workspaces')
 const artifacts = new ArtifactStore(join(hubDir, 'artifacts'))
 const dirs = { works: join(hubDir, 'works'), versions: join(hubDir, 'versions'), workspaces: workspaceRoot, jobs: join(dataDir, 'runner', 'jobs') }
 // 업무 폴더의 git 커밋은 works-git.test.ts가 확인한다.
-const works = new Works(ctx, dirs, artifacts, () => {})
+const works = new Works(ctx, dirs, artifacts, async () => {})
 const engine = new Engine({ ctx, works, artifacts, workspaceRoot, runner: new RunnerClient({ dataDir }), transport: new FakeSession() })
 
 process.on('message', ({ id, name, args }: { id: number; name: keyof Requests; args: [string, never] }) => {

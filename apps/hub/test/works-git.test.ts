@@ -15,54 +15,65 @@ const GIT_LIMIT = 30_000
 beforeEach(() => {
   env = setup()
 })
-afterEach(() => env.close())
+afterEach(async () => {
+  await env.works.settled()
+  env.close()
+})
 
 const git = (...args: string[]) => execFileSync('git', args, { cwd: env.dirs.works, encoding: 'utf8' }).trim()
 const gitFailed = () => eventsAfter(env.db, 0).filter((e) => e.type === 'works.git_failed')
 
-test('저장은 hub 작성자로 커밋하고, 뺀 파일과 영구 삭제도 커밋한다', () => {
+test('저장은 hub 작성자로 커밋하고, 뺀 파일과 영구 삭제도 커밋한다', async () => {
   env.works.create(yaml(), files)
+  await env.works.settled()
   expect(git('log', '--format=%an <%ae>')).toBe('hub <hub@localhost>')
   env.works.update(id, 1, yaml(), { 'scripts/collect.py': 'print(2)\n' })
+  await env.works.settled()
   expect(git('status', '--porcelain')).toBe('')
   expect(git('ls-files')).toBe(`${id}/scripts/collect.py\n${id}/work.yaml`)
   env.works.setStatus(id, 'trashed')
-  env.works.purge(id)
+  await env.works.purge(id)
+  await env.works.settled()
   expect(git('status', '--porcelain')).toBe('')
   expect(git('ls-files')).toBe('')
 }, GIT_LIMIT)
 
-test('git 커밋에 실패해도 저장하고, 다음 저장 때 함께 커밋한다', () => {
+test('git 커밋에 실패해도 저장하고, 다음 저장 때 함께 커밋한다', async () => {
   env.works.create(yaml(), files)
+  await env.works.settled()
   writeFileSync(join(env.dirs.works, '.git', 'index.lock'), '')
   expect(env.works.update(id, 1, yaml({ name: '둘' }), files)).toBe(2)
+  await env.works.settled()
   expect(gitFailed()).toHaveLength(1)
   rmSync(join(env.dirs.works, '.git', 'index.lock'))
   env.works.create(yaml({ id: 'other' }), files)
+  await env.works.settled()
   expect(git('status', '--porcelain')).toBe('')
   expect(git('show', `HEAD:${id}/work.yaml`)).toContain('name: 둘')
 }, GIT_LIMIT)
 
-test('works 저장소의 hook은 실행하지 않는다', () => {
+test('works 저장소의 hook은 실행하지 않는다', async () => {
   env.works.create(yaml(), files)
+  await env.works.settled()
   writeFileSync(join(env.dirs.works, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
   env.works.update(id, 1, yaml({ name: '둘' }), files)
+  await env.works.settled()
   expect(gitFailed()).toEqual([])
   expect(git('show', `HEAD:${id}/work.yaml`)).toContain('name: 둘')
 }, GIT_LIMIT)
 
-test('뺀 폴더는 커밋하지 않고 마지막 커밋의 내용을 남긴다', () => {
+test('뺀 폴더는 커밋하지 않고 마지막 커밋의 내용을 남긴다', async () => {
   const dir = env.dirs.works
   for (const name of ['a', 'b']) {
     mkdirSync(join(dir, name), { recursive: true })
     writeFileSync(join(dir, name, 'f'), '1')
   }
-  commitAll(dir, '처음', [])
+  await commitAll(dir, '처음', [])
   writeFileSync(join(dir, 'a', 'f'), '일부')
   writeFileSync(join(dir, 'b', 'f'), '2')
-  commitAll(dir, '둘', ['a'])
+  await commitAll(dir, '둘', ['a'])
   expect(git('show', 'HEAD:a/f')).toBe('1')
   expect(git('show', 'HEAD:b/f')).toBe('2')
-  commitAll(dir, '바뀐 것 없음', ['a'])
+  await commitAll(dir, '바뀐 것 없음', ['a'])
   expect(git('log', '--format=%s')).toBe('둘\n처음')
 }, GIT_LIMIT)

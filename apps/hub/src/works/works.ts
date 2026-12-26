@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import {
   activationProblems, isInsidePath, jobIdSchema, parseDefinition, type Problem, usesGitWorkspace, type WorkDefinition,
@@ -8,7 +10,7 @@ import {
 } from '@hub/protocol'
 import { type ArtifactStore, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
-import { type Ctx, writeTx } from '../db/lease.ts'
+import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { ENDED_SQL, transition } from '../engine/transition.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { commitAll } from './git.ts'
@@ -151,6 +153,16 @@ function assertNotLink(path: string): void {
 
 type Commit = typeof commitAll
 
+/** 영구 삭제에서 지우지 못한 것. 파일을 막고 있는 것이 풀리면 purgeExpired가 마저 지운다. */
+export interface Remaining {
+  path: string
+  reason: string
+}
+
+/** 휴지통에 둔 업무를 영구 삭제할 때까지의 시간. ARCHITECTURE.md 5장의 기본값이다. */
+const TRASH_MS = 30 * 24 * 60 * 60 * 1000
+const STILL_RUNNING = '스크립트가 아직 실행 중일 수 있습니다'
+
 export interface WorkDirs {
   works: string
   versions: string
@@ -164,6 +176,11 @@ export class Works {
   private readonly dirs: WorkDirs
   private readonly artifacts: ArtifactStore
   private readonly commitStep: Commit
+  /** works/ 폴더를 만지는 일의 줄. 한 번에 하나만 한다. 거부되지 않는다. */
+  private tail: Promise<void> = Promise.resolve()
+  /** 아직 커밋을 시작하지 않은 저장 */
+  private unsaved: { workId: string; message: string }[] = []
+  private readonly purging = new Map<string, Promise<{ remaining: Remaining[] }>>()
 
   constructor(
     ctx: Ctx,
@@ -287,30 +304,63 @@ export class Works {
     writeTx(this.ctx, () => transition(this.ctx, 'work', workId, trashed_from!))
   }
 
-  /** 행과 외부 반영, 이벤트 기록은 남긴다. 파일 삭제에 실패하면 다시 불러 마저 지운다. */
-  purge(workId: string): void {
+  /** 뒤에서 하던 works/ 복사와 커밋이 모두 끝날 때까지 기다린다. 기다리는 동안 더해진 것도 기다린다. 거부되지 않는다. */
+  async settled(): Promise<void> {
+    let seen: Promise<void>
+    do {
+      seen = this.tail
+      await seen
+    } while (seen !== this.tail)
+  }
+
+  /**
+   * 행과 외부 반영, 이벤트 기록은 남긴다. 스크립트가 돌 수 있으면 아무것도 지우지 않고 Refused다.
+   * 지우지 못한 파일은 remaining으로 돌려주고, 다시 부르면 마저 지운다. 같은 업무를 동시에 부르면 한 번만 한다.
+   */
+  purge(workId: string): Promise<{ remaining: Remaining[] }> {
+    const running = this.purging.get(workId) ?? this.purgeOnce(workId).finally(() => this.purging.delete(workId))
+    this.purging.set(workId, running)
+    return running
+  }
+
+  /** 휴지통에서 30일이 지난 업무를 영구 삭제하고, 앞에서 지우지 못한 파일을 마저 지운다. */
+  async purgeExpired(): Promise<void> {
+    const { db, clock } = this.ctx
+    const due = `((purged_at IS NULL AND status = 'trashed' AND trashed_at <= ?) OR (purged_at IS NOT NULL AND files_removed_at IS NULL))`
+    const ids = db.prepare(`SELECT id FROM works WHERE ${due} ORDER BY trashed_at, id`).pluck().all(clock.now() - TRASH_MS) as string[]
+    const errors: unknown[] = []
+    for (const id of ids) {
+      // 앞 업무를 지우는 사이에 복원했거나 다시 버렸을 수 있다.
+      if (!db.prepare(`SELECT 1 FROM works WHERE id = ? AND ${due}`).get(id, clock.now() - TRASH_MS)) continue
+      try {
+        await this.purge(id)
+      } catch (error) {
+        if (error instanceof LeaseLostError) throw error
+        // 스크립트가 돌 수 있어 거절한 것은 works.purge_failed로 남았다. 다음에 다시 한다.
+        if (!(error instanceof Refused)) errors.push(error)
+      }
+    }
+    if (errors.length === 1) throw errors[0]
+    if (errors.length > 1) throw new AggregateError(errors, `업무 ${errors.length}건을 영구 삭제하지 못했습니다`)
+  }
+
+  private async purgeOnce(workId: string): Promise<{ remaining: Remaining[] }> {
     const work = this.row(workId)
     if (!work) throw new NotFound(`업무가 없습니다: ${workId}`)
     if (work.purged_at === null && work.status !== 'trashed') throw new Refused(`휴지통에 있는 업무만 영구 삭제할 수 있습니다: ${workId}`)
     const { db, clock } = this.ctx
 
-    const failed: string[] = []
-    const fail = (path: string, message: string) => {
-      failed.push(path)
-      writeTx(this.ctx, () => this.event('works.purge_failed', workId, { path, message }))
-    }
     const jobs = db
       .prepare('SELECT j.id, j.state FROM jobs j JOIN steps s ON s.id = j.step_id JOIN runs r ON r.id = s.run_id WHERE r.work_id = ? ORDER BY j.rowid')
       .all(workId) as { id: string; state: string }[]
     // 도는 스크립트의 파일을 지우지 않는다. 모르는 상태도 도는 것으로 본다.
-    for (const { id, state } of jobs) {
-      if (state !== 'exited' && state !== 'unknown') fail(join(this.dirs.jobs, id), '스크립트가 아직 실행 중일 수 있습니다')
-    }
-    if (failed.length > 0) {
-      throw new Refused(`스크립트가 아직 실행 중일 수 있어 지우지 않았습니다. 끝난 뒤 다시 영구 삭제하세요: ${failed.join(', ')}`)
+    const busy = jobs.filter(({ state }) => state !== 'exited' && state !== 'unknown').map(({ id }) => join(this.dirs.jobs, id))
+    if (busy.length > 0) {
+      for (const path of busy) this.purgeFailed(workId, { path, reason: STILL_RUNNING })
+      throw new Refused(`스크립트가 아직 실행 중일 수 있어 지우지 않았습니다. 끝난 뒤 다시 영구 삭제하세요: ${busy.join(', ')}`)
     }
 
-    // 표시를 먼저 남겨야 도중에 꺼져도 지운 파일을 쓰려는 일이 없다.
+    // 표시를 먼저 남겨야 도중에 꺼져도 지운 파일을 쓰려는 일이 없다. 여기까지는 await가 없어 위에서 확인한 것이 그대로다.
     if (work.purged_at === null) {
       writeTx(this.ctx, () => {
         db.prepare('UPDATE works SET purged_at = ? WHERE id = ?').run(clock.now(), workId)
@@ -326,44 +376,54 @@ export class Works {
       })
     }
 
-    const attempt = (path: string, remove: () => void) => {
+    const remaining: Remaining[] = []
+    const attempt = async (path: string, remove: () => void | Promise<void>) => {
+      // 앞의 삭제를 기다리는 사이에 다른 Hub가 이어받았을 수 있다.
+      assertLease(this.ctx)
       try {
-        remove()
+        await remove()
       } catch (error) {
-        fail(path, String(error))
+        const left = { path, reason: String(error) }
+        remaining.push(left)
+        this.purgeFailed(workId, left)
       }
     }
-    // rmSync는 링크와 junction을 따라가지 않고 링크만 지운다.
-    const removeDir = (root: string) => {
-      const path = join(root, workId)
-      attempt(path, () => rmSync(path, { recursive: true, force: true }))
-    }
-    removeDir(this.dirs.versions)
-    removeDir(this.dirs.works)
-    removeDir(this.dirs.workspaces)
+    // rm은 링크와 junction을 따라가지 않고 링크만 지운다.
+    const removeDir = (path: string) => attempt(path, () => rm(path, { recursive: true, force: true }))
+    await removeDir(join(this.dirs.versions, workId))
+    await this.inTurn(() => removeDir(join(this.dirs.works, workId)))
     this.publish(workId, `work: ${workId} 삭제`)
+    await removeDir(join(this.dirs.workspaces, workId))
     for (const { id } of jobs) {
       const path = join(this.dirs.jobs, id)
-      attempt(path, () => {
+      await attempt(path, () => {
         // 폴더 이름이 아닌 id면 다른 폴더를 지울 수 있다.
         jobIdSchema.parse(id)
-        rmSync(path, { recursive: true, force: true })
+        return rm(path, { recursive: true, force: true })
       })
     }
 
     // 영구 삭제하지 않은 다른 업무가 같은 내용을 쓰면 남긴다.
-    const unused = db
-      .prepare(
-        `SELECT DISTINCT a.sha256 FROM artifacts a JOIN runs r ON r.id = a.run_id
-         WHERE r.work_id = ? AND NOT EXISTS (
-           SELECT 1 FROM artifacts o JOIN runs x ON x.id = o.run_id JOIN works w ON w.id = x.work_id
-           WHERE o.sha256 = a.sha256 AND w.id <> r.work_id AND w.purged_at IS NULL)`,
-      )
+    const unused = `NOT EXISTS (
+      SELECT 1 FROM artifacts o JOIN runs x ON x.id = o.run_id JOIN works w ON w.id = x.work_id
+      WHERE o.sha256 = a.sha256 AND w.id <> r.work_id AND w.purged_at IS NULL)`
+    const copies = db
+      .prepare(`SELECT DISTINCT a.sha256 FROM artifacts a JOIN runs r ON r.id = a.run_id WHERE r.work_id = ? AND ${unused}`)
       .pluck()
       .all(workId) as string[]
-    for (const sha256 of unused) attempt(sha256, () => this.artifacts.remove(sha256))
+    const stillUnused = db.prepare(`SELECT 1 FROM artifacts a JOIN runs r ON r.id = a.run_id WHERE r.work_id = ? AND a.sha256 = ? AND ${unused}`)
+    for (const sha256 of copies) {
+      await setImmediate()
+      // 확인과 삭제 사이에 await가 없어야 한다. 그사이 다른 업무가 같은 내용을 보관하면 그 사본을 지우게 된다.
+      await attempt(this.artifacts.pathOf(sha256), () => {
+        if (stillUnused.get(workId, sha256)) this.artifacts.remove(sha256)
+      })
+    }
 
-    if (failed.length > 0) throw new Refused(`지우지 못한 파일이 있습니다. 다시 영구 삭제하세요: ${failed.join(', ')}`)
+    if (remaining.length === 0) {
+      writeTx(this.ctx, () => db.prepare('UPDATE works SET files_removed_at = ? WHERE id = ?').run(clock.now(), workId))
+    }
+    return { remaining }
   }
 
   versionDir(workId: string, version: number): string {
@@ -381,6 +441,19 @@ export class Works {
     if (!work) throw new NotFound(`업무가 없습니다: ${workId}`)
     if (work.purged_at !== null) throw new NotFound(`영구 삭제한 업무입니다: ${workId}`)
     return work
+  }
+
+  /** 같은 경로를 같은 이유로 지우지 못하면 한 번만 남긴다. 풀릴 때까지 되풀이해 시도하기 때문이다. */
+  private purgeFailed(workId: string, { path, reason }: Remaining): void {
+    writeTx(this.ctx, () => {
+      const known = this.ctx.db
+        .prepare(
+          `SELECT 1 FROM events WHERE work_id = ? AND type = 'works.purge_failed'
+             AND json_extract(payload, '$.path') = ? AND json_extract(payload, '$.message') = ?`,
+        )
+        .get(workId, path, reason)
+      if (!known) this.event('works.purge_failed', workId, { path, message: reason })
+    })
   }
 
   private event(type: string, workId: string, payload?: unknown): void {
@@ -435,11 +508,45 @@ export class Works {
     }
   }
 
+  /** works/ 폴더를 만지는 일을 앞의 것이 끝난 뒤에 한다. */
+  private inTurn<T>(job: () => Promise<T>): Promise<T> {
+    const done = this.tail.then(job)
+    this.tail = done.then(() => {}, () => {})
+    return done
+  }
+
+  /** works/ 복사와 커밋을 줄에 넣고 기다리지 않는다. 아직 시작하지 않은 커밋이 있으면 거기에 함께 넣는다. */
+  private publish(workId: string, message: string): void {
+    this.unsaved.push({ workId, message })
+    if (this.unsaved.length === 1) void this.inTurn(() => this.commitUnsaved())
+  }
+
+  /** 줄에서 차례가 됐을 때의 현재 버전을 커밋한다. 실패해도 저장은 유효하므로 던지지 않고 남긴다. */
+  private async commitUnsaved(): Promise<void> {
+    const saved = this.unsaved
+    this.unsaved = []
+    try {
+      // 저장한 뒤 다른 Hub가 이어받았으면 works/를 건드리지 않는다.
+      assertLease(this.ctx)
+      const failed = this.copyCurrent()
+      try {
+        await this.commitStep(this.dirs.works, saved.map((s) => s.message).join('\n'), failed)
+      } catch (error) {
+        writeTx(this.ctx, () => {
+          for (const workId of new Set(saved.map((s) => s.workId))) this.event('works.git_failed', workId, { message: String(error) })
+        })
+      }
+    } catch (error) {
+      // 기다리지 않고 DB를 닫았으면 Hub가 꺼진 것과 같다. 다음 저장이 맞춘다.
+      if (this.ctx.db.open) console.error('업무 폴더를 커밋하지 못했습니다', error)
+    }
+  }
+
   /**
-   * works/<id>를 현재 버전과 맞추고 커밋한다. 실패해도 저장은 유효하다.
+   * works/<id>를 현재 버전과 맞추고, 쓰지 못한 업무를 돌려준다. 그 폴더는 커밋하지 않는다.
    * 방금 저장한 업무뿐 아니라, 앞에서 쓰지 못했거나 도중에 꺼져 어긋난 업무도 다시 쓴다.
    */
-  private publish(workId: string, message: string): void {
+  private copyCurrent(): string[] {
     const current = this.ctx.db
       .prepare(
         `SELECT w.id, v.version, v.files_hash AS hash FROM works w
@@ -448,7 +555,6 @@ export class Works {
       )
       .all() as { id: string; version: number; hash: string }[]
 
-    // 다 쓰지 못한 업무 폴더는 커밋하지 않는다.
     const failed: string[] = []
     for (const { id, version, hash } of current) {
       const dir = join(this.dirs.works, id)
@@ -463,12 +569,7 @@ export class Works {
         writeTx(this.ctx, () => this.event('works.copy_failed', id, { message: String(error) }))
       }
     }
-
-    try {
-      this.commitStep(this.dirs.works, message, failed)
-    } catch (error) {
-      writeTx(this.ctx, () => this.event('works.git_failed', workId, { message: String(error) }))
-    }
+    return failed
   }
 
   private problems(workId: string): Problem[] {

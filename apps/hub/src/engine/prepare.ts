@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, sep } from 'node:path'
 import type { WorkDefinition } from '@hub/protocol'
 import { resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
-import { type Ctx, writeTx } from '../db/lease.ts'
+import { assertLease, type Ctx, writeTx } from '../db/lease.ts'
 import type { Deps, RunRow } from './steps/handler.ts'
 import { transition } from './transition.ts'
 
@@ -19,6 +19,11 @@ interface CopiedFile {
 /** 원본의 문제. 실행을 실패로 끝낸다. 대상 쪽 문제(디스크 부족 등)는 그대로 던져 다음 tick에 다시 한다. */
 class InputError extends Error {}
 
+/** 복사하는 사이에 취소하거나 일시정지했다. 오류가 아니다. */
+class Stopped extends Error {}
+/** 더 복사해도 되는지 확인하고, 안 되면 던진다. */
+type Guard = () => void
+
 async function reading<T>(path: string, work: Promise<T>): Promise<T> {
   try {
     return await work
@@ -27,7 +32,7 @@ async function reading<T>(path: string, work: Promise<T>): Promise<T> {
   }
 }
 
-async function copyFile(from: string, to: string): Promise<Omit<CopiedFile, 'path'>> {
+async function copyFile(from: string, to: string, guard: Guard): Promise<Omit<CopiedFile, 'path'>> {
   const source = await reading(from, open(from, 'r'))
   try {
     const { atime, mtime } = await reading(from, source.stat())
@@ -39,6 +44,7 @@ async function copyFile(from: string, to: string): Promise<Omit<CopiedFile, 'pat
       for (;;) {
         const { bytesRead } = await reading(from, source.read(buffer, 0, buffer.length))
         if (bytesRead === 0) break
+        guard()
         const chunk = buffer.subarray(0, bytesRead)
         hash.update(chunk)
         size += bytesRead
@@ -63,11 +69,12 @@ interface Tree {
 }
 
 /** 폴더 안의 링크와 junction은 복사하지 않고 skipped에 적는다. */
-async function listTree(from: string): Promise<Tree> {
+async function listTree(from: string, guard: Guard): Promise<Tree> {
   const tree: Tree = { from, dirs: [], files: [], skipped: [] }
   const walk = async (rel: string) => {
     tree.dirs.push(rel)
     const names = await reading(join(from, rel), readdir(join(from, rel)))
+    guard()
     for (const name of names.sort()) {
       const path = rel === '' ? name : `${rel}/${name}`
       const full = join(from, path)
@@ -82,10 +89,17 @@ async function listTree(from: string): Promise<Tree> {
   return tree
 }
 
-async function copyTree({ from, dirs, files }: Tree, to: string): Promise<CopiedFile[]> {
-  for (const dir of dirs) await mkdir(join(to, dir), { recursive: true })
+/** to를 새로 만든다. 상위 폴더는 만들지 않는다. 그래서 복사하는 사이에 지운 폴더를 되살리지 않고 오류로 끝난다. */
+async function copyTree({ from, dirs, files }: Tree, to: string, guard: Guard): Promise<CopiedFile[]> {
+  for (const dir of dirs) {
+    guard()
+    await mkdir(join(to, dir))
+  }
   const copied: CopiedFile[] = []
-  for (const path of files) copied.push({ path, ...(await copyFile(join(from, path), join(to, path))) })
+  for (const path of files) {
+    guard()
+    copied.push({ path, ...(await copyFile(join(from, path), join(to, path), guard)) })
+  }
   return copied
 }
 
@@ -119,6 +133,7 @@ export function isPrepared({ db }: Ctx, runId: string): boolean {
  * 실행 폴더를 만들고 running으로 바꾼다. 원본에 문제가 있으면 failed로 끝낸다.
  * 준비하기 전에 확인(needs_check)을 거쳐 이미 running인 실행도 받는다.
  * 임시 폴더에 모두 복사한 뒤 상태와 함께 바꾸므로, 도중에 꺼지면 queued에서 처음부터 다시 한다.
+ * 다른 업무와 함께 돌 수 있다. 취소, 일시정지, lease를 잃은 것은 파일마다, 큰 파일은 1 MiB마다 확인해 멈춘다.
  */
 export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): Promise<void> {
   const { ctx, works } = deps
@@ -133,29 +148,39 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
       .prepare(`SELECT 1 FROM runs r JOIN works w ON w.id = r.work_id WHERE r.id = ? AND r.status = ? AND w.status = 'active'`)
       .get(run.id, run.status) !== undefined
 
+  const guard: Guard = () => {
+    assertLease(ctx)
+    if (!waiting()) throw new Stopped()
+  }
   const start = () => {
     if (run.status === 'queued') transition(ctx, 'run', run.id, 'running')
   }
 
   try {
     await rm(temp, { recursive: true, force: true })
-    await mkdir(parent, { recursive: true })
+    // 상위 폴더까지 만드는 것은 확인한 바로 뒤에 동기로만 한다. 그래야 영구 삭제한 업무의 폴더를 다시 만들지 않는다.
+    guard()
+    mkdirSync(parent, { recursive: true })
     // 임시 폴더를 만들기 전에 목록을 모두 만든다. 겹침 검사가 알아보지 못한 이름으로 작업 공간을 읽어도 복사가 끝난다.
     const sources: { id: string; path: string; tree: Tree }[] = []
     for (const { id, path } of def.inputs) {
       await assertOutsideWorkspace(path, deps.workspaceRoot, join(parent, '..'))
-      const tree = await listTree(path)
+      const tree = await listTree(path, guard)
       if (tree.files.every(isSystemFile)) throw new InputError(`입력 폴더에 파일이 없습니다: ${path}`)
       sources.push({ id, path, tree })
     }
 
-    for (const name of ['in', 'out', 'templates']) await mkdir(join(temp, name), { recursive: true })
+    guard()
+    mkdirSync(temp, { recursive: true })
+    for (const name of ['in', 'out']) await mkdir(join(temp, name))
     const inputs: { id: string; path: string; files: CopiedFile[]; skipped: string[] }[] = []
     for (const { id, path, tree } of sources) {
-      inputs.push({ id, path, files: await copyTree(tree, join(temp, 'in', id)), skipped: tree.skipped })
+      inputs.push({ id, path, files: await copyTree(tree, join(temp, 'in', id), guard), skipped: tree.skipped })
     }
+    guard()
     const templates = join(works.versionDir(run.work_id, run.version), 'templates')
-    if (existsSync(templates)) await copyTree(await listTree(templates), join(temp, 'templates'))
+    if (existsSync(templates)) await copyTree(await listTree(templates, guard), join(temp, 'templates'), guard)
+    else await mkdir(join(temp, 'templates'))
 
     writeTx(ctx, () => {
       if (!waiting()) return
@@ -169,7 +194,13 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
       start()
     })
   } catch (error) {
-    if (!(error instanceof InputError)) throw error
+    if (error instanceof Stopped) return
+    if (!(error instanceof InputError)) {
+      assertLease(ctx)
+      // 그사이 취소하고 영구 삭제했으면 복사하던 폴더가 없어 나는 오류다.
+      if (!waiting()) return
+      throw error
+    }
     writeTx(ctx, () => {
       if (!waiting()) return
       start()

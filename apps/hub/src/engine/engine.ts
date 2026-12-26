@@ -56,6 +56,13 @@ export class Engine {
   private readonly deps: Deps
   private ticking: Promise<void> | undefined
   private again = false
+  /** 뒤에서 입력을 복사하는 실행. 거부되지 않는다. loop가 도는 동안에만 있다. */
+  private readonly copies = new Map<string, Promise<void>>()
+  /** 마지막 tick() 뒤에 실패한 복사. 다음 tick()이 비우고 다시 한다. */
+  private readonly copyErrors = new Map<string, unknown>()
+  /** 복사가 끝나 다시 봐야 한다. */
+  private copied = false
+  private wake: (() => void) | undefined
 
   constructor(deps: EngineDeps) {
     this.deps = {
@@ -98,9 +105,10 @@ export class Engine {
     })
   }
 
-  /** 할 일이 없을 때까지 진행한다. 도는 중에 부르면 같은 tick이 한 번 더 본다. */
+  /** 할 일이 없고 시작한 복사도 모두 끝날 때까지 진행한다. 도는 중이나 복사를 기다리는 중에 부르면 같은 tick이 바로 한 번 더 본다. */
   tick(): Promise<void> {
     this.again = true
+    this.wake?.()
     this.ticking ??= this.loop()
     return this.ticking
   }
@@ -234,21 +242,57 @@ export class Engine {
     // ticking이 채워진 뒤에 시작한다.
     await Promise.resolve()
     // 여러 번 돌면 마지막에 본 결과만 알린다. 앞의 오류는 그사이 풀렸을 수 있다.
-    let errors: unknown[] = []
+    let failed = new Map<string, unknown>()
     try {
-      while (this.again) {
+      while (this.again || this.copied || this.copies.size > 0) {
+        if (!this.again && !this.copied) {
+          await new Promise<void>((resolve) => { this.wake = resolve })
+          this.wake = undefined
+          continue
+        }
+        if (this.again) this.copyErrors.clear()
         this.again = false
-        errors = await this.pass()
+        this.copied = false
+        failed = await this.pass()
       }
+    } catch (error) {
+      // lease를 잃었으면 복사도 스스로 멈춘다. 끝난 뒤에 알려야 부른 쪽이 DB를 닫아도 된다.
+      await Promise.all(this.copies.values())
+      throw error
     } finally {
       this.ticking = undefined
     }
+    const errors = [...new Map([...failed, ...this.copyErrors]).values()]
     if (errors.length === 1) throw errors[0]
     if (errors.length > 1) throw new AggregateError(errors, `실행 ${errors.length}건을 진행하지 못했습니다`)
   }
 
+  /**
+   * 실행 폴더를 준비한다. 입력이 있으면 얼마나 걸릴지 몰라 뒤에서 복사를 시작만 하고 false를 돌려준다.
+   * 입력이 없으면 양식만 복사하므로 기다린다. 그래야 이번에 준비한 실행도 세션 자리를 우선순위대로 받는다.
+   */
+  private async prepare(run: RunRow, def: WorkDefinition): Promise<boolean> {
+    if (def.inputs.length === 0) {
+      await prepareRun(this.deps, run, def)
+      return true
+    }
+    if (!this.copies.has(run.id) && !this.copyErrors.has(run.id)) this.copies.set(run.id, this.copy(run, def))
+    return false
+  }
+
+  private async copy(run: RunRow, def: WorkDefinition): Promise<void> {
+    try {
+      await prepareRun(this.deps, run, def)
+    } catch (error) {
+      this.copyErrors.set(run.id, error)
+    }
+    this.copies.delete(run.id)
+    this.copied = true
+    this.wake?.()
+  }
+
   /** 모든 실행을 한 번씩 보고 실행마다 마지막 오류를 돌려준다. 한 실행의 오류가 다른 실행을 막지 않는다. */
-  private async pass(): Promise<unknown[]> {
+  private async pass(): Promise<Map<string, unknown>> {
     const { ctx } = this.deps
     const { db } = ctx
     assertLease(ctx)
@@ -294,7 +338,7 @@ export class Engine {
     for (;;) {
       const next = this.nextRuns().filter((run) => !seen.has(run.id))
       if (next.length === 0) {
-        if (waiting.size === 0) return [...errors.values()]
+        if (waiting.size === 0) return errors
         const ids = openRuns('w.priority DESC,').filter((id) => waiting.has(id))
         waiting.clear()
         for (const id of ids) await attempt(id, () => this.advance(id))
@@ -303,14 +347,16 @@ export class Engine {
       for (const run of next) {
         seen.add(run.id)
         await attempt(run.id, async () => {
-          await this.orNeedsCheck(run.id, async () => prepareRun(this.deps, run, this.definition(run.work_id, run.version)))
+          await this.orNeedsCheck(run.id, async () => {
+            await this.prepare(run, this.definition(run.work_id, run.version))
+          })
           await this.advance(run.id, waiting)
         })
       }
     }
   }
 
-  /** 진행 중인 실행이 없는 활성 업무마다 가장 먼저 만든 대기 실행 */
+  /** 진행 중인 실행도 복사 중인 대기 실행도 없는 활성 업무마다 가장 먼저 만든 대기 실행 */
   private nextRuns(): RunRow[] {
     const queued = this.deps.ctx.db
       .prepare(
@@ -319,7 +365,7 @@ export class Engine {
          ORDER BY r.created_at, r.rowid`,
       )
       .all() as RunRow[]
-    const works = new Set<string>()
+    const works = new Set(queued.filter((run) => this.copies.has(run.id)).map((run) => run.work_id))
     return queued.filter((run) => !works.has(run.work_id) && works.add(run.work_id))
   }
 
@@ -370,7 +416,7 @@ export class Engine {
       if (!current && run.work_status !== 'active') return
       // 준비하기 전에 needs_check가 됐다가 이어 가는 실행
       if (!current && !isPrepared(ctx, runId)) {
-        await prepareRun(this.deps, run, def)
+        if (!(await this.prepare(run, def))) return
         continue
       }
       const key = current?.stepKey ?? readySteps(def, rows)[0]

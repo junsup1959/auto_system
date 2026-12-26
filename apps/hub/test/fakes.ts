@@ -219,7 +219,7 @@ export function setupHub(options: HubOptions = {}) {
       throw new HubCrashed(`${writes}번째 쓰기 직후에 꺼졌습니다`)
     })
     const artifacts = new ArtifactStore(join(tmp, 'artifacts'))
-    const works = new Works(ctx, dirs, artifacts, () => {})
+    const works = new Works(ctx, dirs, artifacts, async () => {})
     const process = { alive: true }
     const engine = new Engine({
       ctx, works, artifacts, workspaceRoot: dirs.workspaces, ...options,

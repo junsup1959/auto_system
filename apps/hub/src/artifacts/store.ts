@@ -59,7 +59,11 @@ export class ArtifactStore {
 
   remove(sha256: string): void {
     if (!SHA256.test(sha256)) throw new Error(`sha256이 아닙니다: ${sha256}`)
-    rmSync(join(this.dir, sha256), { force: true })
+    rmSync(this.pathOf(sha256), { force: true })
+  }
+
+  pathOf(sha256: string): string {
+    return join(this.dir, sha256)
   }
 }
 

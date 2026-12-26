@@ -1,7 +1,7 @@
 # 프로세스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: 실행 시작에 요청 id를 더해, 답을 못 받은 시작 요청을 다시 보내도 실행이 하나인 것을 적었다. 거절(`Refused`, `NotFound`)과 내부 오류의 구분, `writeTx` 커밋 뒤의 `onCommit`을 더했다.
+변경 요약: 실행 시작에 요청 id를 더해, 답을 못 받은 시작 요청을 다시 보내도 실행이 하나인 것을 적었다. 거절(`Refused`, `NotFound`)과 내부 오류의 구분, `writeTx` 커밋 뒤의 `onCommit`을 더했다. 입력 복사와 `works/` 커밋을 뒤에서 해 한 업무가 다른 업무를 막지 않게 한 것, 영구 삭제가 지우지 못한 파일을 돌려주고 `purgeExpired`가 마저 지우는 것을 더했다.
 
 지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진이다. 다른 `action`, 실제 세션과의 연결, 배포 절차, 엔진을 주기적으로 부르는 프로세스는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 Runner 프로세스가 있다. 이를 자동으로 띄우고 감시하는 프로세스는 아직 없다.
 
@@ -106,18 +106,22 @@
 
 ## 실행 흐름
 
-원본은 `apps/hub/src/engine/`이다. `Engine.tick()`은 부를 때마다 DB를 읽어 할 일을 정한다. 메모리에 진행 상태를 두지 않으므로 다시 시작한 뒤에도 같은 경로로 이어진다.
+원본은 `apps/hub/src/engine/`이다. `Engine.tick()`은 부를 때마다 DB를 읽어 할 일을 정한다. 진행 상태는 DB에만 두므로 다시 시작한 뒤에도 같은 경로로 이어진다. 메모리에는 지금 하고 있는 입력 복사만 둔다.
 
 ### tick
 
 1. 끝난 실행(`succeeded`, `failed`, `cancelled`)에 `running`으로 남은 작업을 정리한다(아래 "취소"). 끝난 실행에 `planned`로 남은 `file.publish`도 실제 파일에 맞춘다(아래 "`action` 단계").
 2. 진행 중인 실행을 만든 순서대로 하나씩 진행한다.
-3. 진행 중인 실행이 없는 활성 업무마다 대기 중인 실행 1건을 준비하고 진행한다. 순서는 `created_at`, 같으면 넣은 순서다. 실행이 끝나면 같은 tick에서 다음 실행을 시작한다. `needs_check`와 `waiting_*`도 진행 중으로 본다.
+3. 진행 중인 실행이 없는 활성 업무마다 대기 중인 실행 1건을 준비하고 진행한다. 입력 폴더가 있는 실행은 복사를 시작만 하고 다음으로 넘어간다(아래 "시작과 준비"). 순서는 `created_at`, 같으면 넣은 순서다. 실행이 끝나면 같은 tick에서 다음 실행을 시작한다. `needs_check`와 `waiting_*`도 진행 중으로 본다.
 4. 2, 3에서 `agent` 단계를 시작할 차례가 된 실행을 업무의 `priority`가 큰 것부터, 같으면 실행을 만든 순서로 시작한다. 새 실행이 나오면 3부터 다시 한다.
 
-- 동시에 불러도 하나만 돈다. 도는 중에 부르면 끝나기 전에 처음부터 한 번 더 본다.
+5. 할 일이 없으면 하던 입력 복사 하나가 끝나거나 새 `tick`이 올 때까지 기다렸다가 1부터 다시 본다. 복사가 모두 끝나야 `tick`이 끝난다.
+
+- 동시에 불러도 하나만 돈다. 도는 중에 부르면 끝나기 전에 처음부터 한 번 더 본다. 입력을 복사하는 중에 부르면 복사를 기다리지 않고 바로 본다. 모두 같은 promise를 받는다.
+- 실패한 복사는 다음에 `tick`을 부를 때 다시 한다. 다른 복사가 끝나 다시 볼 때는 되풀이하지 않는다. 오류는 `tick`이 끝날 때 알리므로, 다른 업무의 긴 복사가 있으면 그만큼 늦다.
+- 4의 우선순위는 이미 준비한 실행과 입력이 없는 실행 사이에서 지킨다. 입력을 복사하는 실행은 복사가 끝난 뒤에 자리를 받는다.
 - 한 실행의 오류는 다른 실행을 막지 않는다. 모두 본 뒤 던진다(2건 이상이면 `AggregateError`). 여러 번 돌았으면 마지막에 본 오류만, 실행마다 하나씩 던진다. 그사이 풀린 실행은 알리지 않는다.
-- 돌 때마다 처음에, Runner의 답을 받은 뒤에, 작업을 죽이기 전에 lease를 확인한다. 쓸 것이 없어도 lease를 잃었으면 `LeaseLostError`로 멈춘다.
+- 돌 때마다 처음에, Runner의 답을 받은 뒤에, 작업을 죽이기 전에 lease를 확인한다. 쓸 것이 없어도 lease를 잃었으면 `LeaseLostError`로 멈춘다. 하던 복사는 스스로 멈추며, 모두 멈춘 뒤에 오류를 알린다. 원본을 읽는 요청이 돌아오지 않으면(끊긴 네트워크 폴더 등) 그동안 `tick`도 끝나지 않는다.
 - 이 버전이 다룰 수 없는 것을 만나면 오류를 던지지 않고 실행을 `needs_check`로 바꾸며 이유를 남긴다. 읽을 수 없는 정의, 처리기가 없는 단계 종류(`collab`), `command`를 쓰는 `check`, `file.publish`가 아닌 `action`, 보여 줄 수 없는 `show`, 모르는 실행·단계·메시지 상태가 여기에 든다. 진행 중이던(`running`, `waiting`) 단계도 `needs_check`가 되고, 시작하지 않은 단계는 `pending`으로 둔다. `queued`나 `waiting_session`이던 실행은 `running`을 거친다. 이어 가는 방법은 아래 "`needs_check`에서 이어서 진행"에 있다.
 - 그 밖의 오류는 버그이므로 `needs_check`로 바꾸지 않고 던진다.
 - 일시정지한 업무는 새 실행과 새 단계를 시작하지 않는다. 이미 시작한 단계의 결과는 받고, 결과에 따른 재시도 준비와 실행 종료도 한다. 이미 시작한 단계의 복구(아래 표의 다시 시작)도 한다. 보내지 않은 지시는 다시 켤 때까지 보내지 않는다.
@@ -138,6 +142,10 @@
 1. `startRun`이 활성 업무의 현재 버전으로 `queued` 실행과 모든 단계의 `pending` 행을 만들고 `runs.created`를 남긴다. 그 뒤 업무를 고쳐도 이 버전의 정의와 스크립트를 쓴다.
 2. 입력 폴더마다 복사할 목록을 모두 만든 뒤, `runs/.tmp-<runId>-<lease 번호>/`에 `in/<입력 id>/`, `out/`, `templates/`를 만들고 입력과 버전 폴더의 양식을 복사한다. 입력 폴더 안의 링크와 junction은 복사하지 않는다. 사용자가 적은 입력 폴더 자체는 링크여도 읽는다.
 3. 한 트랜잭션에서 실행이 아직 `queued`이고 업무가 활성인지 확인하고, 임시 폴더를 `runs/<runId>/`로 바꾸고, `runs.prepared`(입력 파일마다 경로, 크기, sha256, 그리고 건너뛴 링크)를 남기고, `running`으로 바꾼다.
+
+2, 3은 입력이 있으면 뒤에서 한다. 그동안 다른 업무는 계속 진행하고, 같은 업무의 다음 실행은 기다린다. 같은 실행의 복사는 한 번에 하나다. 입력이 없으면 버전 폴더의 양식만 복사하므로 기다린다.
+
+파일마다, 큰 파일은 1 MiB마다 lease와 실행, 업무의 상태를 확인한다. 취소하거나 일시정지했으면 남은 것을 복사하지 않고 임시 폴더를 지운다. 일시정지한 업무를 다시 켜면 처음부터 복사한다. 임시 폴더와 그 상위 폴더는 확인한 바로 뒤에만 만들고 그 안에서는 상위 폴더를 만들지 않으므로, 늦게 끝난 복사가 영구 삭제한 업무의 폴더를 다시 만들지 않는다.
 
 도중에 꺼지면 `queued`로 남아 처음부터 다시 복사한다. 입력 폴더가 없거나, 읽을 수 없거나, 파일이 하나도 없거나(`desktop.ini`, `Thumbs.db`, `~$`로 시작하는 파일은 하위 폴더의 것까지 세지 않는다. 대소문자는 구분하지 않으며, 다른 파일이 있으면 함께 복사한다), 작업 공간과 겹치면 한 트랜잭션에서 `queued → running → failed`로 끝내고 이유에 경로를 적는다. 작업 공간과 겹치는 입력은 실제 경로(junction과 대소문자를 푼 것)가 `workspaceRoot`와 같거나 그 상위이거나, 이 업무의 폴더(`<workspaceRoot>/<workId>/`)와 같거나 그 안인 것이다. 네트워크 이름(`\\localhost\C$\...`)처럼 실제 경로로도 알아볼 수 없는 겹침은 거부하지 못하지만, 목록을 먼저 만들므로 자기 사본을 다시 복사하지 않고 끝난다. 디스크 부족처럼 복사할 곳의 문제는 `tick`의 오류이고 실행은 `queued`로 남는다.
 
@@ -393,15 +401,23 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 
 1. `data/versions/<workId>/.tmp-*`에 버전 전체를 쓴다.
 2. `writeTx` 안에서 lease와 바탕 버전을 다시 확인하고, 임시 폴더를 `<version>`으로 바꾼 뒤 DB에 저장한다. 그 이름의 폴더가 이미 있으면 DB에 없는 남은 것이므로 바꾼다.
-3. 트랜잭션 밖에서, 영구 삭제하지 않은 업무 중 `works/<id>/`가 현재 버전과 다른 것을 버전 폴더에서 다시 쓴다. 방금 저장한 업무, 앞에서 쓰지 못한 업무, 도중에 꺼져 어긋난 업무가 여기에 든다. 쓰지 못하면 `works.copy_failed` 이벤트를 남긴다.
-4. 쓰지 못한 업무 폴더를 빼고 `works` 저장소를 커밋한다. 실패하면 `works.git_failed` 이벤트를 남긴다. 3, 4가 실패해도 저장은 유효하며 다음 저장이 다시 시도한다.
+3. 여기서 저장한 쪽에 돌아온다. 아래 두 가지는 뒤에서 하고, `settled()`로 끝날 때까지 기다릴 수 있다.
+4. 영구 삭제하지 않은 업무 중 `works/<id>/`가 현재 버전과 다른 것을 버전 폴더에서 다시 쓴다. 방금 저장한 업무, 앞에서 쓰지 못한 업무, 도중에 꺼져 어긋난 업무가 여기에 든다. 쓰지 못하면 `works.copy_failed` 이벤트를 남긴다.
+5. 쓰지 못한 업무 폴더를 빼고 `works` 저장소를 커밋한다. 실패하면 함께 커밋하려던 업무마다 `works.git_failed` 이벤트를 남긴다. 4, 5가 실패해도 저장은 유효하며 다음 저장이 다시 시도한다.
+
+4, 5와 영구 삭제의 `works/<id>/` 삭제는 한 번에 하나만 한다. 커밋을 기다리는 동안 저장이 여러 번이면 차례가 됐을 때의 마지막 내용을 한 번에 커밋하고, 커밋 메시지에 저장마다 한 줄씩 적는다. 차례가 됐을 때 lease를 잃었으면 `works/`를 건드리지 않고 `console.error`로 남긴다. 저장한 뒤 커밋하기 전에 꺼지면 다음 저장이 맞춘다.
 
 영구 삭제 순서:
 
-1. 그 업무의 작업(`jobs`) 중 `exited`나 `unknown`이 아닌 것이 있으면 스크립트가 아직 돌 수 있으므로 아무것도 지우지 않는다. 작업마다 `works.purge_failed`를 남기고 오류를 던진다. tick이 작업을 정리한 뒤 다시 부른다.
+1. 그 업무의 작업(`jobs`) 중 `exited`나 `unknown`이 아닌 것이 있으면 스크립트가 아직 돌 수 있으므로 아무것도 지우지 않는다. 작업마다 `works.purge_failed`를 남기고 `Refused`를 던진다. tick이 작업을 정리한 뒤 다시 부른다.
 2. 한 트랜잭션에서 `purged_at`을 적고, 저장한 정의와 메시지 본문, 산출물 경로, 실행 요청(`runs.request`), 단계의 `result`와 `feedback`, 작업의 `jobs.log_path`를 비우고, `works.purged` 이벤트를 남긴다. 행, 승인 기록, 외부 반영 기록, 이벤트는 감사 기록으로 그대로 둔다.
-3. `data/versions/<workId>/`, `works/<workId>/`(커밋), `workspaces/<workId>/`, 그 업무의 작업 폴더(`runner/jobs/<jobId>/`), 영구 삭제하지 않은 다른 업무가 쓰지 않는 산출물 사본을 지운다. 링크와 junction은 따라가지 않고 링크만 지운다. 작업 폴더의 위치는 DB의 작업 id로 정하고 `log_path`는 쓰지 않는다. 폴더 이름으로 쓸 수 없는 id면 지우지 않고 실패로 다룬다.
-4. 지우지 못한 것은 `works.purge_failed` 이벤트(`path`, `message`)를 남기고 나머지를 계속 지운 뒤 오류를 던진다. 영구 삭제를 다시 부르면 남은 파일만 지운다. 자동으로 다시 부르는 코드는 아직 없다.
+3. `data/versions/<workId>/`, `works/<workId>/`(커밋), `workspaces/<workId>/`, 그 업무의 작업 폴더(`runner/jobs/<jobId>/`), 영구 삭제하지 않은 다른 업무가 쓰지 않는 산출물 사본을 지운다. 링크와 junction은 따라가지 않고 링크만 지운다. 작업 폴더의 위치는 DB의 작업 id로 정하고 `log_path`는 쓰지 않는다. 폴더 이름으로 쓸 수 없는 id면 지우지 않고 실패로 다룬다. 다른 일을 막지 않게 하나씩 기다리며 지우고, 지우기 전마다 lease를 확인한다. 산출물 사본은 지우기 직전에 다른 업무가 쓰지 않는지 다시 확인하며, 그사이 보관되지 않게 확인과 삭제를 한 번에(동기로) 한다.
+4. 지우지 못한 것은 `works.purge_failed` 이벤트(`path`, `message`)를 남기고 나머지를 계속 지운 뒤 `remaining`(`path`, `reason`)으로 돌려준다. 같은 경로를 같은 이유로 못 지운 이벤트는 한 번만 남긴다.
+5. 남은 것이 없으면 `files_removed_at`을 적는다. 남았으면 비워 두며, 영구 삭제를 다시 부르거나 `purgeExpired`가 마저 지운다.
+
+같은 업무의 영구 삭제를 동시에 부르면 한 번만 하고 같은 결과를 돌려준다.
+
+`purgeExpired()`는 휴지통에 넣은 지 30일이 된 업무를 영구 삭제하고, `purged_at`은 있고 `files_removed_at`이 없는 업무의 파일을 마저 지운다. 업무마다 지우기 직전에 조건을 다시 확인하므로, 그사이 복원한 업무는 지우지 않는다. 스크립트가 돌 수 있는 업무는 건너뛴다. 한 업무의 오류는 다음 업무를 막지 않고 모두 본 뒤 던진다. lease를 잃으면 바로 멈춘다. 이 함수를 주기적으로 부르는 프로세스는 아직 없다.
 
 ## 설정과 스크립트의 근거
 
@@ -411,7 +427,9 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 |---|---|---|---|
 | `writeTx`, `acquireLease`, `renewLease`를 `BEGIN IMMEDIATE`로 시작 (`apps/hub/src/db/lease.ts`) | lease를 확인한 뒤 커밋할 때까지 다른 연결이 lease를 가져가면 안 된다. 기본값(`DEFERRED`)은 읽은 뒤 쓰기로 올릴 때 `SQLITE_BUSY`가 날 수 있다. 부작용은 쓸 것이 없어도 쓰기 잠금을 잡는 것이며, 다른 연결은 `busy_timeout`(5초)까지 기다린다 | https://www.sqlite.org/lang_transaction.html#deferred_immediate_and_exclusive_transactions | `IMMEDIATE`는 쓰기 문장을 기다리지 않고 바로 쓰기 트랜잭션을 시작하며, 다른 연결이 쓰는 중이면 `SQLITE_BUSY`가 날 수 있다. 쓰기 트랜잭션은 동시에 하나뿐이다. |
 | better-sqlite3의 `db.transaction(fn).immediate()` 사용, `transition` 안쪽은 `db.transaction(fn)`(savepoint) | 예외가 나면 자동으로 되돌린다. 안쪽 savepoint는 호출한 쪽이 오류를 잡아도 이벤트 없는 상태 변경이 남지 않게 한다 | https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md#transactionfunction---function | 함수가 정상 종료하면 커밋하고 예외면 되돌린다. 트랜잭션 안에서 부르면 savepoint가 되며, async 함수에는 쓸 수 없다. |
-| 입력 폴더의 항목 종류를 `lstat`으로 확인 (`apps/hub/src/engine/prepare.ts`) | 링크나 junction을 따라가 등록하지 않은 폴더의 파일을 복사하지 않는다. 되돌리려면 `copyTree`의 `isSymbolicLink` 줄을 지운다. 부작용은 링크로 넣은 자료가 빠지는 것이며 `runs.prepared`의 `skipped`에 남는다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fslstatpath-options-callback | 심볼릭 링크면 가리키는 파일이 아니라 링크 자체의 정보를 준다. junction은 공식 문서에 없음. 직접 시험: Windows 11, Node 24에서 junction도 링크로 나온다(`apps/hub/test/engine-jobs.test.ts`) |
+| 입력 폴더의 항목 종류를 `lstat`으로 확인 (`apps/hub/src/engine/prepare.ts`) | 링크나 junction을 따라가 등록하지 않은 폴더의 파일을 복사하지 않는다. 되돌리려면 `listTree`의 `isSymbolicLink` 줄을 지운다. 부작용은 링크로 넣은 자료가 빠지는 것이며 `runs.prepared`의 `skipped`에 남는다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fslstatpath-options-callback | 심볼릭 링크면 가리키는 파일이 아니라 링크 자체의 정보를 준다. junction은 공식 문서에 없음. 직접 시험: Windows 11, Node 24에서 junction도 링크로 나온다(`apps/hub/test/engine-jobs.test.ts`) |
+| 임시 폴더 안의 폴더는 `mkdir`에 `recursive`를 주지 않고 만듦 (`apps/hub/src/engine/prepare.ts`) | 복사하는 사이에 영구 삭제나 취소가 지운 폴더를 다시 만들지 않고 오류로 끝난다. 되돌리려면 `copyTree`의 `mkdir`에 `recursive: true`를 준다. 확인 날짜 2026-12-26 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesmkdirpath-options | `recursive`는 상위 폴더도 만들지를 정하며 기본값은 `false`다. |
+| 휴지통 보관 30일 (`TRASH_MS`, `apps/hub/src/works/works.ts`) | ARCHITECTURE.md 5장의 기본값이다. 잘못 지운 업무를 되찾을 시간을 두면서 파일이 계속 쌓이지 않게 한다. 되돌릴 수 없는 삭제이므로 줄일 때 주의한다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 
 아래는 Runner가 다시 떴을 때의 설정(`apps/runner/src/recovery.ts`, `processes.ts`)이다. 작업 폴더의 `job.json`과 `runner/runner.log`만 고치고 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. 되돌리려면 해당 코드를 지운다. 그러면 결과 없는 작업이 모두 바로 `unknown`이 된다. 확인 날짜는 2026-12-26이다.
 

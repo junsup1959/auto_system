@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: `startRun`의 `requestId`와 오류 모듈(`errors.ts`)을 반영했다.
+변경 요약: `startRun`의 `requestId`와 오류 모듈(`errors.ts`)을 반영했다. 업무 관리의 함수를 더했다.
 
 실행할 수 있는 프로세스는 Runner뿐이고 Hub 쪽은 아직 라이브러리다(시험용 Hub 프로세스는 아래 "실제 프로세스로 하는 시험"). 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -21,7 +21,7 @@ flowchart TB
   end
 
   subgraph hub["apps/hub (@hub/hub)"]
-    works["works/works.ts, git.ts<br/>업무 저장, 상태, 영구 삭제"]
+    works["works/works.ts, git.ts<br/>업무 저장, 상태, 영구 삭제<br/>settled, purgeExpired"]
     engine["engine/engine.ts<br/>startRun, tick, cancelRun, resolveStep, resumeRun"]
     prepare["engine/prepare.ts<br/>실행 폴더 준비"]
     graphs["engine/graph.ts<br/>다음 단계, 되돌아갈 단계"]

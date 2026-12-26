@@ -1,7 +1,7 @@
 # 기능 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: 실행 시작의 요청 id(다시 보내도 실행은 하나)와 거절 오류의 구분을 더했다.
+변경 요약: 실행 시작의 요청 id(다시 보내도 실행은 하나)와 거절 오류의 구분을 더했다. 업무 폴더의 커밋을 뒤에서 하는 것, 30일이 지난 휴지통 업무의 영구 삭제, 남은 파일의 정리를 더했다.
 
 지금은 `apps/hub`의 라이브러리 함수와 스크립트를 실행하는 Runner 프로세스(`apps/runner`)만 있고, 이를 부르는 Hub 프로세스, 화면, API는 없다. 호출하는 쪽이 사용자인지 확인하는 권한 검사도 아직 없다.
 
@@ -36,7 +36,7 @@
 - `type`이나 `dataPolicy`가 바뀌면 `restart_required`를 켠다. 이 값을 끄는 기능은 아직 없다.
 - 이전 버전 폴더가 없거나 바뀌었거나 검증을 통과하지 않으면 바뀐 것으로 보고 `L2`로 되돌린 뒤 저장한다.
 
-`works/<workId>/`는 버전 폴더의 사본이다. 저장이나 영구 삭제 때마다 영구 삭제하지 않은 모든 업무의 폴더를 현재 버전과 비교해 다르면 다시 쓴 뒤 커밋한다. 쓰지 못한 업무는 `works.copy_failed`를 남기고 그 업무 폴더만 커밋에서 뺀다. git 커밋 실패는 `works.git_failed`다.
+`works/<workId>/`는 버전 폴더의 사본이다. 저장이나 영구 삭제 때마다 영구 삭제하지 않은 모든 업무의 폴더를 현재 버전과 비교해 다르면 다시 쓴 뒤 커밋한다. 이 일은 저장이 돌아온 뒤에 하며, 기다리는 저장이 여러 번이면 마지막 내용을 한 번에 커밋한다. 쓰지 못한 업무는 `works.copy_failed`를 남기고 그 업무 폴더만 커밋에서 뺀다. git 커밋 실패는 `works.git_failed`다.
 
 ### 상태 변경
 
@@ -47,11 +47,13 @@
 | 보관 | `succeeded`, `failed`, `cancelled`가 아닌 실행이 있으면 거부한다 |
 | 휴지통 | 초안이나 보관에서만. 같은 트랜잭션에서 업무 토큰을 모두 폐기한다 |
 | 복원 | 지우기 전 상태(`draft` 또는 `archived`)로 돌아간다. 검증 없이 활성화되지 않는다 |
-| 영구 삭제 | 휴지통에서만. 저장한 정의, 메시지 본문, 산출물 경로와 파일, 실행 요청, 단계 결과와 의견, 스크립트의 출력과 기록(작업 폴더), 로그 경로를 지운다. 스크립트가 아직 돌 수 있으면 아무것도 지우지 않고 알린다. 승인 기록(`approvals`), 이벤트, 외부 반영 기록은 감사 기록으로 남기므로 그 안의 내용은 남는다. `works/`의 git 이력에도 남는다. 순서는 [process-spec.md](process-spec.md) 참고 |
+| 영구 삭제 | 휴지통에서만. 저장한 정의, 메시지 본문, 산출물 경로와 파일, 실행 요청, 단계 결과와 의견, 스크립트의 출력과 기록(작업 폴더), 로그 경로를 지운다. 스크립트가 아직 돌 수 있으면 아무것도 지우지 않고 거절한다. 지우지 못한 파일은 경로와 이유를 돌려준다. 승인 기록(`approvals`), 이벤트, 외부 반영 기록은 감사 기록으로 남기므로 그 안의 내용은 남는다. `works/`의 git 이력에도 남는다. 순서는 [process-spec.md](process-spec.md) 참고 |
+
+휴지통에 넣은 지 30일이 된 업무의 영구 삭제와 남은 파일의 정리는 `purgeExpired`가 한다. 이를 주기적으로 부르는 프로세스는 아직 없다.
 
 영구 삭제한 업무는 다시 영구 삭제(남은 파일 정리) 말고는 모든 기능이 거부한다.
 
-아직 없는 것: 삭제 전 영향 표시, 병합되지 않은 커밋과 연결된 업무의 확인, 30일 뒤 자동 영구 삭제, 업무 복제.
+아직 없는 것: 삭제 전 영향 표시, 병합되지 않은 커밋과 연결된 업무의 확인, 업무 복제.
 
 ## 업무 실행
 
@@ -151,7 +153,7 @@
 | `core.longpaths=true` | 260자를 넘는 경로의 파일도 커밋한다. Git for Windows에만 있는 설정이다 | https://github.com/git-for-windows/git/blob/main/Documentation/config/core.adoc | Git for Windows의 내장 명령에서 긴 경로를 켠다. 기본값은 꺼짐이며 다른 도구는 긴 경로를 못 다룰 수 있다 |
 | `commit.gpgsign=false` | 전역에서 서명을 켠 PC에서 암호 입력을 기다리거나 실패하지 않게 한다 | https://git-scm.com/docs/git-config#Documentation/git-config.txt-commitgpgSign | 모든 커밋에 GPG 서명을 할지 정한다 |
 | `--git-dir=.git --work-tree=.`, `GIT_`로 시작하는 환경 변수 제거 (자체 결정) | `.git`이 망가졌거나 `GIT_DIR`이 있을 때 다른 저장소에 커밋하지 않는다 | https://git-scm.com/docs/git#Documentation/git.txt---git-dirltpathgt | `--git-dir`(또는 `GIT_DIR`)을 주면 상위 폴더에서 저장소를 찾는 동작이 꺼진다 |
-| git 명령 제한 시간 30초, `windowsHide` (자체 결정) | 멈춘 git 때문에 Hub가 계속 기다리지 않고, 콘솔 창을 띄우지 않는다. 넘으면 `works.git_failed`다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processexecfilesyncfile-args-options | `timeout`은 자식 프로세스의 최대 실행 시간이고 `windowsHide`는 Windows의 콘솔 창을 숨긴다 |
+| git을 `execFile`로 실행. 명령마다 제한 시간 30초, `windowsHide` (자체 결정) | 커밋하는 동안에도 Hub가 다른 일을 한다. 인자는 배열로 넘기고 셸을 쓰지 않는다. 멈춘 git 때문에 다음 커밋이 계속 기다리지 않고, 콘솔 창을 띄우지 않는다. 넘으면 `works.git_failed`다. 부작용은 바뀐 파일 이름의 목록이 1 MiB를 넘으면 커밋에 실패하는 것이다. 확인 날짜 2026-12-26 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#child_processexecfilefile-args-options-callback | `shell`의 기본값은 `false`다. `timeout`을 넘기면 자식 프로세스에 신호를 보내 끝낸다. `windowsHide`는 Windows의 콘솔 창을 숨긴다. 출력이 `maxBuffer`(기본값 1 MiB)를 넘으면 끝낸다 |
 | `fs/promises`의 `copyFile`에 `COPYFILE_EXCL` (`apps/hub/src/effects/publish.ts`) | 이름을 정한 뒤 다른 프로그램이 같은 이름을 만들어도 덮어쓰지 않는다. `rename`은 기존 파일을 덮어쓰므로 쓰지 않는다. 대상 폴더에 새 파일 1개를 만들며, 되돌리려면 그 파일을 지운다. 부작용: 복사하다 꺼지면 일부만 써진 파일이 남을 수 있어 `needs_check`로 확인받고, 복사하다 오류가 나면 Node가 쓰던 파일을 지우려 할 수 있다. 지웠고 폴더의 목록에 없으면 `failed`, 남았으면 `needs_check`라 결과는 사실과 같다. 이미 있던 남의 파일은 열기 전에 실패한다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisescopyfilesrc-dest-mode, https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesrenameoldpath-newpath | `COPYFILE_EXCL`이면 대상이 이미 있을 때 실패한다. 복사가 원자적이라는 보장은 없고, 대상을 연 뒤 오류가 나면 대상을 지우려고 시도한다. `COPYFILE_EXCL`을 예외로 두지 않으므로 이때도 적용된다고 본다. `fsPromises.rename`의 설명에는 덮어쓰기가 없고, 직접 시험한 결과 Windows 11, Node 24에서 기존 파일을 덮어쓴다 |
 | 저장할 이름을 대소문자 구분 없이 비교 (`nextVersionName`) | 대소문자만 다른 이름은 Windows에서 같은 파일이다 | https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file | 이름의 대소문자가 구분된다고 가정하지 말라고 안내한다. `OSCAR`, `Oscar`, `oscar`는 같은 이름으로 본다 |
-| 영구 삭제의 `rmSync(recursive, force)`가 junction을 따라가지 않음 | 작업 공간이나 작업 폴더(`runner/jobs/<jobId>/`)에 만든 junction으로 다른 폴더가 지워지면 안 된다 | 공식 문서에 없음 (https://nodejs.org/docs/latest-v24.x/api/fs.html#fsrmsyncpath-options 에는 링크 처리 설명이 없다) | 직접 시험: Windows 11, Node 24에서 안쪽 junction과 대상 자체가 junction인 경우 모두 링크만 지워졌다. `apps/hub/test/works.test.ts`가 검사한다 |
+| 영구 삭제의 `fs/promises` `rm(recursive, force)`가 junction을 따라가지 않음 | 작업 공간이나 작업 폴더(`runner/jobs/<jobId>/`)에 만든 junction으로 다른 폴더가 지워지면 안 된다. 큰 폴더를 지우는 동안에도 Hub가 다른 일을 하게 비동기로 지운다. `maxRetries`는 기본값(0)이라 막힌 파일은 바로 남은 것으로 돌려주고 다음에 다시 한다. 확인 날짜 2026-12-26 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesrmpath-options | `force`면 없는 경로를 무시하고 `recursive`면 폴더 안까지 지운다. 링크와 junction 처리는 공식 문서에 없음. 직접 시험: Windows 11, Node 24에서 안쪽 junction과 대상 자체가 junction인 경우 모두 링크만 지워졌다. `apps/hub/test/works.test.ts`가 검사한다 |
