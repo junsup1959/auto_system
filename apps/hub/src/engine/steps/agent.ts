@@ -1,10 +1,10 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { ApprovalState } from '@hub/protocol'
 import { resolveInside } from '../../artifacts/store.ts'
 import { assertLease, type Ctx, writeTx } from '../../db/lease.ts'
 import { Refused } from '../../errors.ts'
-import { renameWaiting } from '../../rename.ts'
+import { removeWaiting, renameWaiting } from '../../locked.ts'
 import type { ToolResult } from '../engine.ts'
 import type { StepRow } from '../graph.ts'
 import {
@@ -143,7 +143,7 @@ function prepareFiles({ ctx, artifacts }: Deps, { run, step, row, dir }: Task): 
       .get(run.id, step.id, row.attempt) as { path: string; sha256: string; attempt: number } | undefined
     const left = resolveInside(dir, `.left/${name}`)
     if (row.attempt === 1 || earlier?.attempt === row.attempt - 1) {
-      rmSync(left, { force: true })
+      removeWaiting(left, () => assertLease(ctx))
     } else if (instructed(ctx, run.id, step.id, row.attempt - 1) && statSync(output, { throwIfNoEntry: false })?.isFile()) {
       mkdirSync(dirname(left), { recursive: true })
       renameWaiting(output, left, () => assertLease(ctx))
@@ -161,7 +161,7 @@ function prepareFiles({ ctx, artifacts }: Deps, { run, step, row, dir }: Task): 
       copyFileSync(earlier.path, target)
       previous = { path: target, from: 'accepted' }
     }
-    rmSync(output, { recursive: true, force: true })
+    removeWaiting(output, () => assertLease(ctx))
     mkdirSync(dirname(output), { recursive: true })
     return { ok: true, output, previous }
   } catch (error) {

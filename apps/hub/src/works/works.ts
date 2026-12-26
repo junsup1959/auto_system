@@ -13,7 +13,7 @@ import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { ENDED_SQL, transition } from '../engine/transition.ts'
 import { NotFound, Refused } from '../errors.ts'
-import { renameWaiting } from '../rename.ts'
+import { renameWaiting } from '../locked.ts'
 import type { WorkTokens } from '../session/tokens.ts'
 import { commitAll } from './git.ts'
 

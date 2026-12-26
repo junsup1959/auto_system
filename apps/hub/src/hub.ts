@@ -159,6 +159,8 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
     throw new Refused(`포트 ${settings.hub.port}을 열 수 없습니다. ${why}. 그 프로그램을 끄거나 config/settings.yaml의 hub.port를 바꾸세요`)
   }
 
+  /** 하던 정리 작업이 오래 닫기를 막지 않게 한다. */
+  const leaving = new AbortController()
   loop = new Loop({
     renew: () => renewLease(db, lease, leaseMs, ctx.clock.now()),
     tick: () => engine.tick(),
@@ -166,7 +168,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
       // 하나가 계속 실패해도 다른 것은 한다.
       const chores = [
         ['끝난 로그인', () => auth.deleteEnded()], ['휴지통', () => works.purgeExpired()], ['도구 기록', () => records.deleteOld()],
-        ['꺼진 복사의 임시 폴더', () => removeLeftovers(ctx, workspaceRoot)],
+        ['꺼진 복사의 임시 폴더', () => removeLeftovers(ctx, workspaceRoot, leaving.signal)],
       ] as const
       for (const [what, work] of chores) {
         try {
@@ -188,6 +190,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
 
   let closing: Promise<void> | undefined
   async function shutdown(running: Loop): Promise<void> {
+    leaving.abort()
     const cleaned = running.stop()
     const errors: unknown[] = []
     const stopEngine = async () => {

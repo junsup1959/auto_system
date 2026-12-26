@@ -15,6 +15,8 @@ const disk = vi.hoisted(() => ({
   noSpace: new Set<string>(),
   /** 남은 임시 폴더를 지우는 데 더 걸리는 시간(ms) */
   slowCleanup: 0,
+  /** 있는 것을 지우기 시작한 횟수 */
+  removing: 0,
   /** 이름에 이 글이 든 것은 지우지 못한다. */
   stuck: undefined as string | undefined,
   /** 실행 폴더의 이름을 바꾸려 한 횟수와, 있으면 그때 내는 오류 */
@@ -33,7 +35,8 @@ vi.mock('node:fs/promises', async (original) => {
     return real.open(path, flags)
   }
   const rm: typeof real.rm = async (path, options) => {
-    if (disk.stuck && String(path).includes(disk.stuck)) throw new Error(`EBUSY ${disk.stuck}`)
+    if (disk.stuck && String(path).includes(disk.stuck) && existsSync(path)) throw new Error(`EBUSY ${disk.stuck}`)
+    if (existsSync(path)) disk.removing++
     if (disk.slowCleanup > 0 && String(path).includes('.tmp-') && existsSync(path)) await setTimeout(disk.slowCleanup)
     return real.rm(path, options)
   }
@@ -65,6 +68,7 @@ beforeEach(() => {
   releases = []
   disk.opened = []
   disk.renames = 0
+  disk.removing = 0
 })
 afterEach(async () => {
   for (const release of releases) release()
@@ -450,7 +454,7 @@ function leave(workId: string, runId: string, epoch = 1): string {
   writeFileSync(join(runsOf(workId), name, 'in', 'a.txt'), '1')
   return name
 }
-const clean = () => removeLeftovers(h.ctx, h.dirs.workspaces)
+const clean = (stop = new AbortController().signal) => removeLeftovers(h.ctx, h.dirs.workspaces, stop)
 
 test('복사하다 꺼진 뒤 취소한 실행의 임시 폴더를 지우고, 끝나지 않은 실행의 것과 다른 이름은 둔다', async () => {
   const run = h.start(work('w'))
@@ -506,4 +510,28 @@ test('하나를 지우지 못해도 나머지를 지운 뒤 알리고, lease를 
   loseLease()
   await expect(clean()).rejects.toThrow(LeaseLostError)
   expect(readdirSync(runsOf('a'))).toEqual([names[0]])
+})
+
+test('Hub를 닫으면 하던 삭제만 마치고 다음 폴더로 넘어가지 않는다', async () => {
+  const runs = ['a', 'b'].map((id) => h.start(work(id)))
+  ;['a', 'b'].forEach((id, i) => leave(id, runs[i]!))
+  h.restart()
+  for (const run of runs) await h.engine.cancelRun(run, '그만')
+  disk.slowCleanup = 1
+  const stop = new AbortController()
+  const cleaning = clean(stop.signal)
+  await until(() => disk.removing > 0)
+  stop.abort()
+  await cleaning
+  expect(['a', 'b'].map((id) => readdirSync(runsOf(id)).length)).toEqual([0, 1])
+})
+
+test('임시 폴더까지 지우지 못해도 준비하지 못한 이유를 알리고, 지우지 못한 것은 기록한다', async () => {
+  const logged: unknown[] = []
+  h.ctx.log = (what, error) => void logged.push([what, String(error)])
+  const run = h.start(work('w', [source('slow')]))
+  disk.renameError = 'EPERM'
+  disk.stuck = '.tmp-'
+  await expect(h.tick()).rejects.toThrow('EPERM')
+  expect(logged).toEqual([[expect.stringContaining(run), 'Error: EBUSY .tmp-']])
 })

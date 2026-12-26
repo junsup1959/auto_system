@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { renameWaiting } from '../src/rename.ts'
+import { renameWaiting } from '../src/locked.ts'
 
 let tmp: string
 beforeEach(() => {

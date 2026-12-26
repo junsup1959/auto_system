@@ -42,7 +42,7 @@
 |---|---|---|
 | lease 갱신 | 5초마다 | 기록하고 다음에 다시 한다 |
 | `engine.tick()` | 뜰 때, 1초마다, 상태를 바꾼 요청 직후(`kick`) | 기록하고 다음에 다시 한다. 실행 하나의 오류는 `onRunError`로 바로 기록한다 |
-| 정리: `auth.deleteEnded()`, `works.purgeExpired()` | 뜰 때, 1시간마다. 하던 것이 있으면 건너뛴다 | 기록하고 나머지 하나는 그대로 한다. 1시간 뒤에 다시 한다 |
+| 정리: `auth.deleteEnded()`, `works.purgeExpired()`, `records.deleteOld()`, `removeLeftovers()` | 뜰 때, 1시간마다. 하던 것이 있으면 건너뛴다 | 기록하고 나머지는 그대로 한다. 1시간 뒤에 다시 한다 |
 
 - 입력 복사가 있으면 `tick`은 몇 시간 뒤에 끝날 수도 있다. 그래도 1초마다 다시 불러 다른 업무를 진행한다.
 - 같은 오류는 10분에 한 번만 기록한다.
@@ -233,7 +233,7 @@
 
 파일마다, 큰 파일은 1 MiB마다 lease와 실행, 업무의 상태를 확인한다. 취소하거나 일시정지했으면 남은 것을 복사하지 않고 임시 폴더를 지운다. 일시정지한 업무를 다시 켜면 처음부터 복사한다. 임시 폴더와 그 상위 폴더는 확인한 바로 뒤에만 만들고 그 안에서는 상위 폴더를 만들지 않으므로, 늦게 끝난 복사가 영구 삭제한 업무의 폴더를 다시 만들지 않는다.
 
-도중에 꺼지면 임시 폴더가 남는다. 그 실행을 다시 준비하면 그때 지우고, 그 전에 취소하는 등으로 실행이 끝났으면 `removeLeftovers`가 Hub가 뜰 때와 1시간마다 지운다. 끝난 실행의 것이고 이름의 lease 번호가 지금보다 작은 실제 폴더만 지운다. 지금 번호의 것은 아직 복사하는 중일 수 있어 두며, 링크는 따라가지 않는다. 지우지 못하면 로그에 남기고 다음에 다시 한다.
+도중에 꺼지면 임시 폴더가 남는다. 그 실행을 다시 준비하면 그때 지우고, 그 전에 취소하는 등으로 실행이 끝났으면 `removeLeftovers`가 Hub가 뜰 때와 1시간마다 지운다. 끝난 실행의 것이고 이름의 lease 번호가 지금보다 작은 실제 폴더만 지운다. 지금 번호의 것은 아직 복사하는 중일 수 있어 두며, 링크는 따라가지 않는다. 지우지 못하면 로그에 남기고 다음에 다시 한다. Hub를 닫으면 하던 삭제만 마친다.
 
 도중에 꺼지면 `queued`로 남아 처음부터 다시 복사한다. 입력 폴더가 없거나, 읽을 수 없거나, 파일이 하나도 없거나(`desktop.ini`, `Thumbs.db`, `~$`로 시작하는 파일은 하위 폴더의 것까지 세지 않는다. 대소문자는 구분하지 않으며, 다른 파일이 있으면 함께 복사한다), 작업 공간과 겹치면 한 트랜잭션에서 `queued → running → failed`로 끝내고 이유에 경로를 적는다. 작업 공간과 겹치는 입력은 실제 경로(junction과 대소문자를 푼 것)가 `workspaceRoot`와 같거나 그 상위이거나, 이 업무의 폴더(`<workspaceRoot>/<workId>/`)와 같거나 그 안인 것이다. 네트워크 이름(`\\localhost\C$\...`)처럼 실제 경로로도 알아볼 수 없는 겹침은 거부하지 못하지만, 목록을 먼저 만들므로 자기 사본을 다시 복사하지 않고 끝난다. 디스크 부족처럼 복사할 곳의 문제는 `tick`의 오류이고 실행은 `queued`로 남는다.
 
@@ -560,7 +560,7 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 | better-sqlite3의 `db.transaction(fn).immediate()` 사용, `transition` 안쪽은 `db.transaction(fn)`(savepoint) | 예외가 나면 자동으로 되돌린다. 안쪽 savepoint는 호출한 쪽이 오류를 잡아도 이벤트 없는 상태 변경이 남지 않게 한다 | https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md#transactionfunction---function | 함수가 정상 종료하면 커밋하고 예외면 되돌린다. 트랜잭션 안에서 부르면 savepoint가 되며, async 함수에는 쓸 수 없다. |
 | 입력 폴더의 항목 종류를 `lstat`으로 확인 (`apps/hub/src/engine/prepare.ts`) | 링크나 junction을 따라가 등록하지 않은 폴더의 파일을 복사하지 않는다. 되돌리려면 `listTree`의 `isSymbolicLink` 줄을 지운다. 부작용은 링크로 넣은 자료가 빠지는 것이며 `runs.prepared`의 `skipped`에 남는다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fslstatpath-options-callback | 심볼릭 링크면 가리키는 파일이 아니라 링크 자체의 정보를 준다. junction은 공식 문서에 없음. 직접 시험: Windows 11, Node 24에서 junction도 링크로 나온다(`apps/hub/test/engine-jobs.test.ts`) |
 | 임시 폴더 안의 폴더는 `mkdir`에 `recursive`를 주지 않고 만듦 (`apps/hub/src/engine/prepare.ts`) | 복사하는 사이에 영구 삭제나 취소가 지운 폴더를 다시 만들지 않고 오류로 끝난다. 되돌리려면 `copyTree`의 `mkdir`에 `recursive: true`를 준다. 확인 날짜 2026-12-26 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesmkdirpath-options | `recursive`는 상위 폴더도 만들지를 정하며 기본값은 `false`다. |
-| 실행 폴더의 이름 바꾸기만 `EPERM`, `EACCES`, `EBUSY`일 때 50 ms 간격으로 10번 다시 함 (`RENAME_RETRIES`, `RENAME_RETRY_MS`, `apps/hub/src/rename.ts`, 횟수와 간격은 자체 결정). 버전 폴더, 업무 토큰 파일, 실패한 `agent` 시도가 남긴 파일의 이름 바꾸기도 같다 | 새로 쓴 파일을 백신 등이 잠깐 열면 큰 입력을 처음부터 다시 복사해야 한다. 기다리는 동안 트랜잭션을 잡지 않는다. 나머지 셋은 다시 하지 않으면 사용자의 저장이나 활성화가 거절되거나 단계가 실패로 끝난다. 동기 함수라 기다리는 동안(최대 0.5초) Hub 전체가 멈추는 것이 부작용이다. 산출물 보관은 다음 `tick`이나 세션의 다음 보고가 다시 하므로 넣지 않았다. 계속 잠겨 있으면 오류를 0.5초 늦게 안다. 되돌리려면 `prepareRun`의 되풀이를 지우고 `renameWaiting`을 `renameSync`로 바꾼다. 확인 날짜 2026-12-27 | https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information#remarks | 폴더나 그 하위 폴더에 열린 핸들이 있는 파일이 있으면 폴더의 이름을 바꿀 수 없다. Node의 오류 코드는 이 문서에 없음. 직접 시험(Windows 11, Node 26): 다른 프로세스가 공유를 모두 허용하고 파일 하나를 열어도 `EPERM`이고, 닫으면 바로 된다 |
+| 실행 폴더의 이름 바꾸기만 `EPERM`, `EACCES`, `EBUSY`일 때 50 ms 간격으로 10번 다시 함 (`LOCK_RETRIES`, `LOCK_RETRY_MS`, `apps/hub/src/locked.ts`, 횟수와 간격은 자체 결정). 버전 폴더, 업무 토큰 파일, 실패한 `agent` 시도가 남긴 파일의 이름 바꾸기와, 새 시도 전에 이전 산출물을 지우는 것도 같다 | 새로 쓴 파일을 백신 등이 잠깐 열면 큰 입력을 처음부터 다시 복사해야 한다. 기다리는 동안 트랜잭션을 잡지 않는다. 나머지는 다시 하지 않으면 사용자의 저장이나 활성화가 거절되거나 단계가 실패로 끝난다. 동기 함수라 기다리는 동안(최대 0.5초) Hub 전체가 멈추는 것이 부작용이다. 산출물 보관은 다음 `tick`이나 세션의 다음 보고가 다시 하므로 넣지 않았다. 계속 잠겨 있으면 오류를 0.5초 늦게 안다. 되돌리려면 `prepareRun`의 되풀이를 지우고 `renameWaiting`, `removeWaiting`을 `renameSync`, `rmSync`로 바꾼다. 확인 날짜 2026-12-27 | https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information#remarks | 폴더나 그 하위 폴더에 열린 핸들이 있는 파일이 있으면 폴더의 이름을 바꿀 수 없다. Node의 오류 코드는 이 문서에 없음. 직접 시험(Windows 11, Node 26): 다른 프로세스가 공유를 모두 허용하고 파일 하나를 열어도 `EPERM`이고, 닫으면 바로 된다. 파일 하나는 삭제 공유를 허용하지 않고 열었을 때만 이름을 바꾸거나(`EBUSY`) 지울(`EPERM`) 수 없다 |
 | 휴지통 보관 30일 (`TRASH_MS`, `apps/hub/src/works/works.ts`) | ARCHITECTURE.md 5장의 기본값이다. 잘못 지운 업무를 되찾을 시간을 두면서 파일이 계속 쌓이지 않게 한다. 되돌릴 수 없는 삭제이므로 줄일 때 주의한다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 
 아래는 Runner가 다시 떴을 때의 설정(`apps/runner/src/recovery.ts`, `processes.ts`)이다. 작업 폴더의 `job.json`과 `runner/runner.log`만 고치고 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. 되돌리려면 해당 코드를 지운다. 그러면 결과 없는 작업이 모두 바로 `unknown`이 된다. 확인 날짜는 2026-12-26이다.

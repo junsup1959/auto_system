@@ -8,7 +8,7 @@ import { assertNotLink, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { Refused } from '../errors.ts'
-import { renameWaiting } from '../rename.ts'
+import { renameWaiting } from '../locked.ts'
 
 /** bridge는 /session, hook은 /hooks만 연다. */
 export type TokenKind = 'bridge' | 'hook'
