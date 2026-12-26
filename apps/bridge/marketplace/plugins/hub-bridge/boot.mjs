@@ -4,8 +4,10 @@ import { isAbsolute } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const entry = process.env.HUB_BRIDGE_ENTRY ?? ''
-if (!isAbsolute(entry)) {
+if (isAbsolute(entry)) {
+  await import(pathToFileURL(entry).href)
+} else {
+  // process.exit는 이유를 다 쓰기 전에 끝낼 수 있다.
   console.error('업무 세션이 아닙니다. scripts/start-work.ps1로 연 세션에서만 동작합니다')
-  process.exit(1)
+  process.exitCode = 1
 }
-await import(pathToFileURL(entry).href)
