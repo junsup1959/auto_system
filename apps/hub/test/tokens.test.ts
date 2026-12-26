@@ -376,6 +376,31 @@ describe('파일을 저장하지 못함', () => {
 })
 
 describe('폴더', () => {
+  test('.run이 링크면 그 너머에 토큰을 쓰지 않는다', () => {
+    env.works.create(def(), files)
+    const outside = join(env.tmp, 'outside')
+    mkdirSync(outside)
+    symlinkSync(outside, join(env.tmp, '.run'), 'junction')
+    expect(() => env.works.setStatus(id, 'active')).toThrow(Refused)
+    env.db.prepare(`UPDATE works SET status = 'active' WHERE id = ?`).run(id)
+    env.tokens.ensureAll()
+    expect(readdirSync(outside)).toEqual([])
+  })
+
+  test('토큰이 없거나 맞지 않는 활성 agent 업무를 안다', () => {
+    active(AGENT)
+    active(AGENT, 'other')
+    active(SCRIPT, 'script')
+    expect(env.tokens.missing()).toEqual([])
+    rmSync(file('hook'))
+    writeFileSync(file('bridge', 'other'), 'x')
+    expect(env.tokens.missing()).toEqual([id, 'other'].sort())
+    env.works.setStatus('other', 'paused')
+    expect(env.tokens.missing()).toEqual([id])
+    env.tokens.ensureAll()
+    expect(env.tokens.missing()).toEqual([])
+  })
+
   test('.run의 업무 폴더가 링크면 쓰지도 지우지도 않는다', () => {
     env.works.create(def(), files)
     const outside = join(env.tmp, 'outside')

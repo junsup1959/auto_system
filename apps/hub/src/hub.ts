@@ -143,7 +143,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
     try {
       await opts.protect?.(paths.run)
     } catch (error) {
-      log('업무 토큰 폴더(.run)의 권한을 바꾸지 못했습니다. 이 PC의 다른 계정이 토큰을 읽을 수 있습니다', error)
+      log(`업무 토큰 폴더를 지키지 못해 이 PC의 다른 계정이 토큰을 읽을 수 있습니다: ${paths.run}. ${(error as Error).message}`, error)
     }
     // 앞의 Hub가 토큰을 바꾸다 꺼졌을 수 있다. 세션이 붙기 전에 맞춘다.
     tokens.ensureAll()

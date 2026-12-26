@@ -97,6 +97,25 @@ export class WorkTokens {
     return found
   }
 
+  /** 켜져 있고 agent 단계가 있는데 토큰이 없거나 통하지 않는 업무. 세션을 열 수 없다. */
+  missing(): string[] {
+    const works = this.ctx.db
+      .prepare(
+        `SELECT w.id, v.definition FROM works w JOIN work_versions v ON v.work_id = w.id AND v.version = w.current_version
+         WHERE w.status = 'active' AND w.purged_at IS NULL ORDER BY w.id`,
+      )
+      .all() as { id: string; definition: string }[]
+    const usable = (workId: string, kind: TokenKind): boolean => {
+      try {
+        const hash = this.savedHash(workId, kind)
+        return hash !== undefined && this.accepts(workId, kind, hash)
+      } catch {
+        return false
+      }
+    }
+    return works.filter(({ id, definition }) => hasAgentStep(definition) && !KINDS.every((kind) => usable(id, kind))).map(({ id }) => id)
+  }
+
   /**
    * issue는 있어야 하는 것, idle은 아직 필요 없는 것, none은 없어야 하는 것이다.
    * 한 번 만든 토큰은 정의에서 agent 단계가 없어져도 둔다. 앞 버전으로 도는 실행의 세션이 쓴다.
@@ -183,6 +202,7 @@ export class WorkTokens {
 
   private file(workId: string, kind: TokenKind): string {
     // 링크면 다른 업무나 다른 곳의 파일을 쓰거나 지우게 된다.
+    assertNotLink(this.dir)
     assertNotLink(this.folder(workId))
     return resolveInside(this.dir, `${workId}/${kind}.token`)
   }

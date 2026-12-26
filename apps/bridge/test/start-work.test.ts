@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { setTimeout } from 'node:timers/promises'
 import type { Launch, LaunchRefusal } from '@hub/protocol'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -15,7 +16,12 @@ vi.setConfig({ testTimeout: 20_000 })
 const FAKE = join(import.meta.dirname, 'fake-cli.ts')
 const REPO = join(import.meta.dirname, '../../..')
 const SAVED = '22222222-2222-4222-8222-222222222222'
-const BLOCKED = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'CLAUDE_CODE_DISABLE_FEATURE_FLAGS', 'DISABLE_GROWTHBOOK', 'DISABLE_TELEMETRY', 'DO_NOT_TRACK']
+const BLOCKED = [
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID', 'ANTHROPIC_CONFIG_DIR',
+  'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_MANTLE', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD', 'CLAUDE_CONFIG_DIR',
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'CLAUDE_CODE_DISABLE_FEATURE_FLAGS', 'DISABLE_GROWTHBOOK', 'DISABLE_TELEMETRY', 'DO_NOT_TRACK',
+]
 
 let tmp: string
 let root: string
@@ -25,6 +31,10 @@ let port: number
 let printed: string[]
 /** 업무 id -> Hub의 답 */
 let answers: Record<string, Partial<Launch> | LaunchRefusal>
+/** 이 업무에는 JSON이 아닌 답을 한다. */
+let garbled: string | undefined
+/** Hub가 아는, 토큰이 없는 업무의 수 */
+let missing: number
 let env: NodeJS.ProcessEnv
 
 beforeEach(async () => {
@@ -33,8 +43,12 @@ beforeEach(async () => {
   log = join(tmp, 'log')
   printed = []
   answers = {}
+  garbled = undefined
+  missing = 0
   server = createServer((req, res) => {
+    if (req.url === '/internal/sessions') return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ missing }))
     const id = /^Bearer hook-(.+)$/.exec(req.headers.authorization ?? '')?.[1] ?? ''
+    if (id !== '' && id === garbled) return void res.writeHead(200).end('<html>')
     const answer = answers[id]
     const status = req.url !== '/hooks/launch' || req.method !== 'GET' ? 404 : !answer ? 401 : 'error' in answer ? 409 : 200
     const ok = { workspace: join(tmp, '작업 공간', id), sessionId: null, model: 'opus', maxSubagents: 2, state: 'active', agent: true, free: 6 }
@@ -45,7 +59,7 @@ beforeEach(async () => {
   mkdirSync(join(root, 'config'), { recursive: true })
   writeFileSync(join(root, 'config', 'settings.yaml'), `hub: { port: ${port} }\nworkspaceRoot: C:/x\n`)
   env = { ...process.env, FAKE_LOG: log }
-  for (const name of [...BLOCKED, 'CLAUDECODE']) delete env[name]
+  for (const name of BLOCKED) delete env[name]
 })
 afterEach(async () => {
   server.closeAllConnections()
@@ -74,7 +88,11 @@ const valueOf = (args: string[], name: string) => args[args.indexOf(name) + 1]!
 test('새 세션을 연다: 인자가 그대로 도착하고 설정 파일에는 토큰이 없다', async () => {
   addWork('w')
   env.FAKE_EXIT = '7'
-  Object.assign(env, { OTEL_LOG_USER_PROMPTS: '1', otel_resource_attributes: 'x', HUB_WINDOW_ID: 'old' })
+  Object.assign(env, {
+    OTEL_LOG_USER_PROMPTS: '1', otel_resource_attributes: 'x', HUB_WINDOW_ID: 'old',
+    // 다른 Claude Code 세션 안에서 띄우면 물려받는다. SIMPLE은 hook과 플러그인을 끈다.
+    CLAUDECODE: '1', claude_code_simple: '1', CLAUDE_CODE_SESSION_ID: 'x', CLAUDE_EFFORT: 'low', AI_AGENT: 'x', CLAUDE_CODE_GIT_BASH_PATH: 'C:\\g\\bash.exe',
+  })
   expect(await startWork('w', options())).toBe(7)
 
   const [{ args, cwd, env: got }] = sessions() as [Call]
@@ -93,6 +111,9 @@ test('새 세션을 연다: 인자가 그대로 도착하고 설정 파일에는
   expect(Object.keys(got).filter((name) => /^otel_/i.test(name)).sort()).toEqual([
     'OTEL_EXPORTER_OTLP_HEADERS', 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT', 'OTEL_EXPORTER_OTLP_LOGS_PROTOCOL', 'OTEL_LOGS_EXPORTER', 'OTEL_METRICS_EXPORTER',
   ])
+  for (const call of calls()) {
+    expect(Object.keys(call.env).filter((name) => /^(claude|ai_agent)/i.test(name) && name !== 'CLAUDE_CODE_ENABLE_TELEMETRY')).toEqual(['CLAUDE_CODE_GIT_BASH_PATH'])
+  }
   for (const text of [settings, printed.join('\n'), JSON.stringify(calls().map((call) => call.args))]) expect(text).not.toContain('hook-w')
 })
 
@@ -124,7 +145,9 @@ test('이어서 열지 못하면 -New를 알려 준다', async () => {
 test('구독이나 채널을 쓰지 못하게 하는 환경 변수가 있으면 값과 관계없이 멈춘다', async () => {
   addWork('w')
   for (const name of BLOCKED) {
-    await expect(startWork('w', options({ env: { ...env, [name.toLowerCase()]: '0' } }))).rejects.toThrow(name)
+    const error: Error = await startWork('w', options({ env: { ...env, [name.toLowerCase()]: 'secret-0' } })).then(() => new Error('열었다'), (e) => e)
+    expect(error.message).toContain(name)
+    expect(error.message).not.toContain('secret-0')
   }
   expect(calls()).toEqual([])
 })
@@ -141,6 +164,81 @@ test('열 수 없는 이유를 그대로 보여 주고 claude를 띄우지 않�
   writeFileSync(join(root, 'config', 'settings.yaml'), 'hub: { port: 0 }')
   await expect(startWork('w', options())).rejects.toThrow('hub.port')
   expect(sessions()).toEqual([])
+})
+
+/** 세션이 열린 채로 있게 한다. 돌려준 함수를 부르면 끝난다. */
+function holdSessions(): () => void {
+  const file = join(tmp, 'release')
+  env.FAKE_WAIT = file
+  return () => writeFileSync(file, '')
+}
+const until = async (done: () => boolean) => {
+  for (const end = Date.now() + 10_000; !done(); await setTimeout(20)) if (Date.now() > end) throw new Error('기다리던 일이 일어나지 않았습니다')
+}
+
+test('한 업무의 창은 하나만 연다. Hub에 붙기 전이어도, 운영 폴더를 다르게 적어도 같다', async () => {
+  addWork('w')
+  addWork('other')
+  installed('w')
+  installed('other')
+  const release = holdSessions()
+  const both = [startWork('w', options()), startWork('w', options())]
+  try {
+    // 진 쪽이 먼저 끝난다. 이긴 쪽은 아직 열려 있다.
+    await expect(Promise.any(both.map((p) => p.then(() => { throw new Error('열었다') }, (e: Error) => e.message)))).resolves.toContain('이미')
+    await until(() => sessions().length === 1)
+    symlinkSync(root, join(tmp, 'link'), 'junction')
+    for (const other of [root.toUpperCase(), join(tmp, 'link')]) await expect(startWork('w', options({ root: other }))).rejects.toThrow('이미')
+    const opened: string[] = []
+    expect(await startAll({ ...options(), open: async (id) => void opened.push(id) })).toBe(0)
+    expect(opened).toEqual(['other'])
+    expect(printed.join('\n')).toMatch(/w: 건너뜁니다. .*이미/)
+  } finally {
+    release()
+  }
+  expect((await Promise.allSettled(both)).map(({ status }) => status).sort()).toEqual(['fulfilled', 'rejected'])
+  expect(sessions()).toHaveLength(1)
+  expect(await startWork('w', options())).toBe(0)
+})
+
+test('시작 스크립트가 강제로 끝나면 다시 열 수 있다', async () => {
+  addWork('w')
+  installed('w')
+  const release = holdSessions()
+  const script = `const { startWork } = await import(${JSON.stringify(pathToFileURL(join(REPO, 'apps/bridge/src/start-work.ts')).href)})
+    await startWork('w', { root: ${JSON.stringify(root)}, claude: ${JSON.stringify({ file: process.execPath, args: [FAKE] })} })`
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: 'ignore', windowsHide: true })
+  try {
+    await until(() => sessions().length === 1)
+    await expect(startWork('w', options())).rejects.toThrow('이미')
+    const ended = new Promise((resolve) => child.on('exit', resolve))
+    child.kill('SIGKILL')
+    await ended
+  } finally {
+    release()
+  }
+  expect(await startWork('w', options())).toBe(0)
+})
+
+test('Hub의 답 하나가 이상한 것은 Hub가 꺼진 것이 아니다', async () => {
+  addWork('a')
+  addWork('b')
+  garbled = 'a'
+  await expect(startWork('a', options())).rejects.toThrow('답을 읽을 수 없습니다')
+  const opened: string[] = []
+  expect(await startAll({ ...options(), open: async (id) => void opened.push(id) })).toBe(1)
+  expect(opened).toEqual(['b'])
+  expect(printed.join('\n')).toMatch(/a: 열지 못했습니다. .*답을 읽을 수 없습니다/)
+})
+
+test('-All은 열 업무가 없어도 Hub를 확인하고, 토큰이 없는 업무가 있으면 실패다', async () => {
+  const all = { ...options(), open: async () => {} }
+  expect(await startAll(all)).toBe(0)
+  missing = 2
+  expect(await startAll(all)).toBe(1)
+  expect(printed.join('\n')).toMatch(/토큰.* 2개/)
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+  await expect(startAll(all)).rejects.toThrow(`127.0.0.1:${port}`)
 })
 
 test('명령줄 한도를 넘으면 열지 않는다', async () => {

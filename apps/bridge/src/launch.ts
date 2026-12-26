@@ -11,6 +11,8 @@ export const MAX_COMMAND_LINE = 32_767
 
 /** hook은 Hub가 멈춰도 도구를 오래 붙잡지 않아야 한다(9.4). */
 const HOOK_TIMEOUT_SEC = 5
+/** 바쁜 PC에서는 Node가 뜨는 데만 5초를 넘긴다. 그때 끊긴 hook은 아무 기록 없이 사라진다. */
+const COMMAND_HOOK_TIMEOUT_SEC = 15
 const HTTP_EVENTS = [
   'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'SubagentStart', 'SubagentStop', 'Stop', 'StopFailure',
 ]
@@ -28,7 +30,7 @@ const DENIED_TOOLS = [
   'PushNotification', 'CronCreate', 'CronDelete', 'CronList', 'Workflow',
   'mcp__claude-artifacts__*', 'mcp__claude-in-chrome__*', 'mcp__plugin_claude-platform_docs__*',
   // MCP 도구를 모두 물려받는 내장 서브에이전트. bridge 도구는 서브에이전트에 주지 않는다(4장).
-  'Agent(general-purpose)', 'Agent(claude)', 'Agent(Explore)', 'Agent(Plan)',
+  'Agent(general-purpose)', 'Agent(claude)', 'Agent(Explore)', 'Agent(Plan)', 'Agent(fork)',
   'Bash(git push *)',
 ]
 
@@ -53,6 +55,8 @@ export interface LaunchInput {
   /** 링크를 푼 운영 폴더 */
   realRoot: string
   workspace: string
+  /** 링크를 푼, 작업 폴더의 .claude */
+  realClaudeDir: string
   sessionId: string
   /** true면 sessionId의 세션을 이어서 연다. */
   resume: boolean
@@ -81,10 +85,10 @@ export function toPattern(path: string): string {
 }
 
 export function buildLaunch(input: LaunchInput): { args: string[]; settings: Settings; env: Record<string, string> } {
-  const { workId, root, realRoot, workspace, sessionId, resume, windowId, model, maxSubagents, port, hookToken, subagents } = input
+  const { workId, root, realRoot, workspace, realClaudeDir, sessionId, resume, windowId, model, maxSubagents, port, hookToken, subagents } = input
   const dir = runDir(root, workId)
   const hub = `http://127.0.0.1:${port}`
-  const denied = [...new Set([root, realRoot, join(workspace, '.claude')].map((path) => `${toPattern(path)}/**`)), ...DENIED_PATHS]
+  const denied = [...new Set([root, realRoot, join(workspace, '.claude'), realClaudeDir].map((path) => `${toPattern(path)}/**`)), ...DENIED_PATHS]
 
   const http = (event: string) => ({
     type: 'http', url: `${hub}/hooks/${event}`, timeout: HOOK_TIMEOUT_SEC,
@@ -93,7 +97,7 @@ export function buildLaunch(input: LaunchInput): { args: string[]; settings: Set
     allowedEnvVars: ['HUB_HOOK_TOKEN', 'HUB_WINDOW_ID'],
   })
   const command = (event: string) => ({
-    type: 'command', command: process.execPath, timeout: HOOK_TIMEOUT_SEC,
+    type: 'command', command: process.execPath, timeout: COMMAND_HOOK_TIMEOUT_SEC,
     args: [join(import.meta.dirname, 'session-hook.ts'), event, hub, dir],
   })
   const settings: Settings = {
@@ -123,6 +127,8 @@ export function buildLaunch(input: LaunchInput): { args: string[]; settings: Set
     '--name', workId, resume ? '--resume' : '--session-id', sessionId, '--model', model, '--permission-mode', 'auto',
     '--append-system-prompt-file', join(dir, 'prompt.md'), '--settings', join(dir, 'settings.json'),
     '--agents', JSON.stringify(subagents), '--setting-sources', 'project,local', '--tools', TOOLS.join(','), '--no-chrome',
+    // 기본값이면 이어서 연 세션이 처음 열 때의 공통 지침을 계속 쓴다.
+    '--system-prompt-snapshot', 'off',
     // 값을 여러 개 받는 옵션이라 마지막에 둔다.
     '--channels', `plugin:${PLUGIN}`,
   ]

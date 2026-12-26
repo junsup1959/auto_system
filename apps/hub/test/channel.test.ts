@@ -773,6 +773,13 @@ describe('세션을 열기 전에 묻는 것(/hooks/launch)', () => {
     expect((await ask()).body).toMatchObject({ state: 'paused' })
   })
 
+  test('토큰이 없는 업무는 수만 알리고, 어느 업무인지는 답하지 않는다', async () => {
+    const look = () => call(port, 'GET', '/internal/sessions', { host: `127.0.0.1:${port}` })
+    expect(await look()).toMatchObject({ status: 200, body: { missing: 0 } })
+    rmSync(join(h.tokens.folder('w'), 'hook.token'))
+    expect((await look()).body).toEqual({ missing: 1 })
+  })
+
   test('hook 토큰만 받는다', async () => {
     expect((await ask('w', token('w', 'bridge'))).status).toBe(401)
     expect((await ask('w', 'x')).status).toBe(401)

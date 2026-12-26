@@ -125,6 +125,10 @@ export const launchSchema = z.object({
 /** GET /hooks/launch의 409. open은 이미 열려 있는 것, limit은 maxOpenSessions를 채운 것이다. */
 export const launchRefusalSchema = z.object({ error: z.string(), reason: z.enum(['open', 'limit']) })
 
+/** GET /internal/sessions의 답. missing은 토큰이 없어 세션을 열 수 없는 활성 업무의 수다. */
+export const hubSessionsSchema = z.object({ missing: z.int().nonnegative() })
+
+export type HubSessions = z.infer<typeof hubSessionsSchema>
 export type Launch = z.infer<typeof launchSchema>
 export type LaunchRefusal = z.infer<typeof launchRefusalSchema>
 export type BridgeMessage = z.infer<typeof bridgeMessageSchema>

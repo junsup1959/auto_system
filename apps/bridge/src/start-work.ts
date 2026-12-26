@@ -1,12 +1,13 @@
 // 업무 세션을 연다: node start-work.ts <업무 id> <운영 폴더> [--new], node start-work.ts --all <운영 폴더>
 // scripts/start-work.ps1이 부른다. 폴더 신뢰와 권한의 확인 창에는 사용자가 답한다.
 import { execFile, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { basename, delimiter, join, resolve } from 'node:path'
 import { parseArgs, promisify } from 'node:util'
-import { DEFAULT_HUB_PORT, type Launch, launchRefusalSchema, launchSchema, parseYaml } from '@hub/protocol'
+import { DEFAULT_HUB_PORT, type HubSessions, hubSessionsSchema, type Launch, launchRefusalSchema, launchSchema, parseYaml } from '@hub/protocol'
 import { z } from 'zod'
 import { buildLaunch, commandLength, MAX_COMMAND_LINE, PLUGIN, runDir, type Subagent } from './launch.ts'
 
@@ -20,8 +21,15 @@ const CLAUDE_TIMEOUT_MS = 60_000
 const WORK_ID = /^[a-z0-9][a-z0-9-]*$/
 
 const FLAGS_OFF = '이 변수가 있으면 Channels가 꺼져 지시를 받지 못할 수 있습니다'
+const NOT_SUBSCRIPTION = '이 PC에서 로그인한 구독 대신 다른 계정이나 서버를 쓸 수 있습니다'
 const BLOCKED = new Map([
   ['ANTHROPIC_API_KEY', '구독 대신 API로 과금될 수 있습니다'],
+  ...[
+    'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_PROFILE', 'ANTHROPIC_FEDERATION_RULE_ID', 'ANTHROPIC_CONFIG_DIR',
+    'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+    'CLAUDE_CODE_USE_MANTLE', 'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+  ].map((name) => [name, NOT_SUBSCRIPTION] as const),
+  ['CLAUDE_CONFIG_DIR', '설정 폴더가 ~/.claude가 아니면 그 폴더를 고치지 못하게 막는 규칙이 듣지 않습니다'],
   ['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', FLAGS_OFF],
   ['CLAUDE_CODE_DISABLE_FEATURE_FLAGS', FLAGS_OFF],
   ['DISABLE_GROWTHBOOK', FLAGS_OFF],
@@ -51,14 +59,22 @@ const reasonOf = (error: unknown): string => (error instanceof Error ? error.mes
 
 /** 끝날 때까지 기다리고 claude의 종료 코드를 돌려준다. 열 수 없으면 CannotStart를 던진다. */
 export async function startWork(workId: string, options: StartOptions): Promise<number> {
-  const { fresh = false, env = process.env, print = console.log } = options
   const root = resolve(options.root)
-  checkEnv(env)
-  if (Object.keys(env).some((name) => name.toUpperCase() === 'CLAUDECODE')) {
-    print('주의: 다른 Claude Code 세션 안에서 실행했습니다. 환경 변수가 섞이므로 새 PowerShell 창에서 여는 것이 좋습니다')
-  }
+  checkEnv(options.env ?? process.env)
   if (!WORK_ID.test(workId)) throw new CannotStart(`업무 id는 영문 소문자, 숫자, -만 쓸 수 있습니다: ${workId}`)
   const port = hubPort(root)
+  // Hub가 창을 아는 것은 bridge가 붙은 뒤다. 설치하고 폴더 신뢰를 묻는 동안에는 이 잠금이 둘째 창을 막는다.
+  const unlock = await lockWork(root, workId)
+  try {
+    return await openSession(workId, root, port, options)
+  } finally {
+    unlock()
+  }
+}
+
+async function openSession(workId: string, root: string, port: number, options: StartOptions): Promise<number> {
+  const { fresh = false, print = console.log } = options
+  const env = cleanEnv(options.env ?? process.env)
   const { launch, hookToken } = await askHub(root, port, workId)
   if (launch.state === 'paused') print('일시정지한 업무입니다. 다시 켤 때까지 지시가 오지 않습니다')
   if (!launch.agent) print('지금 정의에는 agent 단계가 없어 새 지시가 오지 않습니다')
@@ -69,9 +85,12 @@ export async function startWork(workId: string, options: StartOptions): Promise<
   mkdirSync(workspace, { recursive: true })
   await ensurePlugin(claude, workspace, env, print)
 
+  const claudeDir = join(workspace, '.claude')
+  mkdirSync(claudeDir, { recursive: true })
+
   const saved = fresh ? null : launch.sessionId
   const built = buildLaunch({
-    workId, root, realRoot: realpathSync.native(root), workspace, port, hookToken,
+    workId, root, realRoot: realpathSync.native(root), workspace, realClaudeDir: realpathSync.native(claudeDir), port, hookToken,
     sessionId: saved ?? randomUUID(), resume: saved !== null, windowId: randomUUID(),
     model: launch.model, maxSubagents: launch.maxSubagents, subagents: readSubagents(join(REPO, 'config', 'subagents')),
   })
@@ -85,7 +104,7 @@ export async function startWork(workId: string, options: StartOptions): Promise<
   copyFileSync(join(REPO, 'config', 'common-prompt.md'), join(dir, 'prompt.md'))
 
   print(`업무 ${workId}의 세션을 ${saved === null ? '새로' : '이어서'} 엽니다. 작업 폴더: ${workspace}`)
-  const code = await runSession(claude.file, args, workspace, sessionEnv(env, built.env))
+  const code = await runSession(claude.file, args, workspace, { ...env, ...built.env })
   if (code !== 0 && saved !== null) print(`세션이 ${code}로 끝났습니다. 이어서 열 대화가 없다고 나왔으면 -New를 붙여 새로 여세요`)
   return code
 }
@@ -102,13 +121,17 @@ export async function startAll(options: StartAllOptions): Promise<number> {
   const open = options.open ?? ((workId) => openWindow(workId, root, env))
   checkEnv(env)
   const port = hubPort(root)
+  // 열 업무가 하나도 없어도 Hub가 꺼진 것은 알려야 한다.
+  const { missing } = await askSessions(port)
   let failed = false
   let opened = 0
   /** 방금 연 창은 아직 Hub에 붙지 않았으므로 처음에 들은 수에서 직접 뺀다. */
   let free: number | undefined
   for (const workId of worksWithToken(root)) {
     try {
-      const { launch } = await askHub(root, port, workId)
+      // 열려 있는지만 본다. 새 창이 다시 잠근다.
+      const unlock = await lockWork(root, workId)
+      const { launch } = await askHub(root, port, workId).finally(unlock)
       if (launch.state !== 'active' || !launch.agent) {
         print(`${workId}: 건너뜁니다. ${launch.agent ? '활성 업무가 아닙니다' : 'agent 단계가 없습니다'}`)
         continue
@@ -128,6 +151,10 @@ export async function startAll(options: StartAllOptions): Promise<number> {
       print(`${workId}: 열지 못했습니다. ${reasonOf(error)}`)
     }
   }
+  if (missing > 0) {
+    failed = true
+    print(`토큰이 없거나 맞지 않는 업무가 ${missing}개 있습니다. 어느 업무인지는 Hub의 기록에 있습니다. Hub를 다시 켜면 토큰을 다시 만듭니다`)
+  }
   print(`창 ${opened}개를 열었습니다.${opened > 0 ? ' 처음 여는 폴더는 창에서 폴더 신뢰를 확인해야 연결됩니다' : ''}`)
   return failed ? 1 : 0
 }
@@ -140,11 +167,33 @@ function checkEnv(env: NodeJS.ProcessEnv): void {
   }
 }
 
-/** 이 세션의 것만 남긴다. 물려받은 OTEL_*는 지시문까지 기록하거나 다른 곳으로 보낼 수 있다. */
-function sessionEnv(base: NodeJS.ProcessEnv, added: Record<string, string>): NodeJS.ProcessEnv {
-  const names = new Set(Object.keys(added).map((name) => name.toUpperCase()))
-  const kept = Object.entries(base).filter(([name]) => !/^(OTEL|HUB)_/i.test(name) && !names.has(name.toUpperCase()))
-  return { ...Object.fromEntries(kept), ...added }
+/**
+ * 세션을 바꾸는 변수를 물려주지 않아 어느 창에서 열어도 같다.
+ * OTEL_*는 지시문까지 기록하거나 다른 곳으로 보낼 수 있다. 다른 Claude Code 세션이 물려준 CLAUDE_*에는 hook을 끄는 것(CLAUDE_CODE_SIMPLE)과
+ * 그 세션의 id와 통신 토큰이 있다. Git Bash의 위치는 사용자가 정하는 것이라 남긴다.
+ */
+function cleanEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const inherited = /^(?:(?:OTEL|HUB|CLAUDE)_|CLAUDECODE$|AI_AGENT$|WORK_ID$|WORK_TOKEN_FILE$)/i
+  return Object.fromEntries(Object.entries(base).filter(([name]) => !inherited.test(name) || name.toUpperCase() === 'CLAUDE_CODE_GIT_BASH_PATH'))
+}
+
+/**
+ * 업무 하나의 창을 하나로 한다. 돌려준 함수를 부르거나 이 프로세스가 어떻게 끝나든 풀린다(named pipe는 Windows가 치운다).
+ * 같은 운영 폴더를 링크나 다른 대소문자로 적어도 같은 이름이 된다.
+ */
+async function lockWork(root: string, workId: string): Promise<() => void> {
+  const key = JSON.stringify([realpathSync.native(root).toLowerCase(), workId])
+  const server = createServer((socket) => socket.destroy())
+  try {
+    server.listen(`\\\\.\\pipe\\hub-work-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`)
+    await once(server, 'listening')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw new CannotStart(`업무를 잠그지 못했습니다: ${reasonOf(error)}`)
+    throw new AlreadyOpen(`이 업무를 연 창이 이미 있습니다: ${workId}. 폴더 신뢰를 묻고 있는 창이 있는지 보세요`)
+  }
+  // 잠근 뒤의 오류(다른 프로그램이 붙다 실패한 것)는 잠금과 관계없다. 받는 곳이 없으면 세션을 기다리던 이 프로세스가 끝난다.
+  server.on('error', () => {})
+  return () => void server.close()
 }
 
 const portSchema = z.object({ hub: z.object({ port: z.int().min(0).max(65535).default(DEFAULT_HUB_PORT) }).prefault({}) })
@@ -178,22 +227,46 @@ async function askHub(root: string, port: number, workId: string): Promise<{ lau
   } catch (error) {
     throw new CannotStart(`업무 토큰을 읽을 수 없습니다. 업무 id가 맞는지, agent 단계가 있는 업무를 켰는지 확인하세요: ${file} (${reasonOf(error)})`)
   }
-  let response: Response
-  let body: unknown
-  try {
-    response = await fetch(`http://127.0.0.1:${port}/hooks/launch`, {
-      headers: { authorization: `Bearer ${hookToken}` }, signal: AbortSignal.timeout(HUB_TIMEOUT_MS),
-    })
-    body = await response.json()
-  } catch {
-    throw new HubDown(`Hub가 127.0.0.1:${port}에서 답하지 않습니다. Hub를 먼저 띄우세요`)
-  }
+  const { ok, status, body } = await get(port, '/hooks/launch', { authorization: `Bearer ${hookToken}` })
   const refusal = launchRefusalSchema.safeParse(body)
   if (refusal.success) throw new (refusal.data.reason === 'open' ? AlreadyOpen : CannotStart)(refusal.data.error)
   const launch = launchSchema.safeParse(body)
-  if (response.ok && launch.success) return { launch: launch.data, hookToken }
+  if (ok && launch.success) return { launch: launch.data, hookToken }
+  throw unreadable(status, body)
+}
+
+async function askSessions(port: number): Promise<HubSessions> {
+  const { ok, status, body } = await get(port, '/internal/sessions')
+  const sessions = hubSessionsSchema.safeParse(body)
+  if (ok && sessions.success) return sessions.data
+  throw unreadable(status, body)
+}
+
+function unreadable(status: number, body: unknown): CannotStart {
   const { error } = (body ?? {}) as { error?: unknown }
-  throw new CannotStart(typeof error === 'string' ? error : `Hub의 답을 읽을 수 없습니다(${response.status}). Hub와 이 스크립트의 버전이 같은지 확인하세요`)
+  // 404는 이 주소를 모르는 이전 버전의 Hub다.
+  return new CannotStart(typeof error === 'string' && status !== 404 ? error : `Hub의 답을 읽을 수 없습니다(${status}). Hub와 이 스크립트의 버전이 같은지 확인하세요`)
+}
+
+/** JSON이 아닌 본문은 undefined다. */
+async function get(port: number, path: string, headers: Record<string, string> = {}): Promise<{ ok: boolean; status: number; body: unknown }> {
+  try {
+    // 연결을 남겨 두면 Hub가 꺼진 뒤의 요청이 거절(ECONNREFUSED)이 아니라 끊김으로 보인다.
+    const options = { headers: { ...headers, connection: 'close' }, signal: AbortSignal.timeout(HUB_TIMEOUT_MS) }
+    const response = await fetch(`http://127.0.0.1:${port}${path}`, options)
+    const text = await response.text()
+    let body: unknown
+    try {
+      body = JSON.parse(text)
+    } catch {
+      // 아래에서 읽을 수 없는 답으로 다룬다.
+    }
+    return { ok: response.ok, status: response.status, body }
+  } catch (error) {
+    const { code } = ((error as Error).cause ?? {}) as { code?: unknown }
+    if (code === 'ECONNREFUSED') throw new HubDown(`Hub가 127.0.0.1:${port}에서 답하지 않습니다. Hub를 먼저 띄우세요`)
+    throw new CannotStart(`Hub에 물어보지 못했습니다: ${typeof code === 'string' ? code : reasonOf(error)}`)
+  }
 }
 
 /** .cmd를 거치면 cmd.exe가 인자를 다시 해석해 JSON이 깨지므로 실제 exe를 찾는다. */

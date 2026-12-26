@@ -1,6 +1,6 @@
 // 업무 세션이 부르는 경로. 연결 요청(/session)은 WebSocket으로 바꿔 ChannelTransport에, hook(/hooks)은 SessionHooks에 넘긴다. 토큰은 표에서 확인했다.
 import { resolve } from 'node:path'
-import { hasAgentStep, type Launch, type LaunchRefusal, WINDOW_HEADER } from '@hub/protocol'
+import { hasAgentStep, type HubSessions, type Launch, type LaunchRefusal, WINDOW_HEADER } from '@hub/protocol'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { type ServerOptions, WebSocketServer } from 'ws'
 import { type Ctx, LeaseLostError } from '../db/lease.ts'
@@ -44,6 +44,12 @@ export function hookRoutes(app: FastifyInstance, deps: ServerDeps): void {
   app.get('/hooks/launch', async (request, reply) => {
     const answer = launch(deps, seats(), request.work!)
     return reply.code('error' in answer ? 409 : 200).send(answer)
+  })
+  // 업무를 정하지 않은 물음이라 토큰이 없다. 수만 답하고 어느 업무인지는 기록에 남긴다.
+  app.get('/internal/sessions', async (request): Promise<HubSessions> => {
+    const missing = tokens.missing()
+    if (missing.length > 0) request.log.warn(`토큰이 없거나 맞지 않아 세션을 열 수 없는 업무: ${missing.join(', ')}`)
+    return { missing: missing.length }
   })
   /**
    * 보내는 쪽은 400과 413이면 그 묶음을 버리고 503이면 다시 보낸다(OTLP). 버려지는 것은 빠졌다고 남긴다.

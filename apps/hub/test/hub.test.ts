@@ -80,8 +80,8 @@ test('토큰 폴더의 권한을 바꾸지 못해도 뜨고, 이유를 남긴다
     },
   }))
   expect(dirs).toEqual([hubPaths(place.root).run])
-  expect(log).toContain('다른 계정이 토큰을 읽을 수 있습니다')
-  expect(log).toContain('icacls 실패')
+  expect(log).toMatch(/다른 계정이 토큰을 읽을 수 있습니다.*icacls 실패/)
+  expect(log).toContain(JSON.stringify(hubPaths(place.root).run).slice(1, -1))
 })
 
 test('닫으면 lease를 바로 넘기고, 두 번 닫아도 한 번만 한다', async () => {
