@@ -2,16 +2,21 @@
 //   node scripts/dev-api.mjs <시험용 운영 폴더> init                          Hub를 끈 채로 시험용 사용자를 만든다
 //   node scripts/dev-api.mjs <시험용 운영 폴더> register <업무 폴더>          scripts/dev-works의 업무를 등록한다
 //   node scripts/dev-api.mjs <시험용 운영 폴더> <METHOD> <경로> [JSON 파일|-]  브라우저처럼 API를 부르고 상태와 본문을 보여 준다
+//   node scripts/dev-api.mjs <시험용 운영 폴더> usage <업무 id> [--since <시각>]  업무가 쓴 토큰을 실행 밖의 것까지 모두 더한다
+// 실제 운영 폴더로 알고 막는 것은 C:/hub(16.2)뿐이다. 다른 곳에 만든 운영 폴더는 사용자나 업무가 있을 때만 알아본다.
 // 로그인은 사용자와 같은 길로 한다. 비밀번호, 인증 앱의 비밀값, 쿠키는 <폴더>/dev-login.json에만 두고 화면에 쓰지 않는다.
 import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
 import { request } from 'node:http'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { text } from 'node:stream/consumers'
 import { setTimeout } from 'node:timers/promises'
+import { parseArgs, promisify } from 'node:util'
 import {
   acquireLease, Auth, base32Decode, hubPaths, leaseHeld, loadSettings, migrate, newEnrolment, openDb, releaseLease, stepAt, totpCode,
 } from '../apps/hub/src/index.ts'
+import { addCall, noSums } from './measure-cli.ts'
 
 /** 이 파일이 있는 폴더에서만 일한다. init이 사용자도 업무도 없는 폴더에만 만든다. */
 const MARKER = 'dev-test-folder'
@@ -22,10 +27,12 @@ const STEP_MS = 30_000
 const LEASE_MS = 30_000
 const USAGE = `사용법: node scripts/dev-api.mjs <시험용 운영 폴더> init
         node scripts/dev-api.mjs <시험용 운영 폴더> register <업무 폴더>
-        node scripts/dev-api.mjs <시험용 운영 폴더> <METHOD> <api/...> [JSON 파일 또는 -]`
+        node scripts/dev-api.mjs <시험용 운영 폴더> <METHOD> <api/...> [JSON 파일 또는 -]
+        node scripts/dev-api.mjs <시험용 운영 폴더> usage <업무 id> [--since 2026-01-31T09:00:00+09:00]`
 
 /** 사용자가 고칠 수 있는 이유. 위치(stack) 없이 보여 준다. */
 class Refuse extends Error {}
+const hubOff = (port) => new Refuse(`Hub가 127.0.0.1:${port}에서 답하지 않습니다. Hub를 먼저 띄우세요`)
 
 /** 링크나 다른 대소문자로 적어도 실제 운영 폴더(16.2)를 알아본다. */
 function assertNotReal(root) {
@@ -62,13 +69,19 @@ async function init(root) {
     const now = () => Date.now()
     const busy = 'Hub가 이 폴더를 쓰고 있습니다. Hub를 끄고 다시 하세요(방금 껐다면 15초 뒤에 다시 하세요)'
     if (leaseHeld(db, now())) throw new Refuse(busy)
-    if (count(db, 'users') > 0) throw new Refuse(marked ? '시험용 사용자를 이미 만들었습니다' : `사용자가 있는 폴더라 시험용으로 표시하지 않습니다: ${root}`)
-    if (!marked && count(db, 'works') > 0) throw new Refuse(`업무가 있는 폴더라 시험용으로 표시하지 않습니다: ${root}`)
-    writeFileSync(marker, 'scripts/dev-api.mjs가 만든 시험용 폴더다. 실제 업무에 쓰지 않는다.\n')
+    const assertEmpty = () => {
+      if (count(db, 'users') > 0) throw new Refuse(marked ? '시험용 사용자를 이미 만들었습니다' : `사용자가 있는 폴더라 시험용으로 표시하지 않습니다: ${root}`)
+      if (!marked && count(db, 'works') > 0) throw new Refuse(`업무가 있는 폴더라 시험용으로 표시하지 않습니다: ${root}`)
+    }
+    // 거절할 DB는 바꾸지 않는다.
+    assertEmpty()
     migrate(db)
     const lease = acquireLease(db, `dev-api-${process.pid}`, LEASE_MS, now())
     if (!lease) throw new Refuse(busy)
     try {
+      // lease를 얻기 전에 Hub가 떴다 꺼졌을 수 있다.
+      assertEmpty()
+      writeFileSync(marker, 'scripts/dev-api.mjs가 만든 시험용 폴더다. 실제 업무에 쓰지 않는다.\n')
       const password = randomBytes(24).toString('base64url')
       const { secret } = newEnrolment(USER)
       const step = stepAt(now())
@@ -81,7 +94,67 @@ async function init(root) {
   } finally {
     db.close()
   }
-  console.log(`시험용 사용자를 만들었습니다. 로그인 정보: ${loginFile(root)}`)
+  return { ok: true, text: `시험용 사용자를 만들었습니다. 로그인 정보: ${loginFile(root)}` }
+}
+
+/** 폴더의 DB를 읽기만 한다. Hub가 떠 있어도 된다. */
+function reading(root, work) {
+  const { db: file } = hubPaths(root)
+  if (!existsSync(file)) throw new Refuse(`DB가 없습니다: ${file}`)
+  const db = openDb(file)
+  try {
+    db.pragma('query_only = ON')
+    return work(db)
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * 포트를 연 프로세스가 이 폴더의 Hub인지 본다. 다른 폴더의 Hub가 같은 포트에 있으면 로그인 정보가 그리로 간다.
+ * 이 폴더의 lease를 쥔 Hub의 PID(holder의 hub-<PID>-)와 포트를 연 PID를 비교한다.
+ */
+async function assertOwnHub(root, port) {
+  const holder = reading(root, (db) => db.prepare('SELECT holder FROM leases WHERE expires_at > ?').pluck().get(Date.now()))
+  const pid = /^hub-(\d+)-/.exec(holder ?? '')?.[1]
+  const { stdout } = await promisify(execFile)(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'netstat.exe'), ['-ano', '-p', 'TCP'], { windowsHide: true })
+  // 상태의 이름은 Windows의 언어에 따라 다를 수 있어, 상대가 없는(0.0.0.0:0) 것으로 연 쪽을 찾는다.
+  const owners = stdout.split('\n').map((line) => line.trim().split(/\s+/)).filter(([, local, remote]) => local === `127.0.0.1:${port}` && remote === '0.0.0.0:0').map((parts) => parts.at(-1))
+  if (owners.length === 0) throw hubOff(port)
+  if (pid === undefined || !owners.includes(pid)) throw new Refuse(`127.0.0.1:${port}의 Hub가 이 폴더의 것이 아니라 로그인하지 않았습니다: ${root}`)
+}
+
+/** 업무의 모든 사용량. Hub의 실행 사용량과 달리 단계 밖의 것(세션을 연 직후 등)도 더한다. */
+function usage(root, args) {
+  let parsed
+  try {
+    parsed = parseArgs({ args, allowPositionals: true, options: { since: { type: 'string' } } })
+  } catch {
+    throw new Refuse(USAGE)
+  }
+  const { values: { since: text }, positionals: [workId, ...rest] } = parsed
+  const since = text === undefined ? 0 : Date.parse(text)
+  if (!workId || rest.length > 0) throw new Refuse(USAGE)
+  if (Number.isNaN(since)) throw new Refuse(`시각을 읽을 수 없습니다: ${text}`)
+  const found = reading(root, (db) => {
+    if (!db.prepare('SELECT 1 FROM works WHERE id = ?').get(workId)) throw new Refuse(`없는 업무입니다: ${workId}`)
+    const all = noSums()
+    const outsideRuns = noSums()
+    const rows = db.prepare('SELECT run_id AS runId, source, input, output, cache_read AS cacheRead, cache_creation AS cacheCreation FROM usage WHERE work_id = ? AND at >= ?').all(workId, since)
+    for (const row of rows) {
+      addCall(all, row)
+      if (row.runId === null) addCall(outsideRuns, row)
+    }
+    const partialRuns = db.prepare('SELECT id FROM runs WHERE work_id = ? AND usage_partial = 1 AND (ended_at IS NULL OR ended_at >= ?)').pluck().all(workId, since)
+    const unchecked = db.prepare("SELECT payload FROM events WHERE type = 'sessions.usage_unchecked' AND work_id = ? AND created_at >= ?").pluck().all(workId, since)
+    const warnings = [
+      rows.length === 0 && '받은 요청이 없습니다',
+      partialRuns.length > 0 && `빠진 사용량이 있을 수 있는 실행이 ${partialRuns.length}개 있습니다`,
+      unchecked.length > 0 && `확인하지 못한 사용량이 있습니다: ${unchecked.map((payload) => JSON.parse(payload).reason).join(', ')}`,
+    ].filter(Boolean)
+    return { ...all, outsideRuns, partialRuns, warnings, note: '실행 밖에서 빠진 이벤트는 Hub가 표시하지 않으므로 여기에 나오지 않습니다' }
+  })
+  return { ok: true, text: JSON.stringify(found, null, 2) }
 }
 
 /** 떠 있는 Hub에 브라우저처럼 요청하는 함수를 만든다. */
@@ -95,11 +168,12 @@ function client(root) {
     const req = request({ host: '127.0.0.1', port, method, path, headers: all, agent: false }, (res) => {
       text(res).then((answer) => done({ status: res.statusCode, headers: res.headers, body: answer }), fail)
     })
-    req.on('error', (error) => fail(error.code === 'ECONNREFUSED' ? new Refuse(`Hub가 127.0.0.1:${port}에서 답하지 않습니다. Hub를 먼저 띄우세요`) : error))
+    req.on('error', (error) => fail(error.code === 'ECONNREFUSED' ? hubOff(port) : error))
     req.end(body)
   })
 
   async function signIn() {
+    await assertOwnHub(root, port)
     const login = readLogin(root)
     // Hub는 한 번 쓴 시간 칸의 코드를 다시 받지 않고, 다음 칸의 코드까지 미리 받는다.
     const step = Math.max(stepAt(Date.now()), login.step + 1)
@@ -125,7 +199,7 @@ function client(root) {
   }
 }
 
-/** 상태와 본문을 보여 주고 성공했는지 돌려준다. */
+/** 상태와 본문 */
 function show({ status, body }) {
   let shown = body
   try {
@@ -133,8 +207,7 @@ function show({ status, body }) {
   } catch {
     // 산출물처럼 JSON이 아닌 것은 그대로 보여 준다.
   }
-  console.log(shown === '' ? String(status) : `${status}\n${shown}`)
-  return status >= 200 && status < 300
+  return { ok: status >= 200 && status < 300, text: shown === '' ? String(status) : `${status}\n${shown}` }
 }
 
 async function callApi(root, [method, path, from, ...rest]) {
@@ -178,26 +251,31 @@ async function register(root, [from, ...rest]) {
   return show(await api('POST', '/api/works', JSON.stringify({ yaml, files })))
 }
 
-async function main([folder, command, ...rest]) {
+/** 명령 하나를 하고 보여 줄 글과 성공했는지를 돌려준다. 할 수 없으면 던진다. 시험은 프로세스를 띄우지 않고 이것을 부른다. */
+export async function run([folder, command, ...rest]) {
   if (!folder || !command) throw new Refuse(USAGE)
   if (!isAbsolute(folder)) throw new Refuse(`운영 폴더는 절대 경로로 적으세요: ${folder}`)
   const root = resolve(folder)
   assertNotReal(root)
   if (command === 'init') {
     if (rest.length > 0) throw new Refuse(USAGE)
-    await init(root)
-    return true
+    return init(root)
   }
   if (!existsSync(join(root, MARKER)) || !existsSync(loginFile(root))) throw new Refuse(`시험용으로 표시한 폴더가 아닙니다. 먼저 init을 하세요: ${root}`)
+  if (command === 'usage') return usage(root, rest)
   if (command === 'register') return register(root, rest)
   if (!/^(GET|POST|PUT|PATCH|DELETE)$/.test(command)) throw new Refuse(USAGE)
   return callApi(root, [command, ...rest])
 }
 
-try {
-  if (!(await main(process.argv.slice(2)))) process.exitCode = 1
-} catch (error) {
-  // Hub의 Refused(설정이 틀린 것 등)도 이유만 보여 준다.
-  console.error(error instanceof Error ? error.message : error)
-  process.exitCode = 1
+if (import.meta.main) {
+  try {
+    const { ok, text } = await run(process.argv.slice(2))
+    console.log(text)
+    if (!ok) process.exitCode = 1
+  } catch (error) {
+    // Hub의 Refused(설정이 틀린 것 등)도 이유만 보여 준다.
+    console.error(error instanceof Error ? error.message : error)
+    process.exitCode = 1
+  }
 }

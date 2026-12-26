@@ -67,10 +67,11 @@ export async function makePlace() {
     },
     /** 띄운 것을 모두 끝내고, 남긴 기록에 오류와 비밀값이 없는지 본다. */
     async close(): Promise<void> {
-      await Promise.all(sessions.map((session) => session.close()))
-      await Promise.all(procs.map((proc) => proc.crash()))
+      // 하나를 닫지 못해도 나머지를 끝낸다. 남은 프로세스는 다음 시험의 포트와 폴더를 붙잡는다.
+      const ended = [...await Promise.allSettled(sessions.map((s) => s.close())), ...await Promise.allSettled(procs.map((proc) => proc.crash()))]
       const logs = procs.map((proc) => proc.stdout).join('')
       rmSync(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 })
+      expect(ended.filter(({ status }) => status === 'rejected')).toEqual([])
       expect(procs.map((proc) => proc.stderr).join('')).toBe('')
       expect(sessions.flatMap((session) => session.errors)).toEqual([])
       for (const secret of secrets) expect(logs).not.toContain(secret)
@@ -85,7 +86,10 @@ export const inPlace = (work: (place: Place) => Promise<void>) => async () => {
   const place = await makePlace()
   try {
     await work(place)
-  } finally {
-    await place.close()
+  } catch (error) {
+    // 정리하다 난 오류가 시험이 실패한 까닭을 가리지 않게 한다.
+    await place.close().catch(() => {})
+    throw error
   }
+  await place.close()
 }

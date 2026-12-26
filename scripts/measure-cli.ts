@@ -1,5 +1,6 @@
 // 일반 CLI 세션이 쓴 토큰을 받아 더하는 작은 수신기: node scripts/measure-cli.ts <결과 파일> [--port <포트>]
-// 업무 세션의 사용량(Hub가 받는다)과 비교할 때 쓴다. 세션 하나마다 새로 띄운다.
+// 세션을 연 때부터 끝날 때까지를 모두 더한다. Hub의 실행 사용량은 agent 단계의 것만이라 바로 비교할 수 없다.
+// 업무 세션 쪽은 단계 밖의 것까지 더하는 `scripts/dev-api.mjs <폴더> usage <업무 id>`와 비교한다. 세션 하나마다 새로 띄운다.
 // 받은 기록에는 계정 정보가 있다. 합계만 파일에 쓰고 나머지는 저장하지도 보여 주지도 않는다.
 import { existsSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
@@ -7,22 +8,24 @@ import type { AddressInfo } from 'node:net'
 import { resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { usageEnv } from '../apps/bridge/src/launch.ts'
-import { readUsage, usageGroup } from '../apps/hub/src/session/usage.ts'
+import { type Call, readUsage, usageGroup } from '../apps/hub/src/session/usage.ts'
 
 const PATH = '/v1/logs'
 const MAX_BODY = 16 * 1024 * 1024
 
-interface Sum {
+export interface Sum {
   requests: number
   input: number
   cacheWrite: number
   cacheRead: number
   output: number
 }
-export interface Totals {
+export interface Sums {
   main: Sum
   subagents: Sum
   other: Sum
+}
+export interface Totals extends Sums {
   /** 번호가 비어 있는 이벤트의 수. 늦게 오면 줄어든다. 마지막 묶음이 오지 않은 것은 알 수 없다. */
   missingEvents: number
   /** 비어 있지 않으면 합계를 그대로 믿을 수 없다. */
@@ -31,7 +34,7 @@ export interface Totals {
 
 /** 받은 묶음을 더한다. 같은 묶음이 다시 와도 한 번만 센다. */
 export class Meter {
-  private readonly sums: Record<'main' | 'subagents' | 'other', Sum> = { main: none(), subagents: none(), other: none() }
+  private readonly sums = noSums()
   private readonly requests = new Set<string>()
   /** 이벤트의 번호 -> 시각 */
   private readonly seen = new Map<number, number>()
@@ -56,15 +59,10 @@ export class Meter {
       this.seen.set(seq, at)
       this.last = Math.max(this.last, seq)
     }
-    for (const { requestId, source, input, cacheCreation, cacheRead, output } of batch.calls) {
-      if (this.requests.has(requestId)) continue
-      this.requests.add(requestId)
-      const sum = this.sums[usageGroup(source)]
-      sum.requests++
-      sum.input += input
-      sum.cacheWrite += cacheCreation
-      sum.cacheRead += cacheRead
-      sum.output += output
+    for (const call of batch.calls) {
+      if (this.requests.has(call.requestId)) continue
+      this.requests.add(call.requestId)
+      addCall(this.sums, call)
     }
     this.rejected += batch.rejected
     this.unnumbered ||= batch.unnumbered
@@ -90,8 +88,19 @@ export class Meter {
   }
 }
 
-function none(): Sum {
-  return { requests: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0 }
+export function noSums(): Sums {
+  const none = (): Sum => ({ requests: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0 })
+  return { main: none(), subagents: none(), other: none() }
+}
+
+/** 요청 하나를 더한다. dev-api의 usage도 이것으로 더해 두 쪽의 기준이 같다. */
+export function addCall(sums: Sums, { source, input, cacheCreation, cacheRead, output }: Pick<Call, 'source' | 'input' | 'cacheCreation' | 'cacheRead' | 'output'>): void {
+  const sum = sums[usageGroup(source)]
+  sum.requests++
+  sum.input += input
+  sum.cacheWrite += cacheCreation
+  sum.cacheRead += cacheRead
+  sum.output += output
 }
 
 /** 묶음을 받을 때마다 결과 파일을 고쳐 쓴다. 창을 닫아도 그때까지의 합계가 남는다. 앞의 측정을 덮어쓰지 않게 있는 파일은 거절한다. */
