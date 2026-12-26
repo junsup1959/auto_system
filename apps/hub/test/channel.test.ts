@@ -93,7 +93,9 @@ async function ready(instanceId = 'i1', sessionId = 's1', workId = 'w', options?
 }
 async function leave(bridge: Bridge, workId = 'w'): Promise<void> {
   bridge.ws.close()
-  await until('끊김', () => channel.detail(workId) === 'offline', 5000)
+  // detail은 소켓이 닫히는 중에도 offline이다. Hub가 끊긴 것을 처리했는지는 저장한 상태로 안다.
+  const stored = h.db.prepare('SELECT status FROM sessions WHERE work_id = ?').pluck()
+  await until('끊김', () => channel.detail(workId) === 'offline' && stored.get(workId) === 'offline', 5000)
 }
 const row = () => h.db.prepare("SELECT * FROM sessions WHERE work_id = 'w'").get() as Record<string, unknown>
 const probes = () => h.db.prepare("SELECT id, state, session_key FROM messages WHERE kind = 'probe' ORDER BY rowid").all() as { id: string; state: string; session_key: string }[]
