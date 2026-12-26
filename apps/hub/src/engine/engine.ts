@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { setTimeout } from 'node:timers/promises'
 import { type JobRunner, parseDefinition, type SessionTransport, type WorkDefinition } from '@hub/protocol'
 import { type DecideResult, type Decision, decideApproval } from '../approvals/approvals.ts'
 import type { ArtifactStore } from '../artifacts/store.ts'
@@ -34,6 +35,10 @@ export interface EngineDeps {
   /** 확장자(소문자) -> 스크립트 경로 앞에 붙일 명령 */
   interpreters?: Record<string, string[]>
   limits?: Limits
+  /** 실행 하나를 진행하지 못했을 때 바로 부른다. 있으면 tick은 실행의 오류로 거부하지 않는다. */
+  onRunError?: (id: string, error: unknown) => void
+  /** 멈추라고 한 일이 끝나기를 기다리는 시간의 상한(ms) */
+  stopMs?: number
 }
 
 /** 세션의 도구 호출에 돌려주는 답 */
@@ -50,13 +55,23 @@ const HANDLERS: Partial<Record<Step['kind'], StepHandler>> = {
 const UNKNOWN_STATUS = '이 버전이 모르는 상태입니다'
 const RUN = 'SELECT r.id, r.work_id, r.version, r.status, w.status AS work_status FROM runs r JOIN works w ON w.id = r.work_id'
 
+/** 끊긴 네트워크 드라이브의 읽기는 끝나지 않을 수 있다. Runner의 제한 시간(5초)과 같다. */
+const STOP_MS = 5000
+/** Node의 파일 작업은 스레드 4개를 로그인 계산, 저장, 영구 삭제와 함께 쓴다. 입력 복사가 다 차지하지 않게 한다. */
+const MAX_COPIES = 2
+
 const inProgress = (row: StepRow): boolean => row.status === 'running' || row.status === 'waiting'
 
 export class Engine {
   private readonly deps: Deps
+  private readonly onRunError: EngineDeps['onRunError']
+  private readonly stopMs: number
+  private stopped = false
+  /** 하던 복사를 멈춘다. 멈출 때마다 새로 만든다. */
+  private copying = new AbortController()
   private ticking: Promise<void> | undefined
   private again = false
-  /** 뒤에서 입력을 복사하는 실행. 거부되지 않는다. loop가 도는 동안에만 있다. */
+  /** 뒤에서 입력을 복사하는 실행. 거부되지 않는다. loop가 끝난 뒤에 남은 것은 멈추라고 했지만 읽기가 끝나지 않은 것이다. */
   private readonly copies = new Map<string, Promise<void>>()
   /** 마지막 tick() 뒤에 실패한 복사. 다음 tick()이 비우고 다시 한다. */
   private readonly copyErrors = new Map<string, unknown>()
@@ -64,7 +79,9 @@ export class Engine {
   private copied = false
   private wake: (() => void) | undefined
 
-  constructor(deps: EngineDeps) {
+  constructor({ onRunError, stopMs = STOP_MS, ...deps }: EngineDeps) {
+    this.onRunError = onRunError
+    this.stopMs = stopMs
     this.deps = {
       ...deps,
       interpreters: deps.interpreters ?? DEFAULT_INTERPRETERS,
@@ -107,10 +124,31 @@ export class Engine {
 
   /** 할 일이 없고 시작한 복사도 모두 끝날 때까지 진행한다. 도는 중이나 복사를 기다리는 중에 부르면 같은 tick이 바로 한 번 더 본다. */
   tick(): Promise<void> {
+    if (this.stopped) return this.ticking ?? Promise.resolve()
     this.again = true
     this.wake?.()
     this.ticking ??= this.loop()
     return this.ticking
+  }
+
+  /**
+   * 하던 복사를 멈추고 더는 아무것도 시작하지 않는다. 진행 중인 tick도 하던 단계까지만 하고 끝난다.
+   * 끝나지 않는 일은 stopMs까지만 기다린다. 그 뒤에 끝난 복사는 DB를 쓰지 않는다. 거부되지 않는다.
+   */
+  async stop(): Promise<void> {
+    this.stopped = true
+    this.wake?.()
+    await this.stopCopies(this.ticking?.catch(() => {}))
+  }
+
+  /** 하던 복사를 멈추고, 멈추기를 상한까지 기다린다. */
+  private async stopCopies(also?: Promise<void>): Promise<void> {
+    this.copying.abort()
+    this.copying = new AbortController()
+    const waited = new AbortController()
+    const limit = setTimeout(this.stopMs, undefined, { signal: waited.signal }).catch(() => {})
+    await Promise.race([Promise.all([also, ...this.copies.values()]), limit])
+    waited.abort()
   }
 
   /** 취소를 먼저 저장하고 작업을 죽인다. 죽이지 못한 작업은 tick이 이어서 정리한다. */
@@ -244,7 +282,7 @@ export class Engine {
     // 여러 번 돌면 마지막에 본 결과만 알린다. 앞의 오류는 그사이 풀렸을 수 있다.
     let failed = new Map<string, unknown>()
     try {
-      while (this.again || this.copied || this.copies.size > 0) {
+      while (!this.stopped && (this.again || this.copied || this.copies.size > 0)) {
         if (!this.again && !this.copied) {
           await new Promise<void>((resolve) => { this.wake = resolve })
           this.wake = undefined
@@ -256,12 +294,13 @@ export class Engine {
         failed = await this.pass()
       }
     } catch (error) {
-      // lease를 잃었으면 복사도 스스로 멈춘다. 끝난 뒤에 알려야 부른 쪽이 DB를 닫아도 된다.
-      await Promise.all(this.copies.values())
+      // 복사가 모두 끝나기를 기다리면 그동안 오류를 아무도 모른다. 멈춘 실행은 다음 tick이 처음부터 다시 복사한다.
+      await this.stopCopies()
       throw error
     } finally {
       this.ticking = undefined
     }
+    if (this.onRunError) return
     const errors = [...new Map([...failed, ...this.copyErrors]).values()]
     if (errors.length === 1) throw errors[0]
     if (errors.length > 1) throw new AggregateError(errors, `실행 ${errors.length}건을 진행하지 못했습니다`)
@@ -273,18 +312,23 @@ export class Engine {
    */
   private async prepare(run: RunRow, def: WorkDefinition): Promise<boolean> {
     if (def.inputs.length === 0) {
-      await prepareRun(this.deps, run, def)
+      await prepareRun(this.deps, run, def, this.copying.signal)
       return true
     }
-    if (!this.copies.has(run.id) && !this.copyErrors.has(run.id)) this.copies.set(run.id, this.copy(run, def))
+    // 자리가 없으면 시작하지 않는다. 하던 복사가 끝나면 loop가 다시 본다.
+    if (this.copies.size < MAX_COPIES && !this.copies.has(run.id) && !this.copyErrors.has(run.id)) {
+      this.copies.set(run.id, this.copy(run, def))
+    }
     return false
   }
 
   private async copy(run: RunRow, def: WorkDefinition): Promise<void> {
     try {
-      await prepareRun(this.deps, run, def)
+      await prepareRun(this.deps, run, def, this.copying.signal)
     } catch (error) {
       this.copyErrors.set(run.id, error)
+      // lease를 잃은 것은 이 실행의 문제가 아니다. 곧 loop가 알아채고 끝난다.
+      if (!(error instanceof LeaseLostError)) this.onRunError?.(run.id, error)
     }
     this.copies.delete(run.id)
     this.copied = true
@@ -298,12 +342,14 @@ export class Engine {
     assertLease(ctx)
     const errors = new Map<string, unknown>()
     const attempt = async (runId: string, work: () => Promise<void>) => {
+      if (this.stopped) return
       try {
         await work()
       } catch (error) {
         // lease를 잃었으면 더 할 수 있는 일이 없다.
         if (error instanceof LeaseLostError) throw error
         errors.set(runId, error)
+        this.onRunError?.(runId, error)
       }
     }
 
@@ -394,7 +440,7 @@ export class Engine {
   /** 기다려야 할 때까지 한 단계씩 진행한다. 매번 DB를 다시 읽는다. waiting을 넘기면 세션을 쓰는 단계는 시작하지 않고 거기에 넣는다. */
   private async proceed(runId: string, waiting?: Set<string>): Promise<void> {
     const { ctx } = this.deps
-    for (;;) {
+    while (!this.stopped) {
       const run = this.run(runId)
       if (run.status === 'queued' || run.status === 'needs_check' || isEnded(run.status)) return
       const rows = latestSteps(ctx, runId)

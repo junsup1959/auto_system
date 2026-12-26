@@ -26,11 +26,17 @@ vi.mock('node:fs/promises', async (original) => {
   return { ...real, open }
 })
 
+/** 하던 복사가 멈추기를 기다리는 시간의 상한 */
+const STOP_MS = 50
+
 let h: Hub
+/** 실행마다 난 오류를 받은 순서대로. 받는 곳을 정한 시험에서만 쓴다. */
+let reported: [string, string][]
 /** 붙잡은 복사를 모두 놓는다. */
 let releases: (() => void)[]
 beforeEach(() => {
-  h = setupHub()
+  h = setupHub({ stopMs: STOP_MS })
+  reported = []
   releases = []
   disk.opened = []
 })
@@ -70,6 +76,11 @@ function source(name: string): string {
 const until = async (ok: () => boolean) => { while (!ok()) await setImmediate() }
 const opens = (name: string) => disk.opened.filter((path) => path.endsWith(`${name}.txt`)).length
 const runsOf = (workId: string) => join(h.dirs.workspaces, workId, 'runs')
+/** 실행의 오류를 바로 받는 Hub로 바꾼다. */
+function reporting(): void {
+  h.close()
+  h = setupHub({ stopMs: STOP_MS, onRunError: (id, error) => void reported.push([id, String(error)]) })
+}
 const loseLease = () => h.db.prepare("UPDATE leases SET holder = 'other', epoch = epoch + 1").run()
 
 test('한 업무의 입력 복사가 끝나지 않아도 다른 업무의 스크립트가 시작되고 끝난다', async () => {
@@ -207,4 +218,121 @@ test('준비하지 않고 이어 간 실행의 복사도 다른 업무를 막지
   release()
   await tick
   expect([h.step('a', run), opens('slow')]).toEqual(['running', 1])
+})
+
+test('새 tick이 없어도 하던 복사가 lease를 잃은 것을 알아채고 멈춘다', async () => {
+  const release = hold('slow')
+  const run = h.start(work('w', [source('slow'), source('next')]))
+  const tick = expect(h.tick()).rejects.toThrow(LeaseLostError)
+  await until(() => opens('slow') === 1)
+  loseLease()
+  release()
+  await tick
+  expect([h.run(run), opens('next'), readdirSync(runsOf('w'))]).toEqual(['queued', 0, []])
+})
+
+test('입력 복사는 한 번에 2개까지 하고, 하나가 끝나면 다음 것을 시작한다', async () => {
+  const names = ['s1', 's2', 's3', 's4']
+  const free = names.map(hold)
+  const runs = names.map((name) => h.start(work(name, [source(name)])))
+  const tick = h.tick()
+  await until(() => opens('s2') === 1)
+  // 입력이 없는 업무는 자리를 쓰지 않는다.
+  const other = h.start(work('other'))
+  void h.tick()
+  await until(() => h.run(other) === 'running')
+  expect(names.map(opens)).toEqual([1, 1, 0, 0])
+  free[1]!()
+  await until(() => opens('s3') === 1)
+  expect(names.map(opens)).toEqual([1, 1, 1, 0])
+  for (const release of free) release()
+  await tick
+  expect(runs.map((id) => h.run(id))).toEqual(names.map(() => 'running'))
+  expect(names.map(opens)).toEqual([1, 1, 1, 1])
+})
+
+test('한 실행의 오류는 다른 복사가 끝나지 않아도 바로 알리고 tick은 거부하지 않는다', async () => {
+  reporting()
+  const release = hold('slow')
+  disk.noSpace.add('full.txt')
+  h.start(work('slow', [source('slow')]))
+  const bad = h.start(work('bad', [source('full')]))
+  const broken = h.start(work('broken'))
+  // 실행 폴더를 만들 자리에 파일이 있다.
+  mkdirSync(h.dirs.workspaces, { recursive: true })
+  writeFileSync(join(h.dirs.workspaces, 'broken'), '')
+  const tick = h.tick()
+  await until(() => reported.length === 2)
+  expect(reported.map(([id]) => id).sort()).toEqual([bad, broken].sort())
+  expect(reported.find(([id]) => id === bad)![1]).toContain('ENOSPC')
+  release()
+  await tick
+})
+
+test('stop은 하던 복사를 멈추고, 그 뒤의 tick은 아무것도 시작하지 않는다', async () => {
+  const release = hold('slow')
+  const run = h.start(work('w', [source('slow'), source('next')]))
+  const tick = h.tick()
+  await until(() => opens('slow') === 1)
+  const stopped = h.engine.stop()
+  release()
+  await stopped
+  await tick
+  expect([h.run(run), opens('next'), readdirSync(runsOf('w'))]).toEqual(['queued', 0, []])
+
+  const later = h.start(work('later'))
+  await h.tick()
+  expect([h.run(later), h.runner.started]).toEqual(['queued', []])
+})
+
+test('stop은 끝나지 않는 읽기를 끝없이 기다리지 않고, 늦게 끝난 읽기는 닫은 DB를 쓰지 않는다', async () => {
+  reporting()
+  const release = hold('slow')
+  h.start(work('w', [source('slow'), source('next')]))
+  let ended = false
+  void h.tick().then(() => { ended = true })
+  await until(() => opens('slow') === 1)
+  await h.engine.stop()
+  h.db.close()
+  release()
+  await until(() => ended && readdirSync(runsOf('w')).length === 0)
+  expect([opens('next'), reported]).toEqual([0, []])
+})
+
+test('stop은 진행 중인 단계만 마치고 다음 단계와 다른 실행을 시작하지 않는다', async () => {
+  const first = h.start(work('first'))
+  const second = h.start(work('second'))
+  const { promise, resolve } = Promise.withResolvers<void>()
+  const start = h.runner.start.bind(h.runner)
+  let asked = 0
+  h.runner.start = async (spec) => {
+    asked++
+    await promise
+    await start(spec)
+  }
+  const tick = h.tick()
+  await until(() => asked === 1)
+  const stopped = h.engine.stop()
+  resolve()
+  await Promise.all([stopped, tick])
+  expect([asked, h.run(first), h.run(second)]).toEqual([1, 'running', 'queued'])
+})
+
+test('엔진의 오류는 하던 복사를 모두 기다리지 않고 멈춘 뒤 알리고, 다음 tick이 처음부터 다시 한다', async () => {
+  const release = hold('slow')
+  const run = h.start(work('w', [source('slow'), source('next')]))
+  const tick = h.tick()
+  await until(() => opens('slow') === 1)
+  h.db.exec('ALTER TABLE effects RENAME TO effects_away')
+  const failed = expect(h.tick()).rejects.toThrow('effects')
+  void tick.catch(() => {})
+  // 읽기가 끝나지 않아도 알린다.
+  await failed
+  release()
+  await until(() => readdirSync(runsOf('w')).length === 0)
+  expect(opens('next')).toBe(0)
+
+  h.db.exec('ALTER TABLE effects_away RENAME TO effects')
+  await h.tick()
+  expect([h.run(run), opens('next')]).toEqual(['running', 1])
 })

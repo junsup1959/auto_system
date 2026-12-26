@@ -190,7 +190,8 @@ export class Works {
   /** works/ 폴더를 만지는 일의 줄. 한 번에 하나만 한다. 거부되지 않는다. */
   private tail: Promise<void> = Promise.resolve()
   /** 아직 커밋을 시작하지 않은 저장 */
-  private unsaved: { workId: string; message: string }[] = []
+  private unsaved: { workId?: string; message: string }[] = []
+  private stopped = false
   private readonly purging = new Map<string, Promise<{ remaining: Remaining[] }>>()
 
   constructor(
@@ -334,6 +335,8 @@ export class Works {
       this.assertProject(def.project)
     }
 
+    // 저장할 때도 다시 확인한다. 여기서도 보는 것은 거절할 업무의 빈 버전 폴더를 남기지 않기 위해서다.
+    this.assertProject(def.project)
     this.saveVersion(content, 1, verify, () => {
       this.ctx.db
         .prepare(
@@ -383,6 +386,7 @@ export class Works {
       this.assertProject(def.project)
     }
 
+    this.assertProject(def.project)
     this.saveVersion(content, version, verify, () => {
       this.ctx.db
         .prepare(
@@ -454,6 +458,19 @@ export class Works {
     } while (seen !== this.tail)
   }
 
+  /** Hub가 뜰 때 한 번 부른다. 앞의 Hub가 복사나 커밋을 못 했거나 도중에 꺼진 것을 마저 한다. 거부되지 않는다. */
+  reconcile(): Promise<void> {
+    this.publish(undefined, 'work: Hub 시작')
+    return this.settled()
+  }
+
+  /** 하던 영구 삭제와 커밋이 끝날 때까지 기다린다. purgeExpired는 다음 업무로 넘어가지 않는다. 거부되지 않는다. */
+  async stop(): Promise<void> {
+    this.stopped = true
+    await Promise.allSettled(this.purging.values())
+    await this.settled()
+  }
+
   /**
    * 행과 외부 반영, 이벤트 기록은 남긴다. 스크립트가 돌 수 있으면 아무것도 지우지 않고 Refused다.
    * 지우지 못한 파일은 remaining으로 돌려주고, 다시 부르면 마저 지운다. 같은 업무를 동시에 부르면 한 번만 한다.
@@ -471,6 +488,7 @@ export class Works {
     const ids = db.prepare(`SELECT id FROM works WHERE ${due} ORDER BY trashed_at, id`).pluck().all(clock.now() - TRASH_MS) as string[]
     const errors: unknown[] = []
     for (const id of ids) {
+      if (this.stopped) break
       // 앞 업무를 지우는 사이에 복원했거나 다시 버렸을 수 있다.
       if (!db.prepare(`SELECT 1 FROM works WHERE id = ? AND ${due}`).get(id, clock.now() - TRASH_MS)) continue
       try {
@@ -597,7 +615,7 @@ export class Works {
     })
   }
 
-  private event(type: string, workId: string, payload?: unknown): void {
+  private event(type: string, workId: string | undefined, payload?: unknown): void {
     appendEvent(this.ctx.db, { type, workId, payload }, this.ctx.clock.now())
   }
 
@@ -651,7 +669,7 @@ export class Works {
   }
 
   /** works/ 복사와 커밋을 줄에 넣고 기다리지 않는다. 아직 시작하지 않은 커밋이 있으면 거기에 함께 넣는다. */
-  private publish(workId: string, message: string): void {
+  private publish(workId: string | undefined, message: string): void {
     this.unsaved.push({ workId, message })
     if (this.unsaved.length === 1) void this.inTurn(() => this.commitUnsaved())
   }

@@ -10,7 +10,7 @@ import type { EngineDeps } from '../engine.ts'
 import { rewind, type StepRow } from '../graph.ts'
 import { isKnownStatus, transition } from '../transition.ts'
 
-export type Deps = Required<EngineDeps>
+export type Deps = Required<Omit<EngineDeps, 'onRunError' | 'stopMs'>>
 export type Step = WorkDefinition['steps'][number]
 
 export interface RunRow {

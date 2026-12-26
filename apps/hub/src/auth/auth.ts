@@ -156,6 +156,13 @@ export class Auth {
     })
   }
 
+  /** 기한이 지났거나 끊은 로그인을 지운다. 언제 로그인하고 나갔는지는 이벤트에 남아 있다. */
+  deleteEnded(): void {
+    writeTx(this.ctx, () => {
+      this.ctx.db.prepare('DELETE FROM auth_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL').run(this.ctx.clock.now())
+    })
+  }
+
   private findUser(name: string): UserRow | undefined {
     return this.ctx.db
       .prepare('SELECT id, password_hash, totp_secret, totp_last_step FROM users WHERE name = ?')

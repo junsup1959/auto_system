@@ -2,6 +2,7 @@ import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import type { ArtifactStore } from '../src/artifacts/store.ts'
 import { eventsAfter } from '../src/db/events.ts'
@@ -790,4 +791,66 @@ test('등록하지 않은 프로젝트의 업무는 만들거나 고치거나 �
   expect(() => works.revert(id, 1, 2)).toThrow(Refused)
   expect(count()).toBe(2)
   expect(works.validate(yaml(), files).problems).toEqual([{ path: 'project', message: expect.any(String) }])
+})
+
+test('등록하지 않은 프로젝트로 만들려다 거절되면 빈 버전 폴더도 남지 않는다', () => {
+  expect(() => create({ project: 'none' })).toThrow(Refused)
+  expect(existsSync(join(dirs.versions, id))).toBe(false)
+})
+
+test('reconcile은 어긋난 업무 폴더를 맞추고 바뀐 것이 없어도 커밋을 요청한다', async () => {
+  create()
+  await works.settled()
+  // 복사한 뒤 커밋하기 전에 꺼진 것과, 복사하다 꺼진 것
+  writeFileSync(join(dirs.works, id, 'work.yaml'), '쓰다 만 것')
+  await works.reconcile()
+  expect(readFileSync(join(dirs.works, id, 'work.yaml'), 'utf8')).toBe(yaml())
+  expect(commits.at(-1)).toEqual({ message: 'work: Hub 시작', exclude: [] })
+  expect(commits).toHaveLength(2)
+})
+
+test('reconcile의 커밋이 실패하면 업무 없이 남긴다', async () => {
+  committing = async () => { throw new Error('git 없음') }
+  await works.reconcile()
+  const failed = eventsAfter(db, 0).filter((e) => e.type === 'works.git_failed')
+  expect(failed.map((e) => [e.work_id, JSON.parse(e.payload!)])).toEqual([[null, { message: 'Error: git 없음' }]])
+})
+
+test('영구 삭제는 도는 커밋이 끝난 뒤에 업무 폴더를 지운다', async () => {
+  const gate = Promise.withResolvers<void>()
+  committing = () => gate.promise
+  create()
+  await vi.waitFor(() => expect(commits).toHaveLength(1))
+  trash()
+  const removed: string[] = []
+  removing.before = (path) => void removed.push(path)
+  const purged = works.purge(id)
+  await vi.waitFor(() => expect(existsSync(join(dirs.versions, id))).toBe(false))
+  // 커밋이 읽는 중인 폴더는 그대로 있다.
+  await setImmediate()
+  expect([removed, existsSync(join(dirs.works, id))]).toEqual([[join(dirs.versions, id)], true])
+  gate.resolve()
+  await purged
+  expect(existsSync(join(dirs.works, id))).toBe(false)
+})
+
+test('stop은 하던 영구 삭제와 커밋을 기다리고, purgeExpired는 다음 업무로 넘어가지 않는다', async () => {
+  create()
+  create({ id: 'zz' })
+  works.setStatus(id, 'trashed')
+  works.setStatus('zz', 'trashed')
+  clock.advance(30 * DAY)
+  const gate = Promise.withResolvers<void>()
+  removing.before = () => gate.promise
+  const expired = works.purgeExpired()
+  let stopped = false
+  const done = works.stop().then(() => { stopped = true })
+  await setImmediate()
+  expect(stopped).toBe(false)
+  gate.resolve()
+  await Promise.all([done, expired])
+  expect(db.prepare('SELECT id FROM works WHERE files_removed_at IS NOT NULL').pluck().all()).toEqual([id])
+  expect(db.prepare("SELECT purged_at FROM works WHERE id = 'zz'").pluck().get()).toBeNull()
+  // 지운 것을 커밋한 뒤에 끝났다.
+  expect(commits.at(-1)!.message).toContain(`work: ${id} 삭제`)
 })

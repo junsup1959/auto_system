@@ -438,6 +438,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `Auth.login({ name, password, code, ip })` | `{ ok: true, cookie, expiresAt }` 또는 `{ ok: false, reason: 'invalid' \| 'limited', retryAfterSec? }` |
 | `Auth.check(cookie)` | `{ userId, name, sessionId, expiresAt }` 또는 `undefined` |
 | `Auth.logout(sessionId)` | 그 세션을 끊는다 |
+| `Auth.deleteEnded()` | 기한이 지났거나 끊은 세션의 행을 지운다. 이벤트는 남는다 |
 
 명령 `node apps/hub/src/auth/create-user.ts <운영 폴더> [--reset]`의 종료 코드는 성공 0, 거절 1, 인자가 틀리면 2, 취소 130이다. 비밀번호는 인자나 표준 입력의 파이프로 받지 않고, 틀린 인자를 다시 출력하지 않는다.
 
@@ -465,6 +466,8 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `definitionIdProblem(yaml, workId)`, `assertNotPurged(workId)`, `assertPurgeable(workId)` | API가 쓰는 검사. 첫째는 문제 목록 |
 | `purge(workId)` | promise. `{ remaining: { path, reason }[] }`. 비어 있으면 모두 지웠다. 휴지통에 없거나 스크립트가 아직 돌 수 있으면 `Refused`이고 아무것도 지우지 않는다. 지우는 사이에 lease를 잃으면 `LeaseLostError` |
 | `purgeExpired()` | promise. 휴지통에서 30일이 지난 업무와 파일이 남은 업무를 지운다. 거절된 업무는 건너뛴다. 다른 오류는 모두 본 뒤 던진다(여러 건이면 `AggregateError`) |
+| `reconcile()` | promise. 업무 폴더를 현재 버전과 맞추고 커밋한다. Hub가 뜰 때 한 번 부른다. 커밋에 실패하면 업무 없는 `works.git_failed`를 남긴다. 거부되지 않는다 |
+| `stop()` | promise. 하던 영구 삭제와 커밋이 끝나면 풀린다. 도는 `purgeExpired`는 다음 업무로 넘어가지 않는다. 거부되지 않는다 |
 | `settled()` | promise. 뒤에서 하던 `works/` 복사와 커밋이, 기다리는 동안 더해진 것까지 끝나면 풀린다. 거부되지 않는다 |
 | `versionDir(workId, version)` | 버전 폴더의 절대 경로 |
 | `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)`, `pathOf(sha256)` |
@@ -476,12 +479,13 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 처리 순서는 [process-spec.md](process-spec.md)의 "실행 흐름"에 있다.
 
-`new Engine({ ctx, works, artifacts, runner, transport, workspaceRoot, interpreters?, limits? })`. `workspaceRoot`는 `Works`의 `workspaces`와 같은 폴더여야 한다. `interpreters`를 넘기면 아래 기본값을 모두 대신한다. `limits`는 `{ maxActiveSessions, ackTimeoutSec }`(기본값 2, 120)이다.
+`new Engine({ ctx, works, artifacts, runner, transport, workspaceRoot, interpreters?, limits?, onRunError?, stopMs? })`. `workspaceRoot`는 `Works`의 `workspaces`와 같은 폴더여야 한다. `interpreters`를 넘기면 아래 기본값을 모두 대신한다. `limits`는 `{ maxActiveSessions, ackTimeoutSec }`(기본값 2, 120)이다. `onRunError(id, error)`는 실행(남은 작업을 정리하던 중이면 작업) 하나를 진행하지 못할 때마다 바로 불리고, 있으면 `tick`은 그 오류로 거부하지 않는다. `stopMs`(기본값 5000)는 멈추라고 한 일을 기다리는 상한이다.
 
 | 함수 | 결과와 오류 |
 |---|---|
 | `startRun(workId, { request?, requestId })` | 실행 id. 같은 `requestId`로 다시 부르면 처음 만든 실행 id. 없는 업무면 `NotFound`, 활성 업무가 아니거나 `requestId`를 다른 업무나 `request`에 썼으면 `Refused`, 저장한 정의를 읽을 수 없으면 `InvalidDefinition` |
-| `tick()` | 할 일이 없고 시작한 입력 복사도 끝날 때까지 진행한다. 그 전에 다시 부르면 바로 한 번 더 보고 같은 promise를 돌려준다. 진행하지 못한 실행이 있으면 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
+| `tick()` | 할 일이 없고 시작한 입력 복사도 끝날 때까지 진행한다. 그 전에 다시 부르면 바로 한 번 더 보고 같은 promise를 돌려준다. 진행하지 못한 실행이 있으면 `onRunError`가 없을 때 그 오류(여러 건이면 `AggregateError`). 이 버전이 다룰 수 없는 정의, 단계, 상태는 오류가 아니라 `needs_check`가 된다. lease를 잃었으면 `LeaseLostError` |
+| `stop()` | 하던 복사를 멈추고 진행 중인 `tick`을 끝낸다. `stopMs`까지만 기다린다. 그 뒤의 `tick`은 아무것도 시작하지 않는다. 거부되지 않는다 |
 | `cancelRun(runId, reason)` | 없는 실행이면 `NotFound`, 끝난 실행이면 `ForbiddenTransition`, lease를 잃었으면 `LeaseLostError`. Runner에 닿지 못한 것은 오류가 아니다 |
 | `resolveStep(stepId, 'succeeded' \| 'failed')` | `Promise<void>`. `needs_check`가 아니거나, 산출물이 없거나, 승인 단계나 저장을 시도하지 않은 `action` 단계를 `succeeded`로 확정하면 `Refused`. 없는 단계면 `NotFound`. 성공으로 확정하다 산출물을 읽거나 보관하지 못하면(파일이 잠김, 디스크 부족 등) 이유가 든 `StoreError`(`Refused`를 상속)이며 단계와 실행은 그대로여서 고친 뒤 다시 확정할 수 있다. `failed`는 정의를 읽을 수 없어도 되고, `succeeded`는 읽을 수 없으면 그 이유가 든 `Refused`. 작업이 있는 단계의 `succeeded`는 Runner의 답이 `running`이나 `exited`이거나 연결 오류여도 `Refused`. lease를 잃었으면 `LeaseLostError` |
 | `resumeRun(runId)` | 없음. `needs_check`인 실행을 멈춘 자리에서 다시 진행하게 한다. `needs_check`가 아니거나, 지시를 만든 기록이 없는 `agent` 단계면 `Refused`. 없는 실행이면 `NotFound` |
@@ -683,6 +687,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|
 | `maxActiveSessions: 2` (자체 결정, ARCHITECTURE.md 7장) | 여러 업무가 구독 한도를 한꺼번에 쓰지 않게 한다. 부작용은 나머지 업무의 `agent` 단계가 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `stopMs` 5000, 입력 복사 동시에 2건 (`engine.ts`, 자체 결정) | 하던 파일 읽기는 취소할 수 없어, 끊긴 네트워크 드라이브의 읽기를 끝없이 기다리지 않게 한다. Runner 요청의 제한 시간과 같다. 2건은 파일 작업의 스레드 4개 중 절반을 남긴 것이다. 부작용: 5초보다 오래 걸리는 읽기 하나는 Hub가 닫힌 뒤에도 끝날 때까지 돈다. 확인 날짜 2026-12-26 | https://nodejs.org/docs/latest-v24.x/api/cli.html#uv_threadpool_sizesize | `fs` API(파일 감시와 동기 함수 제외), `crypto`의 비동기 계산 등은 libuv의 스레드 풀을 함께 쓴다. 하나가 오래 걸리면 다른 것이 느려지며, 기본 크기는 4다 |
 | `ackTimeoutSec: 120` (자체 결정, ARCHITECTURE.md 7장) | 채널은 수신 확인을 주지 않으므로 전달되지 않은 지시를 알아낼 시간이 필요하다. 세션이 바빠 늦은 `ack`는 `unconfirmed`가 된 뒤에도 받는다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 
 아래는 `script`, `check` 단계의 기본값이다(`packages/protocol/src/definition.ts`). 단계에 값을 적으면 그 값을 쓴다. 명령에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 코드의 기본값이나 단계의 값을 고친다. `JobSpec`으로 넘기며, 지키는 것은 Runner의 `Jobs`다.

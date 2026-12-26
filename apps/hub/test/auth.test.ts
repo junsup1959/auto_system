@@ -187,6 +187,16 @@ describe('로그인과 세션', () => {
     expect(events('auth.logged_out')).toHaveLength(1)
   })
 
+  test('기한이 지났거나 끊은 로그인만 지운다', async () => {
+    const [old, out, kept] = [await login(), (clock.advance(30_000), await login()), (clock.advance(30_000), await login())]
+    if (!old.ok || !out.ok || !kept.ok) throw new Error('로그인 실패')
+    auth.logout(auth.check(out.cookie)!.sessionId)
+    db.prepare('UPDATE auth_sessions SET expires_at = ? WHERE id = ?').run(clock.now(), auth.check(old.cookie)!.sessionId)
+    auth.deleteEnded()
+    expect(count('auth_sessions')).toBe(1)
+    expect(auth.check(kept.cookie)).toBeDefined()
+  })
+
   test('같은 코드로 동시에 두 번 보내면 세션은 하나다', async () => {
     const results = await Promise.all([login(), login({ ip: '10.0.0.2' })])
     expect(results.map((r) => r.ok).sort()).toEqual([false, true])

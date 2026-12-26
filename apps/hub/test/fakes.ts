@@ -146,6 +146,8 @@ export class FakeTransport implements SessionTransport {
 export interface HubOptions {
   limits?: EngineDeps['limits']
   interpreters?: EngineDeps['interpreters']
+  onRunError?: EngineDeps['onRunError']
+  stopMs?: EngineDeps['stopMs']
 }
 
 let blank: Buffer | undefined

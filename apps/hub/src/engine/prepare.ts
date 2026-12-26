@@ -19,7 +19,7 @@ interface CopiedFile {
 /** 원본의 문제. 실행을 실패로 끝낸다. 대상 쪽 문제(디스크 부족 등)는 그대로 던져 다음 tick에 다시 한다. */
 class InputError extends Error {}
 
-/** 복사하는 사이에 취소하거나 일시정지했다. 오류가 아니다. */
+/** 복사하는 사이에 취소하거나 일시정지했거나, Hub가 멈추라고 했다. 오류가 아니다. */
 class Stopped extends Error {}
 /** 더 복사해도 되는지 확인하고, 안 되면 던진다. */
 type Guard = () => void
@@ -127,9 +127,10 @@ export function isPrepared({ db }: Ctx, runId: string): boolean {
  * 실행 폴더를 만들고 running으로 바꾼다. 원본에 문제가 있으면 failed로 끝낸다.
  * 준비하기 전에 확인(needs_check)을 거쳐 이미 running인 실행도 받는다.
  * 임시 폴더에 모두 복사한 뒤 상태와 함께 바꾸므로, 도중에 꺼지면 queued에서 처음부터 다시 한다.
- * 다른 업무와 함께 돌 수 있다. 취소, 일시정지, lease를 잃은 것은 파일마다, 큰 파일은 1 MiB마다 확인해 멈춘다.
+ * 다른 업무와 함께 돌 수 있다. 취소, 일시정지, lease를 잃은 것, stop은 파일마다, 큰 파일은 1 MiB마다 확인해 멈춘다.
+ * stop 뒤에는 DB가 닫혔을 수 있어 읽지도 쓰지도 않는다.
  */
-export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): Promise<void> {
+export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition, stop: AbortSignal): Promise<void> {
   const { ctx, works } = deps
   const final = runDir(deps, run)
   const parent = join(final, '..')
@@ -143,6 +144,7 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
       .get(run.id, run.status) !== undefined
 
   const guard: Guard = () => {
+    if (stop.aborted) throw new Stopped()
     assertLease(ctx)
     if (!waiting()) throw new Stopped()
   }
@@ -176,6 +178,7 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
     if (existsSync(templates)) await copyTree(await listTree(templates, guard), join(temp, 'templates'), guard)
     else await mkdir(join(temp, 'templates'))
 
+    guard()
     writeTx(ctx, () => {
       if (!waiting()) return
       mkdirSync(parent, { recursive: true })
@@ -188,7 +191,7 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition): 
       start()
     })
   } catch (error) {
-    if (error instanceof Stopped) return
+    if (error instanceof Stopped || stop.aborted) return
     if (!(error instanceof InputError)) {
       assertLease(ctx)
       // 그사이 취소하고 영구 삭제했으면 복사하던 폴더가 없어 나는 오류다.
