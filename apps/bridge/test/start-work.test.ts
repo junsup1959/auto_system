@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { type AddressInfo, createServer as createPipe } from 'node:net'
@@ -179,6 +179,16 @@ const until = async (done: () => boolean) => {
   for (const end = Date.now() + 10_000; !done(); await setTimeout(20)) if (Date.now() > end) throw new Error('기다리던 일이 일어나지 않았습니다')
 }
 
+/** 다른 프로세스에서 업무 w를 연다. */
+function startElsewhere() {
+  const script = `const { startWork } = await import(${JSON.stringify(pathToFileURL(join(REPO, 'apps/bridge/src/start-work.ts')).href)})
+    await startWork('w', { root: ${JSON.stringify(root)}, claude: ${JSON.stringify({ file: process.execPath, args: [FAKE] })} })`
+  return spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: 'ignore', windowsHide: true })
+}
+/** start-work.ts의 잠금과 같은 이름 */
+const pipeOf = (workId: string) =>
+  `\\\\.\\pipe\\hub-work-${createHash('sha256').update(JSON.stringify([realpathSync.native(root).toLowerCase(), workId])).digest('hex').slice(0, 32)}`
+
 test('한 업무의 창은 하나만 연다. Hub에 붙기 전이어도, 운영 폴더를 다르게 적어도 같다', async () => {
   addWork('w')
   addWork('other')
@@ -208,9 +218,7 @@ test('시작 스크립트가 강제로 끝나면 다시 열 수 있다', async (
   addWork('w')
   installed('w')
   const release = holdSessions()
-  const script = `const { startWork } = await import(${JSON.stringify(pathToFileURL(join(REPO, 'apps/bridge/src/start-work.ts')).href)})
-    await startWork('w', { root: ${JSON.stringify(root)}, claude: ${JSON.stringify({ file: process.execPath, args: [FAKE] })} })`
-  const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env, stdio: 'ignore', windowsHide: true })
+  const child = startElsewhere()
   try {
     await until(() => sessions().length === 1)
     await expect(startWork('w', options())).rejects.toThrow('이미')
@@ -228,13 +236,31 @@ test('시작 스크립트가 강제로 끝나면 다시 열 수 있다', async (
   }
 })
 
+test('잠금에 붙어서 읽지 않는 프로그램이 있어도 시작 스크립트가 끝난다', async () => {
+  addWork('w')
+  installed('w')
+  const release = holdSessions()
+  const child = startElsewhere()
+  let client: number | undefined
+  try {
+    await until(() => sessions().length === 1)
+    client = openSync(pipeOf('w'), 'r+')
+    release()
+    await until(() => child.exitCode !== null)
+    expect(child.exitCode).toBe(0)
+  } finally {
+    child.kill('SIGKILL')
+    if (client !== undefined) closeSync(client)
+    release()
+  }
+})
+
 test('다른 프로그램이 잠금의 이름을 쓰고 있으면 열린 창으로 보지 않는다', async () => {
   addWork('a')
   addWork('b')
-  const key = JSON.stringify([realpathSync.native(root).toLowerCase(), 'a'])
   const greet = ['', 'hello\n']
   const pipe = createPipe((socket) => void socket.on('error', () => {}).end(greet.shift() ?? ''))
-  await new Promise<void>((resolve) => pipe.listen(`\\\\.\\pipe\\hub-work-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`, resolve))
+  await new Promise<void>((resolve) => pipe.listen(pipeOf('a'), resolve))
   try {
     await expect(startWork('a', options())).rejects.toThrow('다른 프로그램')
     const opened: string[] = []

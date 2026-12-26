@@ -192,7 +192,12 @@ async function lockWork(root: string, workId: string): Promise<() => void> {
   const pipe = `\\\\.\\pipe\\hub-work-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`
   for (let tries = 1; ; tries++) {
     // 붙은 쪽의 오류는 잠금과 관계없다. 받는 곳이 없으면 세션을 기다리던 이 프로세스가 끝난다.
-    const server = createServer((socket) => void socket.on('error', () => {}).end(GREETING, () => socket.destroy()))
+    // end()를 부르면 Windows는 상대가 다 읽을 때까지 닫지 못한다. 읽지 않는 쪽이 있으면 세션이 끝난 뒤에도 이 프로세스가 끝나지 않는다.
+    // 그래서 쓰기만 하고, 닫는 것은 읽은 쪽에 맡기거나 기한에 끊는다.
+    const server = createServer((socket) => {
+      socket.on('error', () => {}).setTimeout(GREETING_TIMEOUT_MS, () => socket.destroy())
+      socket.resume().write(GREETING)
+    })
     try {
       server.listen(pipe)
       await once(server, 'listening')
