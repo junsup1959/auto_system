@@ -36,6 +36,7 @@ TypeScript, Node.js LTS, pnpm workspace, Vitest, Playwright를 쓴다(17장). �
 | 타입 검사만 | `pnpm typecheck` |
 | 사용자 만들기 (Hub를 끈 상태, 터미널에서 직접) | `node apps/hub/src/auth/create-user.ts <운영 폴더>` (`--reset`) |
 | Runner 띄우기 | `node apps/runner/src/main.ts <운영 폴더>/data` |
+| Runner와 Hub를 함께 띄우기 (개발용. `.claude/launch.json`의 `hub`와 같음) | `node scripts/dev.mjs C:/hub-test` |
 | Hub 띄우기 | `node apps/hub/src/main.ts <운영 폴더>` |
 
 아래는 아직 없다. 설계가 정한 이름이므로 만들 때 따르고, 만들면 위 표로 옮긴다.

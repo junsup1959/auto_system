@@ -1,7 +1,7 @@
 # 사용 매뉴얼
 
-최종 수정일: 2026-12-26
-변경 요약: `web.origins`와 `hub.port`가 접속하는 사람의 IP를 제한하는 값이 아님을 분명히 했다. 앞서 Hub를 띄우고 확인하고 끄는 방법을 더했다. 필요한 Node.js를 24.16 이상으로 올렸다. Runner의 데이터 폴더는 `<운영 폴더>/data`로 적는다. 앞서 설정 파일 `settings.yaml`과 사용자 만들기를 더했다.
+최종 수정일: 2026-12-27
+변경 요약: Runner와 Hub를 한 번에 띄우는 개발용 명령(`scripts/dev.mjs`)과 데스크톱 앱의 미리보기 설정(`.claude/launch.json`)을 더했다.
 
 지금 실행할 수 있는 것은 Hub, Runner, 사용자 만들기 명령이다. 화면이 없어 업무는 HTTP API로만 다룰 수 있고, Claude 세션과의 연결이 없어 `agent` 단계는 기다리기만 한다. 평소에 띄울 필요는 아직 없다.
 
@@ -30,6 +30,16 @@ curl.exe -s http://127.0.0.1:47801/internal/ready
 ```
 
 5번이 `{"ok":true}`면 된 것이다. Runner의 폴더는 운영 폴더가 아니라 그 안의 `data`다. 다르게 적으면 둘 다 떠도 `ready`가 `runner`를 문제로 알린다. `workspaceRoot`를 바꾸는 것은 나중에 실제로 쓸 Hub와 작업 공간(`C:/work/hub-workspaces`)을 함께 쓰지 않기 위해서다. 다 써 봤으면 두 창에서 Ctrl+C를 누르고, 필요 없으면 `C:/hub-test`와 `C:/hub-test-workspaces`를 지운다.
+
+## 개발하면서 한 번에 띄우기
+
+```powershell
+node scripts/dev.mjs C:/hub-test     # 저장소 루트에서
+```
+
+Runner를 띄우고, 준비되면 Hub를 띄운다. 설정 파일이 없으면 저장소의 기본값으로 만들고 작업 폴더만 `C:/hub-test-workspaces`로 바꾼다. 주소는 `http://localhost:47801`이다. Ctrl+C를 누르면 둘 다 꺼진다. 데스크톱 앱에서는 Browser 창의 서버 목록에서 `hub`를 고르면 같은 명령이 실행된다.
+
+DB 구조가 바뀐 뒤 Hub가 뜨지 않으면 시험용 데이터(`C:/hub-test/data`)를 지우고 다시 띄운다. 사용자도 다시 만들어야 한다. 실제 운영에는 이 명령을 쓰지 않는다. Hub를 끄면 Runner의 작업도 함께 끝나기 때문이다.
 
 ## 개발 환경 설치
 
@@ -177,6 +187,8 @@ node apps/hub/src/main.ts "C:/hub-test"     # 저장소 루트에서
 | `types: ["node"]` | 줄을 지우면 기본값(`[]`) | Node.js 전역 타입(`process` 등)을 씀. 지우면 7.x 기본값이 빈 목록이라 `node` 전역이 타입 오류가 된다. 부작용: 다른 `@types` 전역은 목록에 더해야 한다 | https://www.typescriptlang.org/tsconfig/types.html | 6.0부터 `types`의 기본값은 `[]`이고, 적으면 그 패키지만 전역에 포함한다 |
 | `packages/protocol`, `apps/hub`, `apps/runner`의 tsconfig.json `extends`, `include: ["src", "test"]` | 파일을 지운다 | 공통 설정을 이어받고 원본과 테스트를 검사함. 지우면 `typecheck`가 설정을 찾지 못한다. 부작용: 두 폴더 밖의 파일은 검사하지 않는다(다른 파일이 가져오는 것은 제외) | https://www.typescriptlang.org/tsconfig/extends.html , https://www.typescriptlang.org/tsconfig/#include | `extends`는 다른 설정 파일을 먼저 읽고 덮어쓴다. `include`는 `tsconfig.json` 위치를 기준으로 검사할 파일 패턴을 정한다 |
 | `.gitattributes`의 `* text=auto eol=lf` | 파일을 지운다. 그 뒤 새로 꺼내는 파일은 PC의 `core.autocrlf`를 따른다 | 저장소의 글자 파일을 어느 PC에서나 LF로 꺼냄. 없으면 `core.autocrlf=true`인 PC에서 CRLF로 꺼내져 예시 파일을 글자로 비교하는 테스트가 실패한다. 부작용: CRLF가 필요한 파일이 생기면 따로 적어야 한다. 이미 꺼낸 파일의 줄 끝은 다시 꺼낼 때까지 그대로다 | https://git-scm.com/docs/gitattributes#_text , https://git-scm.com/docs/gitattributes#_eol | `text=auto`면 Git이 글자 파일인지 판단해 저장소에는 LF로 넣는다. `eol=lf`면 꺼낼 때 작업 폴더에도 LF를 쓰며, `core.autocrlf`보다 우선한다 |
+| `.claude/launch.json`의 `hub`: `node scripts/dev.mjs C:/hub-test`, `port: 47801`, `autoPort: false` | 파일을 지운다 | 데스크톱 앱에서 Hub를 띄워 화면을 확인함. 없으면 터미널에서 직접 띄워야 한다. 포트를 바꾸면 `web.origins`와 달라져 요청이 403이므로 빈 포트를 고르지 않게 했다. 부작용: 47801을 이미 쓰고 있으면 뜨지 않는다. 확인 2026-12-27 | https://code.claude.com/docs/en/desktop#configure-preview-servers | `runtimeExecutable`과 `runtimeArgs`가 실행할 명령, `port`가 여는 포트다. `autoPort`가 `false`면 포트가 겹칠 때 오류로 알린다 |
+| `scripts/dev.mjs <시험용 운영 폴더>` | 파일을 지운다. 만든 폴더(`C:/hub-test`)도 지운다 | Hub는 Runner가 있어야 준비되고 `launch.json`은 항목마다 명령 하나만 실행하므로 둘을 묶음(자체 결정). 없으면 창 두 개에서 따로 띄운다. 만드는 것: 설정 파일이 없을 때 `config/settings.yaml`. 부작용: 하나가 끝나면 다른 것도 끈다 | 공식 문서에 없음 | 직접 시험(2026-12-27): 둘이 차례로 준비됐고, 끈 뒤 남은 프로세스가 없었다 |
 | `vitest.config.ts`의 `include: {apps,packages}/*/test/**/*.test.ts` | 파일을 지운다 | `phase0/`를 제외함. 지우면 Vitest 기본 패턴으로 저장소 전체에서 테스트를 찾는다. 부작용: `test/` 밖의 테스트 파일은 실행되지 않는다 | https://vitest.dev/config/include | 테스트 파일로 볼 경로 패턴을 정한다 |
 
 ### 사용자 만들기 명령 (`apps/hub/src/auth/create-user.ts`)
