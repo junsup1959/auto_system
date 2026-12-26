@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { hubPaths, openDb, startHub } from '@hub/hub'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { bridgeLog } from '../src/log.ts'
@@ -196,6 +197,19 @@ test.each(['있음', '없음'])('stdin이 닫히면 바로 끝난다 (Hub %s)', 
   expect(performance.now() - began).toBeLessThan(1000)
   expect(child.exitCode).toBe(0)
   if (connected === '있음') await until('끊김', () => hub.conns[0]!.code !== undefined)
+})
+
+test('처리하지 못한 오류는 내용을 빼고 남긴 뒤 1로 끝나고 stdout에는 아무것도 쓰지 않는다', async () => {
+  const entry = join(tmp, 'entry.mjs')
+  writeFileSync(entry, `await import(${JSON.stringify(pathToFileURL(MAIN).href)})\nsetImmediate(() => { throw new TypeError('비밀 하나\\n    at 비밀 둘') })\n`)
+  const { child, seen } = raw(env({ HUB_BRIDGE_ENTRY: entry }))
+  await until('종료', () => child.exitCode !== null)
+  expect(child.exitCode).toBe(1)
+  const lines = log().trim().split('\n').map((l) => JSON.parse(l) as { event: string; error?: string; stack?: string[]; reason?: string })
+  expect(lines.slice(-2)).toMatchObject([{ event: 'uncaught', error: 'TypeError' }, { event: 'exit', reason: 'uncaught' }])
+  expect(lines.at(-2)!.stack!.join()).toContain('entry.mjs')
+  expect(log() + seen.stderr).not.toContain('비밀')
+  expect(seen.stdout).toBe('')
 })
 
 test.each([

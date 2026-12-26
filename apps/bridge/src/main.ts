@@ -80,7 +80,7 @@ async function main({ url, sessionId, workId, tokenFile }: ReturnType<typeof rea
   process.stdin.on('close', () => exit('stdin_close'))
   process.stdout.on('error', () => exit('stdout_error'))
 
-  // 규칙은 세션의 시스템 지침(config/prompt.md)에 있다. 여기에 또 적으면 토큰만 든다.
+  // 규칙은 세션의 시스템 지침(config/common-prompt.md)에 있다. 여기에 또 적으면 토큰만 든다.
   const mcp = new Server<Request, Notification, Result>({ name: 'bridge', version: '0.1.0' }, {
     capabilities: { experimental: { 'claude/channel': {}, 'claude/channel/permission': {} }, tools: {} },
     instructions: 'Hub의 메시지가 <channel> 태그로 온다. 태그의 message_id, run_id, step_id를 도구에 그대로 쓴다.',

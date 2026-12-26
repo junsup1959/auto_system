@@ -2,7 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SESSION_CLOSE } from '@hub/protocol'
-import { afterEach, beforeEach, describe, expect, test } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
+import { WebSocket } from 'ws'
 import { HubLink, type LinkOptions } from '../src/hub-link.ts'
 import { FakeHub, until } from './fake-hub.ts'
 
@@ -29,6 +30,7 @@ beforeEach(async () => {
   verdicts = []
 })
 afterEach(async () => {
+  vi.restoreAllMocks()
   for (const link of links) link.close()
   await hub.stop()
   rmSync(dir, { recursive: true, force: true })
@@ -182,7 +184,9 @@ describe('Hub가 닫은 이유', () => {
     const link = start()
     const held = await ack(link)
     expect(held).toMatchObject({ ok: false, text: expect.stringContaining(TAKEN) })
-    expect(await ack(link)).toEqual(held)
+    const later = await ack(link)
+    expect(later).toMatchObject({ ok: false, text: expect.stringContaining(TAKEN) })
+    expect(later.text).not.toContain(UNKNOWN)
     expect(performance.now() - began).toBeLessThan(2000)
     // 20, 40, 80, 100, 100ms. 늘리지 않으면 100ms 만에 온다.
     const from = performance.now()
@@ -208,6 +212,38 @@ describe('Hub가 닫은 이유', () => {
     const from = performance.now()
     await hub.joined(2)
     expect(performance.now() - from).toBeGreaterThan(150)
+  })
+
+  test.each([SESSION_CLOSE.taken, SESSION_CLOSE.protocol])('답을 받지 못한 호출은 %i로 거절돼도 처리됐는지 알 수 없다고 알린다', async (code) => {
+    const link = start()
+    await hub.joined()
+    hub.onCall = () => undefined
+    const sent = ack(link)
+    await until('첫 요청', () => hub.calls.length === 1)
+    hub.onHello = () => code
+    hub.conns[0]!.ws.terminate()
+    const answer = await sent
+    expect(answer).toMatchObject({ ok: false, text: expect.stringContaining(UNKNOWN) })
+    expect((await ack(link)).text).not.toContain(UNKNOWN)
+  })
+
+  test.each([SESSION_CLOSE.unreadable, 1009])('%i로 닫히는 중에 부른 것은 붙잡아 두었다가 다음 연결로 보낸다', async (code) => {
+    const link = start()
+    await hub.joined()
+    let during: ReturnType<typeof ack> | undefined
+    const close = WebSocket.prototype.close
+    // bridge 쪽 ws는 닫는다는 알림을 받으면 close를 부르고, 'close' 이벤트는 그 뒤에 온다.
+    vi.spyOn(WebSocket.prototype, 'close').mockImplementation(function (this: WebSocket, ...args) {
+      close.apply(this, args)
+      if (!this.url || during) return
+      expect(this.readyState).toBe(WebSocket.CLOSING)
+      during = ack(link, 'm2')
+    })
+    hub.onCall = (_call, { ws }) => void ws.close(code)
+    expect((await ack(link)).ok).toBe(false)
+    hub.onCall = () => ({ ok: true, text: '받음' })
+    expect(await until('닫히는 중의 호출', () => during)).toEqual({ ok: true, text: '받음' })
+    expect(hub.conns.map((c) => c.got.flatMap((m) => (m.type === 'call' ? [m.args.message_id] : [])))).toEqual([['m1'], ['m2']])
   })
 
   test.each([SESSION_CLOSE.unreadable, 1009])('읽을 수 없는 요청(%i)은 다시 보내지 않고 알린다', async (code) => {
@@ -262,6 +298,20 @@ describe('도구 승인 요청', () => {
     await hub.joined(3)
     await ack(link)
     expect(hub.asks).toHaveLength(2)
+  })
+
+  test('판정이 온 요청은 다시 보내지 않는다', async () => {
+    const link = start()
+    await hub.joined()
+    ask(link, 'a')
+    ask(link, 'b')
+    await until('요청', () => hub.asks.length === 2)
+    hub.send({ type: 'verdict', requestId: 'a', behavior: 'allow' })
+    await until('판정', () => verdicts.length === 1)
+    hub.conns[0]!.ws.terminate()
+    await hub.joined(2)
+    await ack(link)
+    expect(hub.asks.map((a) => a.requestId)).toEqual(['a', 'b', 'b'])
   })
 
   test('Hub가 없는 동안의 요청은 기한이 지나면 보내지 않는다', async () => {

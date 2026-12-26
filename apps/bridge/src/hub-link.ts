@@ -21,7 +21,9 @@ const TOO_BIG = 1009
 const NO_CHANNEL_REVISION = '2026-07-28'
 
 const TAKEN = '다른 세션이 이 업무를 맡고 있다. 이 세션에서는 이 업무를 하지 말고 사용자에게 알린다'
-const WRONG_PROTOCOL = '이 세션의 bridge와 Hub의 버전이 맞지 않아 전하지 못했다. 사용자에게 세션을 다시 열라고 알린다'
+const WRONG_PROTOCOL = '이 세션의 bridge와 Hub의 버전이 맞지 않는다. 사용자에게 세션을 다시 열라고 알린다'
+/** 이미 한 번 보낸 요청에 덧붙인다. */
+const MAYBE_DONE = '. 앞서 보낸 이 요청이 처리됐는지 알 수 없다'
 const UNREADABLE = 'Hub가 이 요청을 읽지 못했다. 같은 내용으로 다시 부르지 말고 사용자에게 알린다'
 const CANCELLED = '취소한 호출이다'
 const TOO_MANY = '답을 기다리는 요청이 너무 많다. 잠시 뒤에 다시 부른다'
@@ -37,6 +39,8 @@ type Permission = Omit<Extract<BridgeMessage, { type: 'permission_request' }>, '
 interface Held {
   type: 'call' | 'permission_request'
   frame: string
+  /** 승인 요청에만 있다. 판정이 오면 더 보내지 않는다. */
+  requestId?: string | undefined
   /** 마지막으로 보낸 연결 */
   sentOn?: WebSocket
   timer: NodeJS.Timeout
@@ -139,7 +143,8 @@ export class HubLink {
         text: `Hub가 ${Math.round(holdMs / 1000)}초 안에 답하지 않아 처리됐는지 알 수 없다. 같은 내용으로 다시 불러도 된다`,
       })
     }, holdMs)
-    this.held.set(id, { type, frame, timer, settle: resolve })
+    const requestId = message.type === 'permission_request' ? message.requestId : undefined
+    this.held.set(id, { type, frame, requestId, timer, settle: resolve })
     log('request', { id, type, ...about, held: this.socket === undefined })
     if (this.socket) this.post(this.socket, id)
     return id
@@ -164,7 +169,7 @@ export class HubLink {
   /** 기다리던 요청에 모두 답하고, 연결이 받아들여질 때까지 새 요청에도 바로 답한다. */
   private refuse(text: string): void {
     this.refusal = text
-    for (const id of [...this.held.keys()]) this.settle(id, { ok: false, text })
+    for (const [id, { sentOn }] of [...this.held]) this.settle(id, { ok: false, text: sentOn ? text + MAYBE_DONE : text })
   }
 
   // 연결
@@ -267,7 +272,10 @@ export class HubLink {
     if (!message) return this.opts.log('hub_message_unreadable', { length: text.length })
     if (message.type === 'result') this.settle(message.id, { ok: message.ok, text: message.text })
     else if (message.type === 'message') this.opts.onMessage(message.content, message.meta)
-    else this.opts.onVerdict(message.requestId, message.behavior)
+    else {
+      for (const [id, { requestId }] of [...this.held]) if (requestId === message.requestId) this.settle(id, { ok: true, text: '' })
+      this.opts.onVerdict(message.requestId, message.behavior)
+    }
   }
 }
 
