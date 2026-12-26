@@ -7,7 +7,7 @@ import { SIGNED_OUT_CODE, type StreamMessage } from '@hub/protocol'
 import type { FastifyInstance } from 'fastify'
 import { type ServerOptions, WebSocket, WebSocketServer } from 'ws'
 import { lastSeq, visibleEventsAfter } from '../db/events.ts'
-import { answerSocket, checkRequest, sessionOf } from './boundary.ts'
+import { answerSocket, checkRequest, sessionOf, TAKEN_OVER } from './boundary.ts'
 import type { ServerDeps } from './server.ts'
 
 /** 한 번에 읽는 수. 이만큼 보낼 때마다 다른 일과 다른 연결에 차례를 준다. */
@@ -130,6 +130,7 @@ export function attachEvents(app: FastifyInstance, deps: ServerDeps): {
   function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
     const verdict = checkRequest(req, deps)
     if (!verdict.ok) return answerSocket(socket, verdict.status, verdict.error)
+    if (deps.lost?.()) return answerSocket(socket, 503, TAKEN_OVER, { 'retry-after': '30' })
     const url = req.url ?? ''
     // 표를 통과했어도 여기서 열 수 있는 것은 /ws뿐이다. /ws는 로그인해야 통과한다.
     if (url.split('?', 1)[0] !== '/ws' || !verdict.session) return answerSocket(socket, 404, '없는 주소입니다')

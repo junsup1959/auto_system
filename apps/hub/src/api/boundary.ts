@@ -18,6 +18,9 @@ export type Verdict = { ok: true; session?: Session } | { ok: false; status: 401
 /** 모든 답에 붙인다. */
 export const HEADERS = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' }
 
+/** lease를 잃은 Hub의 503 */
+export const TAKEN_OVER = '다른 Hub가 일을 넘겨받았습니다. 잠시 뒤 다시 하세요'
+
 /** Fastify를 거치지 못하는 요청(읽을 수 없는 요청, upgrade)에 같은 모양으로 답하고 연결을 닫는다. */
 export function answerSocket(socket: Duplex, status: number, error: string, extra: Record<string, string> = {}): void {
   const body = JSON.stringify({ error })

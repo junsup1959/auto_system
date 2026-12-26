@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: 실시간 이벤트 `/ws`를 더했고, 서버를 닫을 때 끝나지 않는 연결을 2초 뒤에 끊는다. 앞서 프로젝트, 업무, 실행, 승인, 산출물, snapshot의 HTTP API와 그 규격(`api.ts`), `Works`의 조회와 복제 함수를 더했다. 내부 주소와 Host, Origin, `Expect` 검사를 좁혔다. HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`, `Auth`, `hubPaths`, `releaseLease`를 더했다.
+변경 요약: Hub 프로세스의 명령, 출력, 종료 코드와 `startHub`, `Loop`를 더했다. lease를 잃은 Hub는 받을 수 있는 요청에도 503으로 답한다. 앞서 실시간 이벤트 `/ws`, HTTP API와 그 규격(`api.ts`), HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`을 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. HTTP 서버를 만드는 `buildServer`와 그 API는 있지만 이를 여는 프로세스는 없다. 지시 보내기(`/api/works/:id/messages`), bridge 도구, hook은 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`, HTTP 서버, 그리고 이를 묶어 띄우는 Hub 프로세스(`main.ts`)다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. 지시 보내기(`/api/works/:id/messages`), bridge 도구, hook은 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -83,6 +83,37 @@
 
 `parseYaml(yamlText, schema)`는 `parseDefinition`과 같은 모양으로 돌려준다. YAML 오류와 경고, 모르는 키, 틀린 값이 모두 `problems`에 들어가고 예외를 던지지 않는다. 빈 파일은 빈 설정(`{}`)이다.
 
+## Hub 프로세스
+
+`node apps/hub/src/main.ts <운영 폴더>`. 상대 경로는 현재 폴더 기준이다. `config/settings.yaml`이 있어야 한다. 순서는 [process-spec.md](process-spec.md)의 "Hub의 시작과 종료"에 있다.
+
+| 출력 | 내용 |
+|---|---|
+| stdout, `{`로 시작하는 줄 | 기록(JSON). "본문과 응답"의 로그와 되풀이하는 일의 오류 |
+| stdout, `Hub가 준비됐습니다: http://127.0.0.1:<포트>` | 요청을 받는다. 포트는 실제로 연 것이다(`hub.port`가 0이면 빈 포트) |
+| stdout, `다른 Hub가 이 운영 폴더를 쓰고 있어 끝날 때까지 기다립니다` | lease를 기다린다. 포트를 열지 않았다 |
+| stdout, `Hub를 껐습니다` | 신호를 받아 정상으로 끝났다 |
+| stderr | 코드 1로 끝나는 이유. 사용자가 고칠 수 있는 것은 이유만, 나머지는 오류의 위치까지 |
+
+| 종료 코드 | 상황 |
+|---|---|
+| 0 | `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGBREAK`를 받고 10초 안에 닫음 |
+| 1 | 인자나 설정이 틀림, 포트를 열 수 없음, lease를 잃음, 10초 안에 닫지 못함, 그 밖의 시작 오류 |
+
+`startHub({ root, transport?, onWaiting?, onLost?, signal?, log?, leaseMs? })`는 요청을 받을 수 있을 때 `{ port, engine, works, kick(), close() }`로 풀린다.
+
+| 항목 | 약속 |
+|---|---|
+| `transport` | 없으면 모든 세션이 `offline`이다 |
+| `onWaiting()` | 다른 Hub를 기다리기 시작할 때 한 번 |
+| `onLost(error)` | lease를 잃었을 때 한 번. 부른 쪽이 `close()`를 부르고 프로세스를 끝내야 한다 |
+| `signal` | 뜨기 전에 취소하면 lease를 내려놓고 거부한다 |
+| `log` | `ServerDeps.log`. 없으면 기록하지 않는다 |
+| `leaseMs` | 기본값 15000. 시험만 줄인다. 갱신 간격은 이 값의 1/3이다 |
+| `close()` | 여러 번 불러도 한 번만 닫고, 거부되지 않는다. 전체 시간의 한도는 `main.ts`가 둔다 |
+
+`Loop({ renew, tick, housekeep, onLost, log, renewMs? })`는 만들면 바로 되풀이를 시작한다. `tick()`은 하던 것이 있으면 같은 promise를 돌려줘야 한다. `kick()`은 바로 `tick`을 부르고, `stop()`은 멈춘 뒤 하던 정리 작업이 끝나면 풀린다.
+
 ## HTTP 공통 규칙
 
 원본은 `apps/hub/src/api/boundary.ts`(받을지 정하는 표)와 `server.ts`(`buildServer`)다. `buildServer(deps)`는 Fastify 서버를 만들기만 하고 열지 않는다.
@@ -131,7 +162,7 @@
 | 413, 415 | 본문이 1 MiB를 넘음, `application/json`이 아님 |
 | 429 | 로그인 시도가 많음. `Retry-After`(초) |
 | 500 | 내부 오류. 요청 번호만 알려 주고 자세한 내용은 로그에 그 번호(`reqId`)와 함께 남긴다 |
-| 503 | lease를 잃음(`LeaseLostError`), 준비되지 않음(`/internal/ready`) |
+| 503 | lease를 잃음(`LeaseLostError`), 준비되지 않음(`/internal/ready`). `deps.lost()`가 참이면 위의 표를 통과한 모든 요청과 `/ws`가 503이고 연결을 닫는다 |
 
 로그는 `deps.log`로 받은 곳에 JSON 한 줄씩 쓰고, 주지 않으면 남기지 않는다. 요청마다 요청 번호, 방식, 질의를 뺀 경로, 상태 코드, 걸린 시간을 남기고, 헤더, 쿠키, 본문, 질의는 남기지 않는다. 오류는 `stack`과 원인의 `stack`만 남긴다.
 
@@ -141,7 +172,7 @@
 |---|---|---|---|
 | `POST /api/auth/login` | `{ name(1~100자), password(1~1024자), code(숫자 6자리) }` | 204와 `Set-Cookie: __Host-hub=<값>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<남은 초>` | 형식이 틀리면 400(시도로 세지 않음), 정보가 틀리면 401, 막혔으면 429 |
 | `GET /internal/health` | | 200 `{ "ok": true }`. 프로세스가 요청에 답할 수 있다는 뜻이다 | |
-| `GET /internal/ready` | | 200 `{ "ok": true }` | `deps.ready()`가 문제를 알리면 503과 `problems`(`path`는 `runner` 같은 문제의 위치) |
+| `GET /internal/ready` | | 200 `{ "ok": true }` | 503과 `problems`. Runner가 답하지 않으면 `path`가 `runner`다. DB를 읽을 수 없으면 500, lease를 잃었으면 503이다 |
 
 ### API
 
@@ -219,7 +250,7 @@
 | 400 | `after`가 숫자가 아니거나 두 개, 모르는 질의, WebSocket 연결 요청의 형식이 틀림 |
 | 405 | `GET`이 아님 |
 | 500 | 내부 오류. 요청 번호만 알려 준다 |
-| 503과 `Retry-After: 30` | 연결이 이미 20개이거나 Hub를 닫는 중 |
+| 503과 `Retry-After: 30` | 연결이 이미 20개이거나 Hub를 닫는 중이거나 lease를 잃음 |
 
 | 닫기 코드 | 상황 | 화면이 할 일 |
 |---|---|---|
@@ -617,13 +648,26 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 |---|---|---|---|
 | `synchronous = OFF` | 쓰기마다 Hub를 꺼 보는 시험이 디스크 동기화를 기다리지 않게 한다. 없으면 이 시험이 두 배 넘게 걸린다. 부작용은 정전을 시험하지 못하는 것이다 | https://www.sqlite.org/pragma.html#pragma_synchronous | 데이터를 운영체제에 넘긴 뒤 동기화하지 않고 진행한다. 프로그램이 죽어도 데이터는 안전하지만, 운영체제가 죽거나 정전되면 DB가 손상될 수 있다. |
 
-아래는 실제 프로세스로 하는 시험에만 쓰는 설정이다(`apps/hub/test/hub-process.ts`, `e2e-runner.test.ts`). 임시 폴더만 쓰고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 값을 고친다. 확인 날짜는 2026-12-26이다.
+아래는 실제 프로세스로 하는 시험에만 쓰는 설정이다(`apps/hub/test/hub-process.ts`, `processes.ts`, `e2e-*.test.ts`). 임시 폴더만 쓰고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 값을 고친다. 확인 날짜는 2026-12-26이다.
 
 | 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
 |---|---|---|---|
-| lease 1초, `tick`과 lease 갱신 100 ms마다 (자체 결정) | 강제 종료한 Hub의 lease가 끝나기를 새 Hub가 짧게 기다린다. 두 Hub를 동시에 띄우지 않으므로 짧아도 빼앗기지 않는다. 운영 값이 아니다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `hub-process.ts`의 `leaseMs: 1000` (자체 결정) | 강제 종료한 Hub의 lease가 끝나기를 새 Hub가 짧게 기다린다. 두 Hub를 동시에 띄우지 않으므로 짧아도 빼앗기지 않는다. `e2e-server.test.ts`는 운영 값(15초)으로 시험한다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | Hub와 Runner를 `child.kill('SIGKILL')`로 끝냄 | 정리할 틈 없이 죽은 것을 흉내 낸다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#subprocesskillsignal | Windows에는 POSIX 신호가 없어 `SIGKILL`, `SIGTERM` 등은 프로세스를 강제로 바로 끝낸다. |
-| 자식의 `stdio`에 `ipc`를 넣고, 시험용 Hub는 `disconnect`에서 끝남 | 시험이 실행과 승인을 요청한다. 시험이 먼저 죽어도 Hub가 남지 않는다. Runner는 이 연결을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#optionsstdio | `ipc`는 부모와 자식이 메시지를 주고받는 통로를 만들고, 자식이 Node.js면 `process.send()`와 `message`, `disconnect` 이벤트를 쓸 수 있다. |
+| 자식의 `stdio`에 `ipc`를 넣고, 시험용 Hub는 `disconnect`에서 끝남 | 시험이 실행과 승인을 요청한다. 시험이 먼저 죽어도 Hub가 남지 않는다. Runner와 `main.ts`는 이 연결을 쓰지 않는다 | https://nodejs.org/docs/latest-v24.x/api/child_process.html#optionsstdio | `ipc`는 부모와 자식이 메시지를 주고받는 통로를 만들고, 자식이 Node.js면 `process.send()`와 `message`, `disconnect` 이벤트를 쓸 수 있다. |
+
+시험에서 Ctrl+C는 `node --import data:...`로 메시지를 신호 이벤트로 바꾸는 코드를 먼저 읽게 해서 흉내 낸다(`e2e-server-start.test.ts`). 위의 이유로 다른 프로세스가 신호를 보내면 정리 없이 꺼지기 때문이다. 실제 터미널의 Ctrl+C는 시험하지 못한다. 근거: https://nodejs.org/docs/latest-v24.x/api/cli.html#--importmodule (시작할 때 진입점보다 먼저 모듈을 읽는다), https://nodejs.org/docs/latest-v24.x/api/process.html#signal-events .
+
+아래는 Hub 프로세스의 설정이다(`apps/hub/src/hub.ts`, `loop.ts`, `main.ts`). 만드는 파일은 `<운영 폴더>/data/`와 `works/`뿐이고 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. 되돌리려면 해당 값을 고친다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| lease 15초, 5초마다 갱신, 기다릴 때 0.5초마다 확인 (자체 결정) | 갱신을 두 번 놓쳐도 잃지 않는다. 부작용은 강제로 끈 뒤 새 Hub가 최대 15초 기다리는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `tick` 1초마다, 정리 1시간마다, 같은 오류는 10분에 한 번 기록 (자체 결정) | 스크립트의 끝과 제한 시간을 1초 안에 알아낸다. 휴지통은 늦어도 1시간이면 된다. 되풀이되는 오류가 기록을 채우지 않는다. 부작용은 그 10분 동안 같은 오류가 몇 번 났는지 알 수 없는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `127.0.0.1`에만 열고 `EADDRINUSE`, `EACCES`에 이유를 알림 | 다른 기기는 Caddy(1-6)를 거쳐서만 들어온다. 없으면 오류의 위치만 나와 무엇을 고칠지 알 수 없다. 부작용은 없다 | https://nodejs.org/docs/latest-v24.x/api/net.html#serverlisten , https://nodejs.org/docs/latest-v24.x/api/net.html#serverlistenport-host-backlog-callback | 다른 서버가 이미 듣고 있으면 `EADDRINUSE`다. 포트 0이면 빈 포트를 고르고 `server.address().port`로 알 수 있다. |
+| `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGBREAK`에서 닫음 | 다음 Hub가 lease를 기다리지 않는다. 부작용은 Ctrl+C 뒤에 끝날 때까지 몇 초 걸릴 수 있는 것이다. 다른 프로세스가 정상 종료를 요청하는 IPC는 1-6에서 만든다 | https://nodejs.org/docs/latest-v24.x/api/process.html#signal-events | Ctrl+C는 모든 운영체제에서 `SIGINT`, Ctrl+Break는 `SIGBREAK`, 창을 닫으면 `SIGHUP`이며 Windows는 약 10초 뒤 프로세스를 끝낸다. Windows에서 다른 프로세스가 보내는 신호는 바로 강제 종료다. |
+| 닫는 시간의 한도 10초 (자체 결정) | 갱신을 멈춘 lease가 끝나 새 Hub가 뜨기 전에 끝난다. 창을 닫았을 때 Windows가 주는 시간과도 비슷하다. 부작용은 오래 걸리는 git 커밋이 끊길 수 있는 것이며, 다음에 뜰 때 `reconcile()`이 다시 한다 | https://nodejs.org/docs/latest-v24.x/api/process.html#signal-events | `SIGHUP` 뒤 약 10초가 지나면 Windows가 Node를 끝낸다. |
+| 마지막 줄을 다 쓴 뒤에 `process.exit` | 이유가 잘리지 않는다. 스스로 끝나기를 기다리지 않는 것은 멈춘 읽기나 끊긴 요청이 프로세스를 붙잡을 수 있기 때문이다 | https://nodejs.org/docs/latest-v24.x/api/process.html#processexitcode | `process.exit()`는 남은 비동기 작업을 기다리지 않고 끝내므로 표준 출력에 쓰던 내용이 잘릴 수 있다. |
 
 아래는 `<운영 폴더>/config/settings.yaml`의 설정이다(`apps/hub/src/config.ts`). Hub는 읽기만 하고 파일, 레지스트리, 권한을 바꾸지 않는다. 되돌리려면 그 키를 지워 기본값으로 둔다. `limits`는 그 아래 표에 있다. 확인 날짜는 2026-12-26이다.
 

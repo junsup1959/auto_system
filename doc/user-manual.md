@@ -1,16 +1,40 @@
 # 사용 매뉴얼
 
 최종 수정일: 2026-12-26
-변경 요약: 시험 프로세스가 `3221226505`로 꺼지는 Node.js 문제와 해결을 더했다. 앞서 설정 파일 `settings.yaml`을 더했다. PC에서 사용자를 만들고 비밀번호를 다시 정하는 명령과 그 문제 해결을 더했다. 필요한 Node.js를 24.7 이상으로 올렸다.
+변경 요약: Hub를 띄우고 확인하고 끄는 방법을 더했다. 필요한 Node.js를 24.16 이상으로 올렸다. Runner의 데이터 폴더는 `<운영 폴더>/data`로 적는다. 앞서 설정 파일 `settings.yaml`과 사용자 만들기를 더했다.
 
-지금 실행할 수 있는 것은 Runner와 사용자 만들기 명령이다. Runner에 일을 시키고 로그인을 받는 Hub 프로세스는 아직 없으므로 평소에 띄울 필요는 없다.
+지금 실행할 수 있는 것은 Hub, Runner, 사용자 만들기 명령이다. 화면이 없어 업무는 HTTP API로만 다룰 수 있고, Claude 세션과의 연결이 없어 `agent` 단계는 기다리기만 한다. 평소에 띄울 필요는 아직 없다.
+
+## 처음 띄워 보기
+
+저장소 루트의 PowerShell에서 한다. `C:/hub-test`는 운영 폴더의 예다. 저장소 밖의 폴더를 쓴다.
+
+```powershell
+# 1. 운영 폴더와 설정
+New-Item -ItemType Directory -Force "C:/hub-test/config"
+Copy-Item config/settings.yaml "C:/hub-test/config/"
+
+# 2. 사용자 (터미널에서 직접)
+node apps/hub/src/auth/create-user.ts "C:/hub-test"
+
+# 3. Runner. 이 창은 열어 둔다
+node apps/runner/src/main.ts "C:/hub-test/data"
+
+# 4. Hub. 새 창을 열어 저장소 루트에서 실행하고, 열어 둔다
+node apps/hub/src/main.ts "C:/hub-test"
+
+# 5. 확인. 또 다른 창에서
+curl.exe -s http://127.0.0.1:47801/internal/ready
+```
+
+5번이 `{"ok":true}`면 된 것이다. Runner의 폴더는 운영 폴더가 아니라 그 안의 `data`다. 다르게 적으면 둘 다 떠도 `ready`가 `runner`를 문제로 알린다. 다 써 봤으면 두 창에서 Ctrl+C를 누르고, 필요 없으면 `C:/hub-test`를 지운다.
 
 ## 개발 환경 설치
 
-필요한 것: Windows 11, Node.js 24 LTS(24.7 이상), pnpm 12.30.1, Git(PATH의 `git`. Git for Windows 2.54.0에서 시험)
+필요한 것: Windows 11, Node.js 24.16 이상(이 PC는 LTS인 26.15.1), pnpm 12.30.1, Git(PATH의 `git`. Git for Windows 2.54.0에서 시험)
 
 ```powershell
-node -v          # v24.7 이상의 v24.x
+node -v          # v24.16.0 이상
 pnpm -v          # 12.30.1
 pnpm install     # 저장소 루트에서
 ```
@@ -24,7 +48,7 @@ pnpm install     # 저장소 루트에서
 
 `phase0/`는 별도 npm 프로젝트라 위 명령에 포함되지 않는다.
 
-강제 종료 시험(`apps/hub/test/e2e-crash*.test.ts`)은 업무 하나를 끝까지 실행하면서 쓰기마다 Hub를 꺼 본다. 실패하면 `n=<몇 번째 쓰기> (<마지막으로 저장한 이벤트>)`와 이유가 나온다. `e2e-runner.test.ts`와 `apps/runner`의 시험은 Hub, Runner, 스크립트를 실제 프로세스로 띄웠다가 끈다. 테스트는 임시 폴더만 쓰고 Claude를 부르지 않는다. 전체는 1분 안에 끝나야 한다.
+강제 종료 시험(`apps/hub/test/e2e-crash*.test.ts`)은 업무 하나를 끝까지 실행하면서 쓰기마다 Hub를 꺼 본다. 실패하면 `n=<몇 번째 쓰기> (<마지막으로 저장한 이벤트>)`와 이유가 나온다. `e2e-runner.test.ts`, `e2e-server*.test.ts`와 `apps/runner`의 시험은 Hub, Runner, 스크립트를 실제 프로세스로 띄웠다가 끈다. 테스트는 임시 폴더만 쓰고 Claude를 부르지 않는다. 전체는 1분 안에 끝나야 한다.
 
 ## 사용자 만들기와 비밀번호 분실
 
@@ -44,7 +68,7 @@ node apps/hub/src/auth/create-user.ts "C:/hub-test" --reset   # 비밀번호나 
 
 ## 설정 파일
 
-Hub의 설정은 `<운영 폴더>/config/settings.yaml`이다. 저장소의 `config/settings.yaml`을 복사해 고친다. 아직 Hub 프로세스가 없어 지금은 이 파일을 읽는 명령이 없다.
+Hub의 설정은 `<운영 폴더>/config/settings.yaml`이다. 저장소의 `config/settings.yaml`을 복사해 고친다. Hub는 뜰 때 한 번 읽으므로, 고친 뒤에는 Hub를 다시 띄운다.
 
 ```powershell
 New-Item -ItemType Directory -Force "C:/hub-test/config"
@@ -65,10 +89,10 @@ Copy-Item config/settings.yaml "C:/hub-test/config/"
 스크립트를 실행하는 프로세스다. **로그인한 자기 계정의 터미널에서** 띄운다. 서비스나 "로그온 여부에 관계없이 실행"하는 예약 작업으로 띄우면, 다시 떴을 때 아직 도는 프로그램을 알아보지 못할 수 있다.
 
 ```powershell
-node apps/runner/src/main.ts "C:/hub-test"     # 저장소 루트에서. 데이터 폴더가 없으면 만든다
+node apps/runner/src/main.ts "C:/hub-test/data"     # 저장소 루트에서. 데이터 폴더가 없으면 만든다
 ```
 
-`Runner가 준비됐습니다: C:\hub-test`가 나오면 준비된 것이다. 이 창을 열어 둔다. 데이터 폴더마다 하나만 뜬다. 같은 폴더는 항상 같은 경로로 적는다. 링크나 다른 드라이브 문자로 적으면 다른 폴더로 보아 두 개가 뜰 수 있다.
+데이터 폴더는 `<운영 폴더>/data`다. `Runner가 준비됐습니다: C:\hub-test\data`가 나오면 준비된 것이다. 이 창을 열어 둔다. 데이터 폴더마다 하나만 뜬다. 같은 폴더는 항상 같은 경로로 적는다. 링크나 다른 드라이브 문자로 적으면 다른 폴더로 보아 두 개가 뜰 수 있다.
 
 끄기 전에 도는 작업이 있는지 다른 터미널에서 확인한다. `running`이 0이면 창에서 Ctrl+C를 누른다.
 
@@ -76,13 +100,26 @@ node apps/runner/src/main.ts "C:/hub-test"     # 저장소 루트에서. 데이�
 cd apps/runner
 @'
 import { RunnerClient } from '@hub/hub'
-console.log(await new RunnerClient({ dataDir: 'C:/hub-test' }).health())
+console.log(await new RunnerClient({ dataDir: 'C:/hub-test/data' }).health())
 '@ | node --input-type=module -
 ```
 
 Ctrl+C는 작업을 기다리지 않는다. 도는 스크립트는 함께 끝나고, 그 작업의 결과는 알 수 없는 것(`unknown`)이 된다.
 
 Runner는 `<데이터 폴더>/runner/`에 `token`(요청을 확인하는 비밀값), `runner.log`(문제 기록), `jobs/`(작업마다 기록과 출력)를 만든다. `token`은 다른 사람에게 보이지 않게 한다. 데이터 폴더를 읽을 수 있는 계정은 `token`도 읽을 수 있다.
+
+## Hub 띄우고 끄기
+
+```powershell
+node apps/hub/src/main.ts "C:/hub-test"     # 저장소 루트에서
+```
+
+`Hub가 준비됐습니다: http://127.0.0.1:47801`이 나오면 요청을 받는다. `{`로 시작하는 줄은 기록이고 나머지는 안내다. 기록은 화면에만 나오고 파일로 남지 않는다. 비밀번호, 쿠키, 보낸 내용은 기록에 없다.
+
+- 이 PC에서만 열린다. `curl.exe -s http://127.0.0.1:47801/internal/health`는 Hub가 답하는지, `/internal/ready`는 DB와 Runner까지 쓸 수 있는지 알려 준다.
+- 운영 폴더마다 하나만 일한다. 같은 폴더로 또 띄우면 `기다립니다`라고 알리고, 앞의 Hub가 끝나면 이어받는다.
+- 끌 때는 Ctrl+C를 누른다. `Hub를 껐습니다`가 나온다. 도는 스크립트는 Runner에서 계속 돌고, 다시 띄우면 결과를 받아 이어 간다. 로그인도 유지된다.
+- 강제로 끈 뒤에 다시 띄우면 최대 15초 기다린다. 고장이 아니다.
 
 ## 문제 해결
 
@@ -92,11 +129,17 @@ Runner는 `<데이터 폴더>/runner/`에 `token`(요청을 확인하는 비밀�
 | `이 데이터 폴더의 Runner가 이미 떠 있습니다` | 먼저 띄운 Runner를 그대로 쓰거나, 그것을 끄고 다시 띄운다 |
 | `Runner를 시작할 수 없습니다: ...` | 이유를 고치고 다시 띄운다. 같은 이유가 `<데이터 폴더>/runner/runner.log`에도 있다 |
 | `.ps1` 스크립트의 한글이 깨지거나 구문 오류가 남 | 파일을 "UTF-8(BOM)"으로 저장한다. 이유는 [interface-spec.md](interface-spec.md)의 `.ps1` 항목에 있다 |
-| `Hub가 이 운영 폴더를 쓰고 있습니다` | Hub를 끄고 다시 실행한다. 명령 창을 강제로 닫은 직후라면 10초 뒤에 다시 한다 |
+| `Hub가 이 운영 폴더를 쓰고 있습니다` | Hub를 끄고 다시 실행한다. Hub나 명령 창을 강제로 닫은 직후라면 15초 뒤에 다시 한다 |
+| `Hub를 시작할 수 없습니다: ...settings.yaml...` | 적힌 키를 고친다. 파일이 없다고 하면 저장소의 `config/settings.yaml`을 복사한다 |
+| `포트 47801을 열 수 없습니다` | 그 포트를 쓰는 프로그램을 끄거나 `hub.port`를 바꾼다. 바꾸면 `web.origins`도 확인한다 |
+| `/internal/ready`가 `runner`를 문제로 알림 | Runner를 띄운다. 떠 있으면 폴더를 `<운영 폴더>/data`로 적었는지 본다. Hub를 다시 띄울 필요는 없다 |
+| `다른 Hub가 이 운영 폴더를 쓰고 있어 끝날 때까지 기다립니다`가 계속됨 | 먼저 띄운 Hub를 그대로 쓰거나 끈다. 사용자 만들기 명령이 열려 있어도 기다린다 |
+| `Hub를 끝냅니다. ...lease를 잃었습니다` | 절전이나 멈춤 사이에 다른 Hub가 이어받았다. 남은 Hub를 쓴다. 없으면 다시 띄운다 |
+| `Hub를 10초 안에 닫지 못해 그대로 끝냅니다` | 다시 띄우면 이어서 한다 |
 | `터미널(Windows Terminal, PowerShell)에서 직접 실행하세요` | 파이프나 리디렉션 없이 Windows Terminal이나 PowerShell에서 실행한다 |
 | `DB가 없습니다`(`--reset`) | 운영 폴더 경로를 확인한다 |
 | 인증 앱의 코드가 계속 틀림 | PC와 휴대폰의 시각이 자동 설정인지 확인한다. 30초가 넘게 다르면 맞지 않는다 |
-| 시험이 가끔 `Worker exited unexpectedly with exit code 3221226505`로 끝남 | Windows에서 Node.js 24.15.0이 TCP 연결을 많이 열 때 꺼지는 문제다(https://github.com/nodejs/node/issues/63620 ). 24.16.0 이상의 24.x로 올리면 고쳐진다. 올리기 전에는 다시 실행한다 |
+| 시험이나 Hub가 가끔 아무 말 없이 꺼짐(종료 코드 `3221226505`) | `node -v`를 확인한다. Windows에서 Node.js 24.0~24.15가 TCP 연결을 많이 열 때 꺼지는 문제다(https://github.com/nodejs/node/issues/63620 ). 24.16.0 이상으로 올린다. 이 PC에서는 26.15.1로 올린 뒤 40번 중 한 번도 나지 않았다 |
 | `ERR_PNPM_IGNORED_BUILDS` | 의존성의 빌드 스크립트가 막힌 것이다. 필요한 패키지인지 확인한 뒤 `pnpm-workspace.yaml`의 `allowBuilds`에 적는다 |
 
 ## 설정과 스크립트의 근거
@@ -110,11 +153,10 @@ Runner는 `<데이터 폴더>/runner/`에 `token`(요청을 확인하는 비밀�
 | package.json `type: module` (루트, `packages/protocol`, `apps/hub`, `apps/runner`) | 줄을 지운다 | `.js` 파일과 `.ts` 원본을 ESM으로 다룸. 지우면 `import` 문이 CommonJS로 해석되어 타입 검사와 실행이 달라진다. 부작용: `require`를 쓸 수 없다 | https://nodejs.org/api/packages.html | 가장 가까운 `package.json`의 `type`이 `module`이면 `.js` 파일을 ES 모듈로 읽는다 |
 | package.json `private: true` (위 네 파일) | 줄을 지운다 | 실수로 npm에 게시하지 않게 함. 지우면 게시할 수 있게 된다. 부작용: 게시할 수 없다 | https://docs.npmjs.com/cli/v11/configuring-npm/package-json | `private: true`는 실수로 게시되는 것을 막는다 |
 | package.json `packageManager: pnpm@12.30.1` (루트) | 줄을 지운다 | 설치 결과가 PC마다 달라지지 않게 함. 지우면 각 PC의 pnpm 버전을 그대로 쓴다. 부작용: 버전이 다르면 pnpm이 적힌 버전을 내려받아 실행한다 | https://pnpm.io/package_json | 정확한 버전을 적으면 다른 버전의 pnpm으로 실행할 때 적힌 버전으로 바꿔 실행한다 |
-| package.json `engines.node: >=24.7` (루트) | 줄을 지운다 | Node.js 24 LTS를 기준으로 하며(자체 결정), 비밀번호 해시에 쓰는 `crypto.argon2`가 24.7.0에 추가됐다(확인 2026-12-26, https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptoargon2algorithm-parameters-callback ). 없으면 낮은 버전에서 설치해도 알려 주지 않는다. 부작용: `engineStrict`를 켜지 않았으므로 낮은 버전에서는 설치를 막지 않고 경고만 한다 | https://pnpm.io/package_json | `engineStrict`가 꺼져 있으면 프로젝트의 `engines.node`가 맞지 않을 때 경고를 출력하고, 켜져 있으면 설치가 실패한다 |
-| Node.js 24.16.0 이상을 권함 (바꾼 설정은 없음) | 해당 없음 | Windows에서 24.15.0은 밖으로 TCP 연결을 많이 여는 프로세스가 가끔 아무 말 없이 꺼진다(종료 코드 3221226505). 직접 시험(24.15.0): `node:http`만 쓴 프로그램에서도 났고, 연결을 받기만 하는 서버 프로세스는 6번 모두 남았다. `api-events.test.ts`는 108번 중 10번쯤 이렇게 끝났다. 확인 2026-12-26 | https://github.com/nodejs/node/issues/63620 | 짧은 HTTP 연결을 많이 열면 libuv의 Windows TCP 연결 코드가 스택을 넘겨 써 프로세스가 꺼진다. 24.15.0에서 나고 24.16.0에서 고쳤다. |
+| package.json `engines.node: >=24.16` (루트) | 줄을 지운다 | Windows에서 Node.js 24.15.0은 밖으로 TCP 연결을 많이 여는 프로세스가 가끔 아무 말 없이 꺼진다(종료 코드 3221226505). 직접 시험: 24.15.0에서는 `api-events.test.ts`가 108번 중 10번쯤 꺼졌고 26.15.1에서는 40번 중 0번이다. 비밀번호 해시의 `crypto.argon2`(24.7.0에 추가)도 포함한다. 이 PC는 LTS인 26.15.1을 쓰지만 26을 요구하지는 않는다. 없으면 낮은 버전에서 설치해도 알려 주지 않는다. 부작용: `engineStrict`를 켜지 않았으므로 낮은 버전에서는 설치를 막지 않고 경고만 한다. 확인 2026-12-26 | https://github.com/nodejs/node/issues/63620 , https://github.com/nodejs/node/pull/62561 , https://nodejs.org/docs/latest-v24.x/api/crypto.html#cryptoargon2algorithm-parameters-callback , https://pnpm.io/package_json | 짧은 TCP 연결을 많이 열면 24.0~24.15의 Windows에서 프로세스가 꺼지고 24.16.0에서는 나지 않는다. 고친 변경은 Windows 버전을 읽는 구조체를 초기화하며 v24.x에도 들어갔다. `engineStrict`가 꺼져 있으면 `engines.node`가 맞지 않을 때 경고만 한다 |
 | `packages/protocol`과 `apps/hub`의 package.json `exports: ./src/index.ts` | 줄을 지운다 | 빌드 없이 원본을 다른 패키지가 가져다 쓰게 함. 지우면 `@hub/protocol`, `@hub/hub`를 이름으로 가져올 수 없다. 부작용: `exports`에 없는 파일은 가져올 수 없고, TypeScript를 해석하는 도구(Vitest 등)가 필요하다 | https://nodejs.org/api/packages.html | `exports`는 패키지의 진입점을 정하며 `main`보다 우선한다 |
 | `apps/runner`의 package.json `devDependencies`의 `@hub/hub: workspace:*` | 줄을 지우고 `pnpm install` | Runner의 테스트가 실제 `RunnerClient`로 요청함(실행에는 쓰지 않음). 지우면 `server-start.test.ts`와 `server.test.ts`가 실패한다. 부작용: Hub가 Runner 패키지에 의존하면 순환이 되므로, Hub는 `main.ts`를 경로로 띄운다 | https://pnpm.io/workspaces | `workspace:`로 적으면 작업 공간의 패키지만 쓰고, 없으면 설치가 실패한다. 순환 의존성이 있으면 경고하고 스크립트의 실행 순서를 보장하지 않는다 |
-| Runner를 빌드 없이 `node apps/runner/src/main.ts`로 실행 | 빌드 단계를 만들고 결과 파일을 실행한다 | 원본과 실행 파일이 어긋나지 않음(자체 결정). 부작용: `enum`처럼 JavaScript를 만들어야 하는 문법을 쓸 수 없고, 실행할 때 타입을 검사하지 않는다 | https://nodejs.org/docs/latest-v24.x/api/typescript.html#type-stripping | Node.js는 지울 수 있는 타입 문법만 쓴 `.ts` 파일을 그대로 실행하며 타입은 검사하지 않는다. v24.12.0부터 안정 기능이다 |
+| Hub와 Runner를 빌드 없이 `node apps/hub/src/main.ts`, `node apps/runner/src/main.ts`로 실행 | 빌드 단계를 만들고 결과 파일을 실행한다 | 원본과 실행 파일이 어긋나지 않음(자체 결정). 부작용: `enum`처럼 JavaScript를 만들어야 하는 문법을 쓸 수 없고, 실행할 때 타입을 검사하지 않는다 | https://nodejs.org/docs/latest-v24.x/api/typescript.html#type-stripping | Node.js는 지울 수 있는 타입 문법만 쓴 `.ts` 파일을 그대로 실행하며 타입은 검사하지 않는다. v24.12.0부터 안정 기능이다 |
 | `pnpm-workspace.yaml`의 `packages: apps/*, packages/*` | 항목을 지우고 `pnpm install` | `phase0/`를 작업 공간 밖에 둠. 지우면 루트 패키지만 작업 공간에 들어가 `@hub/*`의 의존성이 설치되지 않는다. 부작용: 다른 위치의 패키지는 직접 추가해야 한다 | https://pnpm.io/pnpm-workspace_yaml | 이 파일이 작업 공간의 루트를 정하고 `packages`로 포함할 폴더를 고른다. 생략하면 루트 패키지만 포함한다 |
 | `pnpm-workspace.yaml`의 `allowBuilds: better-sqlite3: true` | 항목을 지우고 `pnpm install` | 빌드 스크립트 허용은 이것만 함. 13.2.0은 미리 빌드한 파일이 들어 있어 없어도 동작한다(직접 시험). 빌드가 필요한 버전에서 없으면 설치가 실패한다. 부작용: 허용한 패키지의 스크립트는 내 PC에서 실행된다 | https://pnpm.io/settings/build#allowbuilds , https://github.com/WiseLibs/better-sqlite3 | `allowBuilds`는 빌드 스크립트 실행을 허용하거나 막는 목록이고, `strictDepBuilds`(기본값 true)면 검토하지 않은 스크립트가 있을 때 설치가 실패한다. better-sqlite3는 주요 플랫폼용 빌드 파일을 제공한다 |
 | 루트 `scripts.typecheck: pnpm -r typecheck`, `packages/protocol`, `apps/hub`, `apps/runner`의 `scripts.typecheck: tsc --noEmit` | 줄을 지운다. 파일을 만들거나 바꾸지 않으므로 되돌릴 결과물은 없다 | 패키지마다 타입만 검사함. 지우면 타입 오류가 테스트에서 드러나지 않는다. 부작용: `typecheck` 스크립트가 없는 패키지는 검사하지 않고 넘어간다 | https://pnpm.io/cli/recursive , https://www.typescriptlang.org/tsconfig/noEmit.html | `-r`은 작업 공간의 각 패키지에서 명령을 실행한다. `noEmit`은 결과 파일을 만들지 않는다 |

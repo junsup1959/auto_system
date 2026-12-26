@@ -1,9 +1,9 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: 실시간 이벤트(`api/events.ts`)와 그 순서를 더했다. 앞서 API 경로(`api/works.ts`, `runs.ts`)와 그 규격(`api.ts`)을 더했고, HTTP 서버의 경계, 설정 파일, 로그인 모듈을 더했다.
+변경 요약: Hub 프로세스(`main.ts`, `hub.ts`, `loop.ts`)와 그 시작, 종료 순서를 더했다. 앞서 실시간 이벤트, API 경로와 그 규격, HTTP 서버의 경계, 설정 파일, 로그인 모듈을 더했다.
 
-실행할 수 있는 것은 Runner 프로세스와 사용자 만들기 명령뿐이고 Hub 쪽은 아직 라이브러리다(시험용 Hub 프로세스는 아래 "실제 프로세스로 하는 시험"). 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
+실행할 수 있는 것은 Hub 프로세스, Runner 프로세스, 사용자 만들기 명령이다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
 ## 모듈 연결
 
@@ -11,7 +11,7 @@
 
 ```mermaid
 flowchart TB
-  host["엔진과 서버를 띄우고 tick을 부르는 Hub 프로세스, 화면<br/>아직 없음"]:::missing
+  screen["화면<br/>아직 없음"]:::missing
 
   subgraph protocol["packages/protocol (@hub/protocol)"]
     definition["definition.ts<br/>work.yaml 검증, showSource, publishSource"]
@@ -21,7 +21,10 @@ flowchart TB
     apiSchema["api.ts<br/>HTTP API의 본문과 응답 규격"]
   end
 
-  subgraph hub["apps/hub (@hub/hub)"]
+  subgraph hub["apps/hub (@hub/hub): Hub 프로세스"]
+    hubMain["main.ts<br/>시작점, 신호, 종료 코드"]
+    assembly["hub.ts<br/>startHub: 묶기, lease 대기, 닫기"]
+    loop["loop.ts<br/>lease 갱신, tick, 정리"]
     works["works/works.ts, git.ts<br/>업무 저장, 상태, 영구 삭제<br/>settled, purgeExpired"]
     engine["engine/engine.ts<br/>startRun, tick, cancelRun, resolveStep, resumeRun"]
     prepare["engine/prepare.ts<br/>실행 폴더 준비"]
@@ -71,9 +74,10 @@ flowchart TB
   fakeRunner["FakeRunner<br/>테스트용"]
   fakeTransport["FakeTransport<br/>테스트용"]
 
-  host -.-> works
-  host -.-> api
-  host -.-> auth & config
+  screen -. "HTTP, WebSocket" .-> api
+  hubMain --> assembly & errors
+  assembly --> loop & api & engine & works & auth & config & store & client & db & errors
+  loop --> db
   api --> auth & db & errors & works & handler
   api --> routes & stream
   stream --> api & db & apiSchema
@@ -83,7 +87,6 @@ flowchart TB
   auth --> db & errors
   config --> wire & definition & store & errors
   config -- "읽기만" --> settings
-  host -.-> engine
   engine --> prepare & job & agent & approval & action
   engine --> works & graphs & handler & transition & db & definition
   job & agent & approval & action --> handler
@@ -135,8 +138,8 @@ flowchart TB
 ```
 
 - 상태와 이벤트는 모두 `writeTx`를 거쳐 SQLite에 쓴다. 엔진은 메모리에 진행 상태를 두지 않는다.
-- `JobRunner`, `SessionTransport`는 인터페이스다. `JobRunner`는 `RunnerClient`와 테스트의 가짜(`apps/hub/test/fakes.ts`)가 구현하고, `SessionTransport`를 구현한 것은 테스트의 가짜뿐이다. Runner 프로세스는 `node apps/runner/src/main.ts <데이터 폴더>`로 직접 띄운다. 이를 자동으로 띄우는 프로세스는 아직 없다.
-- 세션이 Hub를 부르는 길(`ack`, `completeStep`, `failStep`, `sessionChanged`)은 `Engine`의 함수로만 있고, 부르는 프로세스가 없다.
+- `JobRunner`, `SessionTransport`는 인터페이스다. `JobRunner`는 `RunnerClient`와 테스트의 가짜(`apps/hub/test/fakes.ts`)가 구현하고, `SessionTransport`를 구현한 것은 테스트의 가짜뿐이다. Runner 프로세스는 `node apps/runner/src/main.ts <데이터 폴더>`로 직접 띄운다. Hub는 `node apps/hub/src/main.ts <운영 폴더>`다. 둘을 자동으로 띄우는 프로세스는 아직 없다.
+- 세션이 Hub를 부르는 길(`ack`, `completeStep`, `failStep`, `sessionChanged`)은 `Engine`의 함수로만 있고, 아직 부르는 곳이 없다. bridge가 없는 동안 Hub는 모든 세션을 `offline`으로 본다.
 
 ## 업무 실행 순서
 
@@ -234,6 +237,50 @@ sequenceDiagram
   Note over web,ws: 로그아웃하면 4401로 끊음
 ```
 
+## Hub의 시작과 종료
+
+```mermaid
+sequenceDiagram
+  actor user as 사용자
+  participant main as main.ts
+  participant hub as startHub
+  participant db as SQLite
+  participant server as HTTP 서버
+  participant repeat as Loop
+  participant engine as Engine
+
+  user->>main: node main.ts 운영 폴더
+  main->>hub: startHub
+  hub->>hub: settings.yaml 읽기
+  hub->>db: 열기, 마이그레이션
+  loop 얻을 때까지 0.5초마다
+    hub->>db: acquireLease
+  end
+  hub->>server: 127.0.0.1에 열기
+  hub->>repeat: 시작
+  hub-->>main: port
+  main-->>user: Hub가 준비됐습니다
+  par 5초마다
+    repeat->>db: renewLease
+  and 1초마다, 요청이 상태를 바꾼 직후
+    repeat->>engine: tick
+  and 뜰 때와 1시간마다
+    repeat->>db: 끝난 로그인, 오래된 휴지통 정리
+  end
+  alt Ctrl+C
+    user->>main: SIGINT
+  else lease를 잃음
+    repeat->>main: onLost
+    Note over server: 받을 수 있는 요청에도 503
+  end
+  main->>hub: close (10초까지)
+  hub->>repeat: stop
+  hub->>server: 닫기
+  hub->>engine: stop
+  hub->>db: 하던 삭제와 커밋을 기다린 뒤 releaseLease, 닫기
+  Note over main: Ctrl+C면 0, lease를 잃었으면 1로 끝난다
+```
+
 ## 다시 시작한 뒤의 순서
 
 Hub가 꺼지면 새 Hub가 lease를 얻고 `tick`을 부른다. 따로 복구하는 단계는 없고, 저장된 상태에 따라 아래 가운데 하나로 이어진다.
@@ -329,7 +376,7 @@ sequenceDiagram
 
 ## 실제 프로세스로 하는 시험
 
-`apps/hub/test/e2e-runner.test.ts`는 Hub, Runner, 스크립트를 따로 띄운다. `hub-process.ts`는 이 시험만 쓰는 Hub 프로세스로, 진짜 엔진과 `RunnerClient`에 가짜 세션을 붙이고 100 ms마다 `tick`을 부른다. Hub는 Runner 패키지를 import하지 않으므로 시험은 `main.ts`를 경로로 띄운다.
+`apps/hub/test/e2e-server.test.ts`와 `e2e-server-start.test.ts`는 실제 `main.ts`와 Runner를 띄우고 HTTP와 WebSocket으로만 다룬다. 아래 그림은 `agent` 단계까지 가는 `e2e-runner.test.ts`다. `hub-process.ts`는 이 시험만 쓰는 Hub 프로세스로, `startHub`에 가짜 세션을 넣고 lease를 1초로 줄인 것이다. Hub는 Runner 패키지를 import하지 않으므로 시험은 Runner의 `main.ts`를 경로로 띄운다.
 
 ```mermaid
 flowchart LR

@@ -12,7 +12,7 @@ import type { Engine } from '../engine/engine.ts'
 import { UnsupportedStep } from '../engine/steps/handler.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
-import { answerSocket, checkRequest, clientIp, HEADERS, sessionCookie } from './boundary.ts'
+import { answerSocket, checkRequest, clientIp, HEADERS, sessionCookie, TAKEN_OVER } from './boundary.ts'
 import { attachEvents, CLOSE_MS } from './events.ts'
 import { BadRequest, parseBody, StoredDefinition } from './parse.ts'
 import { runRoutes } from './runs.ts'
@@ -40,6 +40,8 @@ export interface ServerDeps {
   /** 상태를 바꾼 뒤 부른다. 엔진이 바로 다음 일을 한다. */
   kick(): void
   ready(): Promise<Ready>
+  /** lease를 잃어 끝나는 중이면 true. 받을 수 있는 요청에도 503을 준다. */
+  lost?(): boolean
   /** 기록을 JSON 한 줄씩 받는다. 없으면 남기지 않는다. */
   log?: { write(line: string): void }
 }
@@ -80,7 +82,7 @@ function answerError(error: unknown, request: FastifyRequest, reply: FastifyRepl
   // 본문을 보내던 쪽이 끊었다. 받을 사람이 없고 Hub의 문제도 아니다.
   if (request.raw.destroyed && request.raw.complete === false) return reply.code(400).send({ error: '요청이 끊겼습니다' })
   request.log.error({ err: error }, '요청을 처리하지 못했습니다')
-  if (error instanceof LeaseLostError) return reply.code(503).send({ error: '다른 Hub가 일을 넘겨받았습니다. 잠시 뒤 다시 하세요' })
+  if (error instanceof LeaseLostError) return reply.code(503).send({ error: TAKEN_OVER })
   return reply.code(500).send({ error: `내부 오류입니다 (요청 번호 ${request.id})` })
 }
 
@@ -95,6 +97,10 @@ function errorText(error: unknown): string {
 function admit(request: FastifyRequest, reply: FastifyReply, deps: ServerDeps): boolean {
   reply.headers(HEADERS)
   const verdict = checkRequest(request.raw, deps)
+  if (verdict.ok && deps.lost?.()) {
+    reply.header('connection', 'close').code(503).send({ error: TAKEN_OVER })
+    return false
+  }
   if (verdict.ok) {
     request.session = verdict.session
     return true

@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 구현 순서 (18장)
 
-각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 0단계는 끝났다([결과](doc/phase0-results.md)). 지금 해야 할 단계는 **1단계**이며 [doc/plans/phase1-roadmap.md](doc/plans/phase1-roadmap.md)의 순서대로 한다. 1-1(엔진)과 1-2(Runner)를 마쳤고 다음은 1-3(Hub 서버)이다. 단계를 마치면 이 줄을 고친다.
+각 단계의 완료 기준을 통과한 뒤에만 다음으로 넘어간다. 0단계는 끝났다([결과](doc/phase0-results.md)). 지금 해야 할 단계는 **1단계**이며 [doc/plans/phase1-roadmap.md](doc/plans/phase1-roadmap.md)의 순서대로 한다. 1-1(엔진), 1-2(Runner), 1-3(Hub 서버)을 마쳤고 다음은 1-4(세션 연결)다. 단계를 마치면 이 줄을 고친다.
 
 0. 통신 검증 (버릴 코드). 시작 전에 Channels, hooks, 서브에이전트, CLI 공식 문서를 다시 확인하고 달라진 점을 알린다. 결과를 `doc/phase0-results.md`에 남기고 사용자 확인을 받는다. **(필수)** 항목이 하나라도 실패하면 멈추고 알린다.
 1. 엔진, 수동 실행. Supervisor, Runner, Caddy, lease, 추가 전용 마이그레이션도 이때 만든다.

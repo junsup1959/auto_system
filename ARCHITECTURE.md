@@ -448,6 +448,8 @@ limits:
   ackTimeoutSec: 120
 ```
 
+`maxOpenSessions`와 `maxSubagentsPerWork`는 세션 연결(1-4)을 만들 때 설정 키로 더한다. 그 전에는 적으면 모르는 키로 거절한다.
+
 순서는 사용자가 직접 실행한 것, 우선순위, 등록 순서로 정한다. 스크립트만 있는 단계는 세션 제한을 쓰지 않는다.
 
 ---
@@ -828,13 +830,13 @@ sequenceDiagram
 | `merge_requests` | id, project_id, run_id, collab_id, branch, head_sha, approved_sha, reviewer_work_id, state, merged_sha |
 | `merge_records` | number(고유), project_id, merge_id, title, purpose, summary, files, base_sha, approved_sha, merged_sha, policy, reviewer, approver, approved_at, test_command, test_result, log_path, log_sha256, state, reverts |
 | `merge_reviews` | id, merge_id, sha, reviewer, verdict, findings, created_at |
-| `works` | id, project_id, type, lifetime, name, status(`draft`/`active`/`paused`/`archived`/`trashed`), trashed_at, trashed_from, purged_at, restart_required, automation_level, priority, data_policy, current_version |
+| `works` | id, project_id, type, lifetime, name, status(`draft`/`active`/`paused`/`archived`/`trashed`), trashed_at, trashed_from, purged_at, files_removed_at(남은 파일까지 지운 시각), restart_required, automation_level, priority, data_policy, current_version |
 | `work_versions` | work_id, version, definition, files_hash, approved_at |
 | `work_tokens` | work_id, kind(`bridge`/`hook`), token_hash, issued_at, revoked_at |
 | `sessions` | work_id, session_id, status, model, context_used, last_seen_at |
 | `triggers` | id, work_id, kind, config, enabled, next_run_at |
 | `trigger_events` | id, trigger_id, dedupe_key, run_id |
-| `runs` | id, work_id, version, trigger_kind, request, status, created_at, started_at, ended_at |
+| `runs` | id, work_id, version, trigger_kind, request, status, created_at, started_at, ended_at, request_id(고유. 같은 시작 요청을 다시 보내도 실행은 하나) |
 | `steps` | id, run_id, step_key, kind, status, attempt, result, feedback, started_at, ended_at |
 | `jobs` | id, step_id, command, state, exit_code, log_path, started_at, ended_at (Runner가 실행한 프로세스) |
 | `artifacts` | id, run_id, step_id, kind, path, sha256, version |
@@ -850,7 +852,7 @@ sequenceDiagram
 | `discord_links` | work_id, mode(`shared`/`dedicated`), bot_id, thread_id, detail_level |
 | `notifications` | id, event_seq, kind, discord_message_id, state, attempts |
 | `events` | seq(자동 증가), type, work_id, run_id, payload, created_at |
-| `users` | id, name, password_hash, created_at (로그인) |
+| `users` | id, name, password_hash, created_at, totp_secret, totp_last_step(마지막으로 쓴 코드의 시각 칸. 같은 코드를 다시 받지 않는다) (로그인) |
 | `auth_sessions` | id, user_id, secret_hash, created_at, expires_at, revoked_at (로그인) |
 
 `events`는 추가만 한다. 화면 갱신과 감사 기록의 기준이다.
@@ -861,15 +863,17 @@ sequenceDiagram
 
 | 메서드 | 경로 | 용도 |
 |---|---|---|
-| POST | `/api/auth/login`, `/api/auth/logout` | 로그인, 로그아웃 |
-| GET | `/api/snapshot` | 첫 화면 상태와 마지막 `seq` |
-| GET, POST | `/api/projects` | 프로젝트 조회, 등록 |
+| POST | `/api/auth/login`, `/api/auth/logout` | 로그인, 이 기기만 로그아웃 |
+| GET | `/api/me` | 로그인한 사용자와 로그인 기한 |
+| GET | `/api/snapshot` | 첫 화면 상태(`projects`, `works`, `runs`, `approvals`)와 마지막 `seq`. 실행과 승인은 각각 500개까지이고 더 있으면 `moreRuns`, `moreApprovals`로 알린다 |
+| GET, POST | `/api/projects` | 프로젝트 조회, 등록. 업무는 등록된 프로젝트에만 만들 수 있다 |
 | GET, POST | `/api/works` | 업무 조회, 등록 |
 | PUT | `/api/works/:id/definition` | 정의 수정. 기준 버전을 함께 보내 충돌 감지 |
 | POST | `/api/works/:id/validate` | 정의 검증과 모의 실행 |
 | POST | `/api/works/:id/runs` | 수동 실행. 이번 실행에만 쓰는 지시(`request`)를 함께 보낼 수 있음 |
 | PATCH | `/api/works/:id` | 이름, 우선순위, 일정 수정 |
 | POST | `/api/works/:id/duplicate` | 복제 |
+| POST | `/api/works/:id/activate` | 검증한 뒤 활성화(draft → active) |
 | POST | `/api/works/:id/pause`, `/resume`, `/archive`, `/restore` | 정지, 재개, 보관, 복원 |
 | GET | `/api/works/:id/delete-impact` | 삭제 전 영향 확인 |
 | DELETE | `/api/works/:id` | 휴지통으로 이동. `?permanent=true`는 휴지통에 있을 때만 가능 |
@@ -1142,7 +1146,7 @@ C:/hub/
 ├─ releases/<version>/    # 만든 뒤 수정하지 않음. 최근 5개 보관 [기본값]
 ├─ data/                  # DB, 산출물 사본, 로그. 버전과 분리
 ├─ works/                 # 업무 정의. 소스 저장소와 별개의 Git 저장소 (8.1)
-├─ config/                # settings.yaml 등 운영 설정. 버전과 분리
+├─ config/                # settings.yaml(hub.port, web.origins, workspaceRoot, limits) 등 운영 설정. 버전과 분리
 ├─ caddy/                 # Caddy 설정과 내부 인증서 저장소(루트 키 포함)
 ├─ .run/                  # 세션별 생성 설정과 업무 토큰
 └─ state.json             # Supervisor의 현재 버전과 이전 버전
