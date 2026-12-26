@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout } from 'node:timers/promises'
-import { type JobRunner, parseDefinition, type SessionTransport, type WorkDefinition } from '@hub/protocol'
+import { type JobRunner, MAX_REQUEST, parseDefinition, type SessionTransport, type WorkDefinition } from '@hub/protocol'
 import { type DecideResult, type Decision, decideApproval } from '../approvals/approvals.ts'
 import type { ArtifactStore } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
@@ -9,7 +9,7 @@ import { settleLeftover } from '../effects/publish.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
 import { readySteps, type StepRow } from './graph.ts'
-import { ackMessage, deliverQueued, resendMessage, storeReply } from './messages.ts'
+import { ackMessage, closeInstruction, deliverQueued, resendMessage, storeReply } from './messages.ts'
 import { isPrepared, prepareRun, runDir } from './prepare.ts'
 import { deliveredInstruction, queueCancel, queueMessage } from './queue.ts'
 import {
@@ -167,8 +167,59 @@ export class Engine {
     return made?.id
   }
 
+  /**
+   * 보내기 전에 실행이 성공한 사용자의 메모를 다음 실행의 request로 넘긴다. 받았다고 답한 지시라 버리지 않는다.
+   * 합쳐서 MAX_REQUEST를 넘으면 자르지 않고 메모 단위로 실행을 나눈다. 넘길 수 없으면 전하지 못했다고 남긴다.
+   * 실행을 끝내는 트랜잭션에서, 끝내기 전에 부른다.
+   */
+  private carryNotes(run: RunRow): void {
+    const { ctx } = this.deps
+    const notes = ctx.db
+      .prepare(`SELECT id, body FROM messages WHERE run_id = ? AND kind = 'note' AND state = 'queued' AND request_id IS NOT NULL ORDER BY rowid`)
+      .all(run.id) as { id: string; body: string }[]
+    if (notes.length === 0) return
+    const { version, def, problem } = this.nextFor(run.work_id)
+    if (def === undefined) {
+      const reason = `실행이 끝났습니다. 세션에 전하지 못했습니다: ${problem}`
+      for (const { id } of notes) transition(ctx, 'message', id, 'cancelled', { reason })
+      return
+    }
+    const groups: { ids: string[]; request: string }[] = []
+    for (const { id, body } of notes) {
+      const last = groups.at(-1)
+      const joined = last && `${last.request}\n\n${body}`
+      // API와 같이 코드 포인트로 센다.
+      if (last && joined !== undefined && [...joined].length <= MAX_REQUEST) {
+        last.ids.push(id)
+        last.request = joined
+      } else groups.push({ ids: [id], request: body })
+    }
+    const link = ctx.db.prepare('UPDATE messages SET next_run_id = ? WHERE id = ?')
+    for (const { ids, request } of groups) {
+      // 같은 키로 다시 오면 메모의 답을 준다. 실행에는 키를 적지 않는다.
+      const next = this.insertRun(run.work_id, version, def, { request, requestId: null })
+      for (const id of ids) {
+        link.run(next, id)
+        transition(ctx, 'message', id, 'cancelled', { reason: '보내기 전에 실행이 끝나 다음 실행의 요청으로 넘겼습니다', data: { nextRunId: next } })
+      }
+    }
+  }
+
+  /** 지시를 받을 새 실행의 정의. 만들 수 없으면 이유 */
+  private nextFor(workId: string): { version: number; def?: WorkDefinition; problem?: string } {
+    const { status, version } = this.work(workId)
+    if (status !== 'active') return { version, problem: '활성 업무가 아닙니다' }
+    try {
+      const def = this.definition(workId, version)
+      return def.steps.some((step) => step.kind === 'agent') ? { version, def } : { version, problem: '세션이 하는 단계가 없는 업무입니다' }
+    } catch (error) {
+      if (!(error instanceof InvalidDefinition)) throw error
+      return { version, problem: '업무 정의를 읽을 수 없습니다' }
+    }
+  }
+
   /** writeTx 안에서만 부른다. */
-  private insertRun(workId: string, version: number, def: WorkDefinition, a: { request: string | null; requestId: string }): string {
+  private insertRun(workId: string, version: number, def: WorkDefinition, a: { request: string | null; requestId: string | null }): string {
     const { ctx } = this.deps
     const runId = randomUUID()
     ctx.db
@@ -248,7 +299,10 @@ export class Engine {
       const resolved = HANDLERS[kind]?.resolve?.(this.deps, { run, row }, task, outcome) ?? {}
       refuse('problem' in resolved ? resolved.problem : task && outcome === 'succeeded' ? storeOutput(this.deps, task) : undefined)
       // 위에서 Runner도 모른다고 답했다. 도는 중이라고 남겨 두지 않는다.
-      if (outcome === 'succeeded') closeUnknownJob(ctx, run, stepId)
+      if (outcome === 'succeeded') {
+        closeUnknownJob(ctx, run, stepId)
+        closeInstruction(ctx, stepId, why)
+      }
       const record = 'record' in resolved ? resolved.record : undefined
       const result = JSON.stringify({ confirmedBy: 'user', outcome, ...record })
       ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(result, stepId)
@@ -564,7 +618,10 @@ export class Engine {
       }
       if (syncSession(this.deps, run)) continue
       if (rows.every((r) => r.status === 'succeeded')) {
-        writeTx(ctx, () => transition(ctx, 'run', runId, 'succeeded'))
+        writeTx(ctx, () => {
+          this.carryNotes(run)
+          transition(ctx, 'run', runId, 'succeeded')
+        })
         return
       }
 

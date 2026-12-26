@@ -181,6 +181,8 @@ CREATE TABLE messages (
   request_id   TEXT UNIQUE,
   -- 세션의 답(reply)이 답한 메시지
   reply_to     TEXT REFERENCES messages (id),
+  -- 보내기 전에 실행이 성공으로 끝난 메모를 request로 넘겨받은 실행
+  next_run_id  TEXT REFERENCES runs (id),
   created_at   INTEGER NOT NULL
 );
 

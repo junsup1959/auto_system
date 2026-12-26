@@ -267,6 +267,20 @@ describe('받기', () => {
     expect(errors.join()).toContain('X-Hub-Window')
   })
 
+  test('번호가 없는 요청은 숫자를 세되 partial로 두고 이벤트는 한 번만 남긴다', async () => {
+    working()
+    await send(request(0))
+    expect(await usage()).toMatchObject({ main: one, partial: false })
+    for (const seq of [undefined, 'x' as never]) {
+      unmark()
+      await send(request(seq))
+      expect((await usage())!.partial).toBe(true)
+    }
+    expect((await usage())!.main.input).toBe(6)
+    expect(h.events('sessions.usage_unchecked')).toEqual([{ reason: 'sequence' }])
+    expect(errors.join()).toContain('event.sequence')
+  })
+
   test('읽을 수 없는 본문은 다시 보내지 않을 답을 주고 빠진 것이 있다고 남긴다', async () => {
     working()
     await send(request(0))

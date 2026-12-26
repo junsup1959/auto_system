@@ -189,8 +189,12 @@ export function runRoutes(app: FastifyInstance, deps: ServerDeps): void {
         )
         .all(id) as (ApprovalRow & Pick<RunDetail['approvals'][number], 'reason' | 'decidedBy' | 'decidedAt'>)[]
       const messages = db
-        .prepare('SELECT id, step_id AS stepId, kind, direction, state, sent_at AS sentAt, body FROM messages WHERE run_id = ? ORDER BY rowid')
-        .all(id) as RunDetail['messages']
+        .prepare(
+          `SELECT id, step_id AS stepId, kind, direction, state, sent_at AS sentAt, body, next_run_id AS nextRunId,
+             kind = 'note' AND state = 'cancelled' AND sent_at IS NULL AND next_run_id IS NULL AS undelivered
+           FROM messages WHERE run_id = ? ORDER BY rowid`,
+        )
+        .all(id) as (Omit<RunDetail['messages'][number], 'undelivered'> & { undelivered: number })[]
       const events = db
         .prepare('SELECT seq, type, payload, created_at AS createdAt FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT ?')
         .all(id, MAX_EVENTS + 1) as (RunDetail['events'][number] & { payload: string | null })[]
@@ -207,7 +211,7 @@ export function runRoutes(app: FastifyInstance, deps: ServerDeps): void {
             question: a.kind === 'decision' && payload ? { question: payload.question, options: payload.options } : null,
           }
         }),
-        messages,
+        messages: messages.map((m) => ({ ...m, undelivered: m.undelivered === 1 })),
         usage: runUsage(db, id),
         events: events.slice(0, MAX_EVENTS).reverse().map((e) => ({ ...e, payload: json(e.payload as string | null) })),
         moreEvents: events.length > MAX_EVENTS,

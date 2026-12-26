@@ -181,6 +181,10 @@ export const runDetailSchema = z.object({
       id: z.string(), stepId: z.string().nullable(), kind: z.string(), direction: z.string(), state: z.string(), sentAt: z.number().nullable(),
       /** 세션의 답(reply)은 믿지 않고 글자로만 보여 준다. */
       body: z.string(),
+      /** 보내기 전에 실행이 끝난 메모를 요청으로 넘겨받은 실행 */
+      nextRunId: z.string().nullable(),
+      /** 세션에도 다음 실행에도 전하지 못한 메모. 이유는 message.status 이벤트에 있다. */
+      undelivered: z.boolean(),
     }),
   ),
   /** 토큰 수. 받은 기록이 없으면 null이고 0이 아니라 "알 수 없음"이다. partial이면 빠진 것이 있을 수 있다. */

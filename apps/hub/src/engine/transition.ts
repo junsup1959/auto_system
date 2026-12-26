@@ -131,7 +131,7 @@ export function isKnownStatus(kind: Kind, status: string): boolean {
 /**
  * 상태를 바꾸는 유일한 통로. writeTx 안에서만 부른다. 실행이 바뀌면 딸린 것도 함께 바꾼다.
  * - 실패나 취소로 끝나면 끝나지 않은 단계와 메시지를 취소한다. 취소면 일하던 세션에 알릴 메시지를 넣는다.
- * - 성공으로 끝나면 보내지 않은 메모, 답, 묻기를 취소한다.
+ * - 성공으로 끝나면 보내지 않은 메모, 답, 묻기를 취소한다. 사용자의 메모는 engine.ts가 그 전에 다음 실행으로 넘긴다.
  * - 실패, 취소, needs_check가 되면 기다리던 승인을 무효로 한다. 도구 승인은 두고, 업무를 보관하거나 버릴 때 무효로 한다.
  */
 export function transition(
@@ -201,10 +201,14 @@ export function transition(
         transition(ctx, 'step', step.id, 'cancelled', { reason })
       }
       const open = db
-        .prepare(`SELECT id FROM messages WHERE run_id = ? AND kind <> 'cancel' AND state IN ('queued', 'sent', 'unconfirmed', 'acked') ORDER BY rowid`)
-        .pluck()
-        .all(id) as string[]
-      for (const message of open) transition(ctx, 'message', message, 'cancelled', { reason: ended })
+        .prepare(
+          `SELECT id, kind = 'note' AND state = 'queued' AS unsentNote FROM messages
+           WHERE run_id = ? AND kind <> 'cancel' AND state IN ('queued', 'sent', 'unconfirmed', 'acked') ORDER BY rowid`,
+        )
+        .all(id) as { id: string; unsentNote: number }[]
+      for (const { id: message, unsentNote } of open) {
+        transition(ctx, 'message', message, 'cancelled', { reason: unsentNote ? `${ended}. 세션에 전하지 못했습니다` : ended })
+      }
       // 끝나지 않았던 단계의 일을 세션이 아직 하고 있을 수 있다.
       const instructed = steps.find((step) => deliveredInstruction(ctx, step.id))
       if (to === 'cancelled' && instructed) queueCancel(ctx, { workId: row.work_id, runId: id, stepId: instructed.id })

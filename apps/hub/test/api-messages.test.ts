@@ -106,6 +106,170 @@ describe('지시', () => {
     expect([count('messages'), count('runs')]).toEqual([0, 2])
   })
 
+  describe('나가지 못한 메모', () => {
+    const NEXT = `${DRAFT}\n  - { id: check, kind: script, needs: [draft], run: a.py }`
+    const runs = () => h().db.prepare('SELECT id, request, status, trigger_kind FROM runs ORDER BY rowid').all() as { id: string; request: string | null; status: string }[]
+    const noted = async (text: string, key: string) => shaped(notedSchema, await tell(text, key), 202).messageId
+    const notes = async (runId: string) => shaped(runDetailSchema, await api.get(`/api/runs/${runId}`)).messages.filter((m) => m.kind === 'note')
+    const h = () => api.h
+    /** agent 단계의 지시를 보낸 실행 */
+    async function begun(): Promise<string> {
+      h().register(yaml(NEXT))
+      const runId = await api.run('w', 'run')
+      h().follow(runId)
+      await h().tick()
+      return runId
+    }
+    /** agent 단계를 마치고 스크립트가 도는 실행 */
+    async function scripting(): Promise<string> {
+      const runId = await begun()
+      report()
+      await h().tick()
+      expect(h().step('check')).toBe('running')
+      return runId
+    }
+    function report(): void {
+      const { id: stepId, run_id: runId } = h().stepRow('draft')
+      writeFileSync(join(h().runDir('w'), 'out', 'r.md'), 'r')
+      expect(h().engine.completeStep('w', { runId, stepId, outputs: [], summary: '' })).toEqual({ ok: true })
+    }
+
+    test('세션이 끊긴 동안 온 메모는 실행이 성공하면 순서대로 다음 실행 하나의 request가 된다', async () => {
+      const first = await scripting()
+      await noted('이미 보낸 것', 'k0')
+      await h().tick()
+      h().transport.offline('w')
+      const ids = [await noted('하나', 'k1'), await noted('둘', 'k2')]
+      h().runner.finish(0)
+      await h().tick()
+      const [done, next, ...more] = runs()
+      expect(more).toEqual([])
+      expect(done).toMatchObject({ id: first, status: 'succeeded' })
+      expect(next).toMatchObject({ request: '하나\n\n둘', trigger_kind: 'manual' })
+      expect(await notes(first)).toMatchObject([
+        { state: 'sent', nextRunId: null, undelivered: false },
+        ...ids.map((id) => ({ id, state: 'cancelled', nextRunId: next!.id, undelivered: false })),
+      ])
+      // 같은 키에는 처음의 답을 준다.
+      expect(await noted('하나', 'k1')).toBe(ids[0])
+      refused(await tell('셋', 'k1'), 409)
+      h().transport.online('w')
+      await h().tick()
+      expect(h().transport.sent.at(-1)!.msg).toMatchObject({ kind: 'instruction', runId: next!.id, body: expect.stringContaining('하나\n\n둘') })
+      // 넘긴 실행이 끝나도 다시 만들지 않는다.
+      h().follow(next!.id)
+      report()
+      await h().tick()
+      h().runner.finish(0)
+      await h().tick()
+      expect(runs().map((r) => r.status)).toEqual(['succeeded', 'succeeded'])
+      // 지울 수 없는 이벤트에는 글이 없다.
+      expect(JSON.stringify(h().db.prepare('SELECT payload FROM events').all())).not.toContain('하나')
+    })
+
+    test('마지막 단계를 기다리는 사이에 온 메모도 다음 실행이 된다', async () => {
+      const first = await scripting()
+      h().runner.finish(0)
+      let id = ''
+      h().runner.beforeReply = () => {
+        h().runner.beforeReply = undefined
+        id = (h().engine.instruct('w', { text: '끝나기 직전', requestId: 'k' }) as { messageId: string }).messageId
+      }
+      await h().tick()
+      expect(runs().map((r) => r.request)).toEqual([null, '끝나기 직전'])
+      expect(await notes(first)).toMatchObject([{ id, nextRunId: runs()[1]!.id }])
+    })
+
+    test('합쳐서 한도를 넘으면 자르지 않고 메모 단위로 실행을 나눈다', async () => {
+      const first = await scripting()
+      h().transport.offline('w')
+      // 이모지도 한 글자로 센다. 앞의 둘은 사이의 빈 줄까지 꼭 10,000자다.
+      const texts = ['가'.repeat(4_998), '😀'.repeat(5_000), '나', '다'.repeat(10_000)]
+      for (const [i, text] of texts.entries()) await noted(text, `k${i}`)
+      h().runner.finish(0)
+      await h().tick()
+      const [, a, b, c, ...more] = runs()
+      expect(more).toEqual([])
+      expect([a!.request, b!.request, c!.request]).toEqual([`${texts[0]}\n\n${texts[1]}`, texts[2], texts[3]])
+      expect((await notes(first)).map((m) => m.nextRunId)).toEqual([a!.id, a!.id, b!.id, c!.id])
+    })
+
+    /** 지금 버전을 새 정의로 바꾼다. */
+    function revise(definition: string): void {
+      h().db.prepare("INSERT INTO work_versions (work_id, version, definition, files_hash) VALUES ('w', 99, ?, 'x')").run(definition)
+      h().db.exec("UPDATE works SET current_version = 99 WHERE id = 'w'")
+    }
+    test.each<[string, () => void]>([
+      ['멈춘 업무', () => h().works.setStatus('w', 'paused')],
+      ['지금 버전에 세션이 하는 단계가 없는 업무', () => revise(yaml(SCRIPT))],
+      ['지금 버전의 정의를 읽을 수 없는 업무', () => revise('x: 1')],
+    ])('%s면 실행을 만들지 않고 전하지 못했다고 남긴다', async (_, change) => {
+      const first = await scripting()
+      h().transport.offline('w')
+      const id = await noted('메모', 'k')
+      change()
+      h().runner.finish(0)
+      await h().tick()
+      expect(runs().map((r) => r.status)).toEqual(['succeeded'])
+      expect(await notes(first)).toMatchObject([{ id, state: 'cancelled', nextRunId: null, undelivered: true, body: '메모' }])
+      expect(h().events('message.status').at(-1)).toMatchObject({ id, to: 'cancelled', reason: expect.stringContaining('전하지 못했습니다') })
+      expect(await noted('메모', 'k')).toBe(id)
+    })
+
+    test.each(['취소', '실패'])('실행이 %s로 끝나면 실행을 만들지 않고 전하지 못했다고 남긴다', async (how) => {
+      const first = await scripting()
+      await noted('보낸 것', 'k0')
+      await h().tick()
+      h().transport.offline('w')
+      const id = await noted('메모', 'k')
+      if (how === '취소') await h().engine.cancelRun(first, '그만')
+      else h().runner.finish(1)
+      await h().tick()
+      expect(runs().map((r) => r.status)).toEqual([how === '취소' ? 'cancelled' : 'failed'])
+      expect((await notes(first)).map((m) => [m.state, m.undelivered])).toEqual([['cancelled', false], ['cancelled', true]])
+      const told = h().events('message.status').find((e) => (e as { id: string; to: string }).id === id && (e as { to: string }).to === 'cancelled')
+      expect(told).toMatchObject({ reason: expect.stringContaining('전하지 못했습니다') })
+    })
+
+    test.each(['acked', 'sent', 'queued'])('사용자가 단계를 성공으로 확정하면 지시(%s)도 끝나 새 세션이 메모를 받는다', async (state) => {
+      await begun()
+      if (state !== 'sent') h().engine.ack('w', h().transport.sent[0]!.msg.messageId)
+      h().engine.turnFailed('w', 'server_error')
+      expect(h().run()).toBe('needs_check')
+      if (state === 'queued') {
+        // 이어서 진행을 보내기 전에 다시 확인으로 넘어갔다.
+        h().engine.resumeRun(h().stepRow('draft').run_id)
+        h().db.exec("UPDATE steps SET status = 'needs_check' WHERE step_key = 'draft'; UPDATE runs SET status = 'needs_check'")
+      }
+      writeFileSync(join(h().runDir('w'), 'out', 'r.md'), 'r')
+      await h().engine.resolveStep(h().stepRow('draft').id, 'succeeded')
+      const last = h().db.prepare("SELECT state FROM messages WHERE kind IN ('instruction', 'continue') ORDER BY rowid DESC").pluck().get()
+      expect(last).toBe(state === 'acked' ? 'done' : 'cancelled')
+      h().transport.keys.set('w', 'i2:s2')
+      await h().tick()
+      await noted('메모', 'k')
+      await h().tick()
+      expect(h().run()).toBe('running')
+      expect(sent()).toEqual(['instruction', 'note'])
+    })
+
+    test('확인되지 않은 지시를 앞 세션에 보냈으면 메모를 새 세션에 먼저 보내지 않는다', async () => {
+      await begun()
+      h().transport.keys.set('w', 'i2:s2')
+      await noted('메모', 'k')
+      await h().tick()
+      expect(sent()).toEqual(['instruction'])
+      h().clock.advance(200_000)
+      await h().tick()
+      const { id, state } = h().db.prepare("SELECT id, state FROM messages WHERE kind = 'instruction'").get() as { id: string; state: string }
+      expect([state, sent()]).toEqual(['unconfirmed', ['instruction']])
+      // 사용자가 새 세션에 다시 보내면 메모가 뒤따른다.
+      h().engine.resend(id)
+      await h().tick()
+      expect(sent()).toEqual(['instruction', 'instruction', 'note'])
+    })
+  })
+
   test('키와 글의 형식을 본다', async () => {
     api.h.register(yaml(DRAFT))
     refused(await api.post('/api/works/w/messages', { text: 'x' }), 400)

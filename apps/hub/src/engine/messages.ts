@@ -34,8 +34,13 @@ export function currentInstruction({ db }: Ctx, stepId: string): MessageRow | un
 
 /** 지시를 받은 세션이 아닌 다른 세션이 열려 있다. 새 세션은 앞의 내용을 모를 수 있다. */
 export function reopened({ transport }: Deps, message: MessageRow): boolean {
+  return message.state === 'acked' && toOther(transport, message)
+}
+
+/** 지금 열린 세션이 아닌 세션에 보낸 메시지인가 */
+function toOther(transport: Deps['transport'], message: MessageRow): boolean {
   const key = transport.sessionKey(message.work_id)
-  return message.state === 'acked' && key !== undefined && key !== message.session_key
+  return key !== undefined && key !== message.session_key
 }
 
 /** 지시나 이어서 진행이 먼저 가야 하는 메시지인가. 세션이 지시보다 답이나 메모를 먼저 받으면 무슨 일인지 모른다. */
@@ -46,7 +51,9 @@ function mustFollow(deps: Deps, { kind, run_id: runId, step_id: stepId }: Messag
     const last = deps.ctx.db
       .prepare(`SELECT * FROM messages WHERE run_id = ? AND ${INSTRUCTION_SQL} ORDER BY rowid DESC LIMIT 1`)
       .get(runId) as MessageRow | undefined
-    return last === undefined || last.state === 'queued' || reopened(deps, last)
+    if (last === undefined || last.state === 'queued') return true
+    // 확인되지 않은 지시는 자동으로 다시 보내지 않으므로, 사용자가 다시 보내거나 앞 세션의 ack가 올 때까지 메모도 기다린다.
+    return ['sent', 'unconfirmed', 'acked'].includes(last.state) && toOther(deps.transport, last)
   }
   if (stepId === null) return false
   const current = currentInstruction(deps.ctx, stepId)
@@ -145,6 +152,13 @@ export function markSent({ ctx, transport }: Deps, { id, work_id: workId }: Pick
 export function markAcked({ ctx, transport }: Deps, { id, work_id: workId }: Pick<MessageRow, 'id' | 'work_id'>): void {
   transition(ctx, 'message', id, 'acked')
   ctx.db.prepare('UPDATE messages SET session_key = COALESCE(session_key, ?) WHERE id = ?').run(transport.sessionKey(workId) ?? null, id)
+}
+
+/** 세션의 보고 없이 끝낸 단계의 지시를 끝낸다. 남겨 두면 그 뒤의 메모가 오지 않을 이어서 진행을 기다린다. writeTx 안에서만 부른다. */
+export function closeInstruction(ctx: Ctx, stepId: string, why: { reason: string }): void {
+  const current = currentInstruction(ctx, stepId)
+  if (current?.state === 'acked') transition(ctx, 'message', current.id, 'done', why)
+  else if (current && ['queued', 'sent', 'unconfirmed'].includes(current.state)) transition(ctx, 'message', current.id, 'cancelled', why)
 }
 
 export function ackMessage(deps: Deps, workId: string, messageId: string): ToolResult {

@@ -49,7 +49,7 @@ export class Usage {
   store(workId: string, body: unknown, windowId?: string): number {
     const now = this.ctx.clock.now()
     const window = knownWindow(windowId)
-    const { calls, numbered, holes, rejected, span } = read(body, now)
+    const { calls, numbered, holes, rejected, unnumbered, span } = read(body, now)
     // 어느 창인지 모르면 빠진 번호를 찾을 수 없다. 숫자는 저장하고 모두 받았다고는 하지 않는다.
     if (window === undefined && span) holes.push(span)
     if (calls.length + numbered.length + holes.length === 0) return 0
@@ -59,6 +59,7 @@ export class Usage {
       if (mine) for (const hole of holes) this.markPartial(workId, hole)
     })
     if (window === undefined && span) this.tell(workId, 'window', '사용량에 X-Hub-Window 헤더가 없어 빠진 것이 있는지 알 수 없습니다')
+    if (unnumbered) this.tell(workId, 'sequence', '사용량에 event.sequence가 없어 빠진 것이 있는지 알 수 없습니다')
     if (rejected > 0) this.tell(workId, 'unreadable', '사용량의 기록 일부를 읽을 수 없습니다')
     return rejected
   }
@@ -136,7 +137,7 @@ export class Usage {
   }
 
   /** 묶음마다 되풀이되므로 이벤트는 업무와 이유마다 한 번만 남긴다. */
-  private tell(workId: string, reason: 'window' | 'unreadable', what: string): void {
+  private tell(workId: string, reason: 'window' | 'sequence' | 'unreadable', what: string): void {
     this.log(`${what}: ${workId}`)
     const key = `${workId} ${reason}`
     if (this.told.has(key)) return
@@ -171,11 +172,12 @@ function groupOf(source: string): 'main' | 'subagents' | 'other' {
 
 // OTLP 읽기. 기록 하나가 틀려도 나머지는 읽는다.
 
-function read(body: unknown, now: number): { calls: Call[]; numbered: Numbered[]; holes: Hole[]; rejected: number; span: Hole | undefined } {
+function read(body: unknown, now: number): { calls: Call[]; numbered: Numbered[]; holes: Hole[]; rejected: number; unnumbered: boolean; span: Hole | undefined } {
   const calls: Call[] = []
   const numbered: Numbered[] = []
   const holes: Hole[] = []
   let rejected = 0
+  let unnumbered = false
   let span: Hole | undefined
   const reject = (hole: Hole) => {
     rejected++
@@ -206,8 +208,14 @@ function read(body: unknown, now: number): { calls: Call[]; numbered: Numbered[]
         const name = get('event.name') ?? scalar(record.body)
         if (name === 'api_request' || name === 'claude_code.api_request') {
           const call = toCall(get, found, seq, now)
-          if (call) calls.push(call)
-          else reject([at, at])
+          if (!call) reject([at, at])
+          else {
+            calls.push(call)
+            if (seq === undefined) {
+              unnumbered = true
+              holes.push([at, at])
+            }
+          }
         } else if (name === undefined && seq === undefined) {
           // 무엇인지 알 수 없다.
           reject([at, at])
@@ -215,7 +223,7 @@ function read(body: unknown, now: number): { calls: Call[]; numbered: Numbered[]
       }
     }
   }
-  return { calls, numbered, holes, rejected, span }
+  return { calls, numbered, holes, rejected, unnumbered, span }
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
