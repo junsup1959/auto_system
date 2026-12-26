@@ -1,13 +1,14 @@
 // 업무 토큰(9.2, 9.4). 원문은 .run/<업무 id>/의 파일에만, DB에는 해시만 둔다.
 // 파일과 DB를 한 번에 바꿀 수 없으므로, 어긋나면 통하지 않는 쪽이 되고 다음 ensure가 맞춘다.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { hasAgentStep } from '@hub/protocol'
 import { assertNotLink, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { Refused } from '../errors.ts'
+import { renameWaiting } from '../rename.ts'
 
 /** bridge는 /session, hook은 /hooks만 연다. */
 export type TokenKind = 'bridge' | 'hook'
@@ -228,7 +229,7 @@ export class WorkTokens {
         // 남아 있던 것이 링크여도 따라가서 쓰지 않는다.
         rmSync(temp, { force: true })
         writeFileSync(temp, token, { flag: 'wx', mode: 0o600 })
-        renameSync(temp, file)
+        renameWaiting(temp, file)
       } catch (error) {
         try {
           rmSync(temp, { force: true })

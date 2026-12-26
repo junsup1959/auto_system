@@ -232,6 +232,19 @@ describe('어긋난 것 맞추기', () => {
 })
 
 describe('파일을 저장하지 못함', () => {
+  test('버전 폴더나 토큰 파일이 잠깐 잠겨 있어도 저장과 활성화가 된다', () => {
+    const tried = new Map<string, number>()
+    disk.renaming = (to) => {
+      const n = (tried.get(to) ?? 0) + 1
+      tried.set(to, n)
+      if (n === 1) throw Object.assign(new Error('잠김'), { code: 'EPERM', syscall: 'rename' })
+    }
+    active()
+    expect([statusOf(), owners()]).toEqual(['active', [id, id]])
+    // 버전 폴더와 토큰 파일 2개
+    expect([...tried.values()]).toEqual([2, 2, 2])
+  })
+
   test.each(['bridge.token', 'hook.token'])('활성화: %s을 못 쓰면 켜지 않고 이유를 알리며, 다시 하면 된다', (name) => {
     env.works.create(def(), files)
     failOn(name)

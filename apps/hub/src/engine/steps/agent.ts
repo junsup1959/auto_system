@@ -1,9 +1,10 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { ApprovalState } from '@hub/protocol'
 import { resolveInside } from '../../artifacts/store.ts'
 import { assertLease, type Ctx, writeTx } from '../../db/lease.ts'
 import { Refused } from '../../errors.ts'
+import { renameWaiting } from '../../rename.ts'
 import type { ToolResult } from '../engine.ts'
 import type { StepRow } from '../graph.ts'
 import {
@@ -145,7 +146,7 @@ function prepareFiles({ ctx, artifacts }: Deps, { run, step, row, dir }: Task): 
       rmSync(left, { force: true })
     } else if (instructed(ctx, run.id, step.id, row.attempt - 1) && statSync(output, { throwIfNoEntry: false })?.isFile()) {
       mkdirSync(dirname(left), { recursive: true })
-      renameSync(output, left)
+      renameWaiting(output, left, () => assertLease(ctx))
     }
 
     const target = resolveInside(dir, `in/previous/${name}`)

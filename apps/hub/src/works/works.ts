@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -13,6 +13,7 @@ import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import { ENDED_SQL, transition } from '../engine/transition.ts'
 import { NotFound, Refused } from '../errors.ts'
+import { renameWaiting } from '../rename.ts'
 import type { WorkTokens } from '../session/tokens.ts'
 import { commitAll } from './git.ts'
 
@@ -660,7 +661,7 @@ export class Works {
         assertNotLink(parent)
         const final = join(parent, String(version))
         rmSync(final, { recursive: true, force: true })
-        renameSync(temp, final)
+        renameWaiting(temp, final)
         save()
         this.ctx.db
           .prepare('INSERT INTO work_versions (work_id, version, definition, files_hash) VALUES (?, ?, ?, ?)')

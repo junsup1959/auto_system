@@ -7,6 +7,7 @@ import type { WorkDefinition } from '@hub/protocol'
 import { contains, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
 import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
+import { isLockedRename, RENAME_RETRIES, RENAME_RETRY_MS } from '../rename.ts'
 import type { Deps, RunRow } from './steps/handler.ts'
 import { ENDED_SQL, transition } from './transition.ts'
 
@@ -24,16 +25,6 @@ class InputError extends Error {}
 class Stopped extends Error {}
 /** 더 복사해도 되는지 확인하고, 안 되면 던진다. */
 type Guard = () => void
-
-/** 잠긴 폴더의 이름을 다시 바꿔 보는 횟수와 간격(ms). 모두 0.5초다. */
-const RENAME_RETRIES = 10
-const RENAME_RETRY_MS = 50
-
-/** Windows에서는 백신이나 색인 프로그램이 폴더 안의 파일을 하나라도 열고 있으면 폴더의 이름을 바꿀 수 없다. */
-function isLockedRename(error: unknown): boolean {
-  const { code, syscall } = error as NodeJS.ErrnoException
-  return syscall === 'rename' && ['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '')
-}
 
 async function reading<T>(path: string, work: Promise<T>): Promise<T> {
   try {

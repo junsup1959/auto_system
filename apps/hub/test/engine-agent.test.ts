@@ -9,6 +9,20 @@ import { currentInstruction } from '../src/engine/messages.ts'
 import { queueMessage } from '../src/engine/queue.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
+/** 이름 바꾸기가 이만큼 잠긴 파일을 만난다. */
+const locked = vi.hoisted(() => ({ times: 0 }))
+vi.mock('node:fs', async (original) => {
+  const real = await original<typeof import('node:fs')>()
+  const renameSync: typeof real.renameSync = (from, to) => {
+    if (locked.times > 0) {
+      locked.times--
+      throw Object.assign(new Error('EBUSY'), { code: 'EBUSY', syscall: 'rename' })
+    }
+    real.renameSync(from, to)
+  }
+  return { ...real, renameSync }
+})
+
 let h: Hub
 beforeEach(() => { h = setupHub() })
 afterEach(() => h.close())
@@ -669,6 +683,17 @@ test('받은 산출물 뒤의 시도가 실패하면 그 파일을, 남긴 것�
   await h.tick()
   expect(readFileSync(previousFile(), 'utf8')).toBe('쓰다 만 글')
   expect(lastBody()).toContain(LEFT)
+})
+
+test('실패한 시도가 남긴 파일이 잠깐 잠겨 있어도 다음 시도를 실패로 만들지 않는다', async () => {
+  h.start(work([`${DRAFT}, onFail: { retryStep: draft, max: 1 }`]))
+  await h.tick()
+  write('쓰다 만 글')
+  fail()
+  locked.times = 2
+  await h.tick()
+  expect([h.run(), h.step('draft'), h.attempts('draft'), locked.times]).toEqual(['running', 'running', 2, 0])
+  expect(readFileSync(previousFile(), 'utf8')).toBe('쓰다 만 글')
 })
 
 test('실패가 이어져도 마지막으로 남긴 파일을 준다', async () => {
