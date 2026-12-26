@@ -649,7 +649,7 @@ export class Works {
     assertNotLink(parent)
     try {
       writeFolder(temp, content)
-      // agent 단계가 생기거나 없어졌을 수 있다.
+      // agent 단계가 생겼을 수 있다.
       this.tokens.during(workId, () => {
         verify()
         assertNotLink(parent)

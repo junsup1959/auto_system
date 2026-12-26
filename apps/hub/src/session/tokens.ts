@@ -33,7 +33,7 @@ export class WorkTokens {
     return join(this.dir, workId)
   }
 
-  /** 업무의 지금 상태에 맞춘다. 활성이면 파일이 없거나 DB와 다른 토큰을 새로 만들고, 토큰이 필요 없으면 폐기한다. */
+  /** 업무의 지금 상태에 맞춘다. 파일이 없거나 DB와 다른 토큰은 새로 만들고, 활성이나 일시정지가 아니면 폐기한다. */
   ensure(workId: string): void {
     this.during(workId, () => {})
   }
@@ -92,8 +92,11 @@ export class WorkTokens {
     return found
   }
 
-  /** issue는 있어야 하는 것, keep은 있는 것을 그대로 두는 것, none은 없어야 하는 것이다. */
-  private wanted(workId: string): 'issue' | 'keep' | 'none' {
+  /**
+   * issue는 있어야 하는 것, idle은 아직 필요 없는 것, none은 없어야 하는 것이다.
+   * 한 번 만든 토큰은 정의에서 agent 단계가 없어져도 둔다. 앞 버전으로 도는 실행의 세션이 쓴다.
+   */
+  private wanted(workId: string): 'issue' | 'idle' | 'none' {
     const work = this.ctx.db
       .prepare(
         `SELECT w.status, w.purged_at, v.definition FROM works w
@@ -101,14 +104,13 @@ export class WorkTokens {
       )
       .get(workId) as { status: string; purged_at: number | null; definition: string } | undefined
     if (!work || work.purged_at !== null || (work.status !== 'active' && work.status !== 'paused')) return 'none'
-    const agent = hasAgentStep(work.definition)
-    if (agent === false) return 'none'
-    return agent && work.status === 'active' ? 'issue' : 'keep'
+    const issued = this.ctx.db.prepare('SELECT 1 FROM work_tokens WHERE work_id = ? AND revoked_at IS NULL').get(workId)
+    return issued || (work.status === 'active' && hasAgentStep(work.definition)) ? 'issue' : 'idle'
   }
 
   private match(workId: string): void {
     const wanted = this.wanted(workId)
-    if (wanted === 'keep') return
+    if (wanted === 'idle') return
     for (const kind of KINDS) {
       if (wanted === 'none') {
         this.revokeOthers(workId, kind)

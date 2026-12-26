@@ -111,21 +111,36 @@ describe('발급', () => {
     expect(env.db.prepare('SELECT COUNT(*) FROM work_tokens').pluck().get()).toBe(2)
   })
 
-  test('agent 단계가 없으면 만들지 않고, 고쳐서 생기면 만들고, 없어지면 폐기하고 지운다', () => {
+  test('agent 단계가 없으면 만들지 않고, 고쳐서 생기면 만든다', () => {
     active(SCRIPT)
     expect([existsSync(folder()), live()]).toEqual([false, []])
     update(AGENT)
     expect(owners()).toEqual([id, id])
-    const old = token('bridge')
-    update(SCRIPT)
-    expect([readdirSync(folder()), live(), env.tokens.check(old, 'bridge')]).toEqual([[], [], undefined])
   })
 
-  test('일시정지한 동안 agent 단계를 없애도 폐기한다', () => {
+  test.each(['active', 'paused'] as const)('%s: agent 단계를 모두 없애도 앞 버전의 실행이 쓰도록 남고, Hub가 뜰 때 고치며, 보관하면 끝난다', (state) => {
     active()
-    env.works.setStatus(id, 'paused')
+    if (state === 'paused') env.works.setStatus(id, 'paused')
+    const [bridge, hook] = [token('bridge'), token('hook')]
     update(SCRIPT)
+    expect([token('bridge'), token('hook'), owners()]).toEqual([bridge, hook, [id, id]])
+
+    rmSync(file('hook'))
+    env.tokens.ensureAll()
+    expect([token('bridge'), owners(), env.tokens.check(hook, 'hook')]).toEqual([bridge, [id, id], undefined])
+
+    env.works.setStatus(id, 'archived')
     expect([readdirSync(folder()), live()]).toEqual([[], []])
+    env.works.restore(id)
+    expect([readdirSync(folder()), live()]).toEqual([[], []])
+  })
+
+  test('agent 단계가 있었던 적이 없으면 Hub가 떠도 만들지 않는다', () => {
+    active(SCRIPT)
+    env.tokens.ensureAll()
+    env.works.setStatus(id, 'paused')
+    env.tokens.ensureAll()
+    expect([existsSync(folder()), live()]).toEqual([false, []])
   })
 
   test.each(['archived', 'trashed'] as const)('%s이면 바로 통하지 않고 파일도 없으며, 다시 켜면 새 토큰이다', (to) => {
