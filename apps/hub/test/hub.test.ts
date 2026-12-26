@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:net'
 import { dirname, join } from 'node:path'
 import { runnerPipe, runnerTokenPath } from '@hub/protocol'
@@ -203,6 +203,18 @@ test('끝난 로그인을 지우지 못해도 휴지통은 비우고, 이유를 
   await start()
   await until('영구 삭제', () => read((db) => db.prepare('SELECT files_removed_at FROM works').pluck().get() !== null))
   expect(log).toContain('no such table: auth_sessions')
+})
+
+test('뜰 때 취소한 실행이 남긴 임시 폴더를 지운다', async () => {
+  read((db) => {
+    db.prepare(`INSERT INTO works (id, project_id, type, lifetime, name, status, data_policy, current_version)
+                VALUES ('w', 'p', 'document', 'recurring', 'w', 'archived', 'external_ok', 1)`).run()
+    db.prepare("INSERT INTO runs (id, work_id, version, trigger_kind, status, created_at) VALUES ('r', 'w', 1, 'manual', 'cancelled', 0)").run()
+  })
+  const left = join(place.workspaces, 'w', 'runs', '.tmp-r-0')
+  mkdirSync(left, { recursive: true })
+  await start()
+  await until('임시 폴더 삭제', () => !existsSync(left))
 })
 
 test('업무 폴더의 오류는 stderr가 아니라 로그에 남는다', async () => {

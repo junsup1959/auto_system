@@ -1,10 +1,11 @@
 import type * as FsSync from 'node:fs'
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import type * as Fs from 'node:fs/promises'
 import { join } from 'node:path'
 import { setImmediate, setTimeout } from 'node:timers/promises'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { LeaseLostError } from '../src/db/lease.ts'
+import { removeLeftovers } from '../src/engine/prepare.ts'
 import { type Hub, type HubOptions, setupHub } from './fakes.ts'
 
 // 원본을 여는 순간에 붙잡거나 오류를 낸다. 경로에 이 이름이 든 원본만이다.
@@ -14,6 +15,8 @@ const disk = vi.hoisted(() => ({
   noSpace: new Set<string>(),
   /** 남은 임시 폴더를 지우는 데 더 걸리는 시간(ms) */
   slowCleanup: 0,
+  /** 이름에 이 글이 든 것은 지우지 못한다. */
+  stuck: undefined as string | undefined,
   /** 실행 폴더의 이름을 바꾸려 한 횟수와, 있으면 그때 내는 오류 */
   renames: 0,
   renameError: undefined as string | undefined,
@@ -30,6 +33,7 @@ vi.mock('node:fs/promises', async (original) => {
     return real.open(path, flags)
   }
   const rm: typeof real.rm = async (path, options) => {
+    if (disk.stuck && String(path).includes(disk.stuck)) throw new Error(`EBUSY ${disk.stuck}`)
     if (disk.slowCleanup > 0 && String(path).includes('.tmp-') && existsSync(path)) await setTimeout(disk.slowCleanup)
     return real.rm(path, options)
   }
@@ -67,6 +71,7 @@ afterEach(async () => {
   disk.held.clear()
   disk.noSpace.clear()
   disk.slowCleanup = 0
+  disk.stuck = undefined
   disk.renameError = undefined
   await h.tick().catch(() => {})
   await h.works.settled()
@@ -436,4 +441,69 @@ test('잠긴 것이 아닌 이름 바꾸기 오류는 되풀이하지 않는다'
   const run = h.start(work('w', [source('slow')]))
   await expect(h.tick()).rejects.toThrow('ENOSPC')
   expect([h.run(run), disk.renames]).toEqual(['queued', 1])
+})
+
+/** 앞의 Hub가 복사하다 꺼져 남긴 폴더 */
+function leave(workId: string, runId: string, epoch = 1): string {
+  const name = `.tmp-${runId}-${epoch}`
+  mkdirSync(join(runsOf(workId), name, 'in'), { recursive: true })
+  writeFileSync(join(runsOf(workId), name, 'in', 'a.txt'), '1')
+  return name
+}
+const clean = () => removeLeftovers(h.ctx, h.dirs.workspaces)
+
+test('복사하다 꺼진 뒤 취소한 실행의 임시 폴더를 지우고, 끝나지 않은 실행의 것과 다른 이름은 둔다', async () => {
+  const run = h.start(work('w'))
+  const live = h.start(work('live'))
+  leave('w', run)
+  const kept = [leave('live', live), leave('live', run)].sort()
+  for (const name of ['.tmp-메모', `.tmp-${run}-`, `.tmp-${run}-x`, run]) mkdirSync(join(runsOf('w'), name))
+  h.restart()
+  await h.engine.cancelRun(run, '그만')
+  await clean()
+  expect(readdirSync(runsOf('w')).sort()).toEqual(['.tmp-메모', `.tmp-${run}-`, `.tmp-${run}-x`, run].sort())
+  expect(readdirSync(runsOf('live')).sort()).toEqual(kept)
+})
+
+test('취소했어도 아직 멈추지 않은 복사의 임시 폴더는 건드리지 않는다', async () => {
+  const release = hold('slow')
+  const run = h.start(work('w', [source('slow'), source('next')]))
+  const tick = h.tick()
+  await until(() => opens('slow') === 1)
+  await h.engine.cancelRun(run, '그만')
+  await clean()
+  expect(readdirSync(runsOf('w'))).toEqual([`.tmp-${run}-1`])
+  release()
+  await tick
+  expect(readdirSync(runsOf('w'))).toEqual([])
+})
+
+test('링크인 임시 폴더와 실행 폴더는 따라가지 않는다', async () => {
+  const a = h.start(work('a'))
+  const b = h.start(work('b'))
+  const outside = source('밖')
+  mkdirSync(runsOf('a'), { recursive: true })
+  symlinkSync(outside, join(runsOf('a'), `.tmp-${a}-1`), 'junction')
+  mkdirSync(join(outside, `.tmp-${b}-1`))
+  mkdirSync(join(h.dirs.workspaces, 'b'), { recursive: true })
+  symlinkSync(outside, runsOf('b'), 'junction')
+  h.restart()
+  for (const run of [a, b]) await h.engine.cancelRun(run, '그만')
+  await clean()
+  expect(readdirSync(outside).sort()).toEqual([`.tmp-${b}-1`, '밖.txt'].sort())
+  expect(readdirSync(runsOf('a'))).toEqual([`.tmp-${a}-1`])
+})
+
+test('하나를 지우지 못해도 나머지를 지운 뒤 알리고, lease를 잃었으면 지우지 않는다', async () => {
+  const runs = ['a', 'b', 'c'].map((id) => h.start(work(id)))
+  const names = ['a', 'b', 'c'].map((id, i) => leave(id, runs[i]!))
+  h.restart()
+  for (const run of runs) await h.engine.cancelRun(run, '그만')
+  disk.stuck = names[0]
+  await expect(clean()).rejects.toThrow('EBUSY')
+  expect(['a', 'b', 'c'].map((id) => readdirSync(runsOf(id)).length)).toEqual([1, 0, 0])
+  disk.stuck = undefined
+  loseLease()
+  await expect(clean()).rejects.toThrow(LeaseLostError)
+  expect(readdirSync(runsOf('a'))).toEqual([names[0]])
 })

@@ -13,6 +13,7 @@ import { acquireLease, assertLease, type Ctx, type Lease, LeaseLostError, releas
 import { migrate } from './db/migrate.ts'
 import { type Db, openDb } from './db/open.ts'
 import { Engine } from './engine/engine.ts'
+import { removeLeftovers } from './engine/prepare.ts'
 import { Refused } from './errors.ts'
 import { Loop, withoutRepeats } from './loop.ts'
 import { RunnerClient } from './runner/client.ts'
@@ -165,6 +166,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
       // 하나가 계속 실패해도 다른 것은 한다.
       const chores = [
         ['끝난 로그인', () => auth.deleteEnded()], ['휴지통', () => works.purgeExpired()], ['도구 기록', () => records.deleteOld()],
+        ['꺼진 복사의 임시 폴더', () => removeLeftovers(ctx, workspaceRoot)],
       ] as const
       for (const [what, work] of chores) {
         try {

@@ -6,9 +6,9 @@ import { setTimeout } from 'node:timers/promises'
 import type { WorkDefinition } from '@hub/protocol'
 import { contains, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
-import { assertLease, type Ctx, writeTx } from '../db/lease.ts'
+import { assertLease, type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
 import type { Deps, RunRow } from './steps/handler.ts'
-import { transition } from './transition.ts'
+import { ENDED_SQL, transition } from './transition.ts'
 
 interface CopiedFile {
   /** '/'로 구분한 상대 경로 */
@@ -129,6 +129,59 @@ export function runDir(deps: Deps, run: Pick<RunRow, 'id' | 'work_id'>): string 
   return resolveInside(deps.workspaceRoot, `${run.work_id}/runs/${run.id}`)
 }
 
+const tempPrefix = (runId: string): string => `.tmp-${runId}-`
+
+/** 링크와 junction이 아닌 실제 폴더인가 */
+async function isRealDir(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isDirectory()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
+/**
+ * 복사하다 꺼진 뒤에 끝난 실행의 임시 폴더를 지운다. 끝나지 않은 실행의 것은 다시 준비할 때 지운다.
+ * 이 Hub의 lease 번호가 붙은 것은 아직 복사하는 중일 수 있어 두고, 그 복사가 스스로 지운다.
+ * 앞의 Hub가 아직 떠 있어도 lease를 잃어 더 쓰지 않으므로, 앞 번호의 것은 지워도 된다.
+ * 하나를 지우지 못해도 나머지를 지우고, 모두 본 뒤 던진다.
+ */
+export async function removeLeftovers(ctx: Ctx, workspaceRoot: string): Promise<void> {
+  const works = ctx.db.prepare('SELECT id FROM works WHERE purged_at IS NULL ORDER BY id').pluck().all() as string[]
+  const ended = ctx.db.prepare(`SELECT id FROM runs WHERE work_id = ? AND status IN ${ENDED_SQL}`).pluck()
+  const errors: unknown[] = []
+  for (const workId of works) {
+    try {
+      const workDir = join(workspaceRoot, workId)
+      const runs = join(workDir, 'runs')
+      if (!(await isRealDir(workDir)) || !(await isRealDir(runs))) continue
+      const names = (await readdir(runs)).filter((name) => name.startsWith('.tmp-'))
+      if (names.length === 0) continue
+      const prefixes = new Set((ended.all(workId) as string[]).map(tempPrefix))
+      for (const name of names) {
+        const at = name.lastIndexOf('-') + 1
+        const epoch = name.slice(at)
+        if (!prefixes.has(name.slice(0, at)) || !/^\d+$/.test(epoch) || Number(epoch) >= ctx.lease.epoch) continue
+        try {
+          if (!(await isRealDir(join(runs, name)))) continue
+          // 앞의 삭제를 기다리는 사이에 다른 Hub가 이어받았을 수 있다.
+          assertLease(ctx)
+          await rm(join(runs, name), { recursive: true, force: true })
+        } catch (error) {
+          if (error instanceof LeaseLostError) throw error
+          errors.push(error)
+        }
+      }
+    } catch (error) {
+      if (error instanceof LeaseLostError) throw error
+      errors.push(error)
+    }
+  }
+  if (errors.length === 1) throw errors[0]
+  if (errors.length > 1) throw new AggregateError(errors, `임시 폴더 ${errors.length}건을 지우지 못했습니다`)
+}
+
 /** 실행 폴더를 준비한 적이 있는가 */
 export function isPrepared({ db }: Ctx, runId: string): boolean {
   return db.prepare(`SELECT 1 FROM events WHERE run_id = ? AND type = 'runs.prepared'`).get(runId) !== undefined
@@ -145,7 +198,7 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition, s
   const { ctx, works } = deps
   const final = runDir(deps, run)
   const parent = join(final, '..')
-  const prefix = `.tmp-${run.id}-`
+  const prefix = tempPrefix(run.id)
   // lease 번호를 넣어 이전 Hub의 복사와 섞이지 않게 한다.
   const temp = join(parent, `${prefix}${ctx.lease.epoch}`)
   /** 복사하는 사이에 취소하거나 일시정지했으면 false */
