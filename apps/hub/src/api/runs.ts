@@ -7,6 +7,7 @@ import {
   type Snapshot, startRunBodySchema,
 } from '@hub/protocol'
 import type { FastifyInstance, FastifyReply } from 'fastify'
+import { lastSeq } from '../db/events.ts'
 import { ENDED_SQL } from '../engine/transition.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { BadRequest, onStored, parseBody } from './parse.ts'
@@ -114,7 +115,7 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
         approvals: approvals.slice(0, MAX_SNAPSHOT_ROWS),
         moreRuns: runs.length > MAX_SNAPSHOT_ROWS,
         moreApprovals: approvals.length > MAX_SNAPSHOT_ROWS,
-        seq: db.prepare('SELECT COALESCE(MAX(seq), 0) FROM events').pluck().get() as number,
+        seq: lastSeq(db),
       }
     }))
 

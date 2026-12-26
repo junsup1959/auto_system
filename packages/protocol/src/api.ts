@@ -152,6 +152,26 @@ export const runDetailSchema = z.object({
   moreEvents: z.boolean(),
 })
 
+// 실시간 이벤트(/ws)
+
+/** 로그아웃했거나 로그인 기한이 지나 끊을 때의 닫기 코드. 다시 연결하지 말고 로그인 화면으로 간다. */
+export const SIGNED_OUT_CODE = 4401
+export const streamMessageSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('event'),
+    seq: z.number(),
+    /** 이벤트의 이름 */
+    event: z.string(),
+    workId: z.string().nullable(),
+    runId: z.string().nullable(),
+    /** 영구 삭제한 업무의 것이면 null */
+    payload: z.unknown(),
+    at: z.number(),
+  }),
+  /** 이어서 보낼 수 없다. snapshot을 다시 읽어야 한다. 다음부터는 지금 생기는 이벤트다. */
+  z.object({ type: z.literal('reset') }),
+])
+
 export type ApiError = z.infer<typeof errorSchema>
 export type Me = z.infer<typeof meSchema>
 export type Project = z.infer<typeof projectSchema>
@@ -163,3 +183,4 @@ export type DeleteImpact = z.infer<typeof deleteImpactSchema>
 export type Run = z.infer<typeof runSchema>
 export type Snapshot = z.infer<typeof snapshotSchema>
 export type RunDetail = z.infer<typeof runDetailSchema>
+export type StreamMessage = z.infer<typeof streamMessageSchema>

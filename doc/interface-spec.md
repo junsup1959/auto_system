@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: 프로젝트, 업무, 실행, 승인, 산출물, snapshot의 HTTP API와 그 규격(`api.ts`), `Works`의 조회와 복제 함수를 더했다. 내부 주소와 Host, Origin, `Expect` 검사를 좁혔다. 앞서 HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`, `Auth`, `hubPaths`, `releaseLease`를 더했다.
+변경 요약: 실시간 이벤트 `/ws`를 더했다. 앞서 프로젝트, 업무, 실행, 승인, 산출물, snapshot의 HTTP API와 그 규격(`api.ts`), `Works`의 조회와 복제 함수를 더했다. 내부 주소와 Host, Origin, `Expect` 검사를 좁혔다. HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`, `Auth`, `hubPaths`, `releaseLease`를 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. HTTP 서버를 만드는 `buildServer`와 그 API는 있지만 이를 여는 프로세스는 없다. 지시 보내기(`/api/works/:id/messages`), WebSocket, bridge 도구, hook은 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. HTTP 서버를 만드는 `buildServer`와 그 API는 있지만 이를 여는 프로세스는 없다. 지시 보내기(`/api/works/:id/messages`), bridge 도구, hook은 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -103,7 +103,7 @@
 - Host나 Origin이 두 번 오면 거절한다. 읽기에서도 `Origin: null`은 거절한다.
 - 경로는 적힌 글자 그대로 본다. `/%61pi/me`, `//api/me`, `/API/me`, 주소 전체를 적은 요청은 "나머지"다. 표에 없는 경로는 코드에 등록돼 있어도 404다.
 - 로그인하지 않으면 있는 `/api/` 경로와 없는 경로, 읽을 수 없는 경로(`/api/%zz`)의 답이 모두 같다(401).
-- `/ws`는 아직 없다. 로그인하지 않은 요청은 위 표로 거절하고, 로그인했으면 404다.
+- WebSocket 연결 요청(upgrade)도 같은 표를 거친다. 표를 통과해도 `/ws`가 아니면 404이고 연결되지 않는다. `/ws`를 보통 요청으로 부르면 로그인했을 때 404다.
 
 | 함수 | 결과 |
 |---|---|
@@ -187,6 +187,50 @@
 | `POST /api/approvals/:id/decision` | `{ verdict: approve \| changes \| reject, reason?, artifactHash }` | 200 `{ applied, state }`. `by`는 로그인한 사용자, `via`는 `web`으로 Hub가 정한다. 이미 판정했으면 `applied: false`와 그 상태, 해시가 다르면 `applied: false`, `invalidated`이고 새 승인이 생긴다 | `by`, `via`를 넣으면 400. 반려나 수정 요청에 사유가 없으면 409 |
 | `GET /api/artifacts/:id` | | 200 파일. `Content-Type: application/octet-stream`, `Content-Length`, `Content-Disposition: attachment; filename="..."; filename*=UTF-8''...`, `Content-Security-Policy: sandbox`. 보내기 전에 해시를 확인하고 확인할 때 연 파일에서 보낸다. 그사이 사본을 바꿔치거나 지워도 안전하지만, 다른 프로그램이 같은 파일에 덮어쓰는 것은 알아내지 못한다 | 사본이 없거나 바뀌었으면 409 |
 | `POST /api/messages/:id/resend` | 없음 | 204 | `unconfirmed`가 아니거나 보낼 수 없으면 409 |
+
+### 실시간 이벤트 (`/ws`)
+
+원본은 `apps/hub/src/api/events.ts`이고, 메시지의 모양은 `packages/protocol/src/api.ts`의 `streamMessageSchema`다.
+
+`GET /ws?after=<seq>`로 WebSocket을 연다. Hub가 보내기만 하고, 받은 메시지는 읽지 않고 버린다.
+
+| 메시지 | 뜻 |
+|---|---|
+| `{ "type": "event", seq, event, workId, runId, payload, at }` | 이벤트 1건. `event`는 이름, `at`은 시각(epoch 밀리초). `workId`, `runId`, `payload`는 없으면 `null`이다. 영구 삭제한 업무의 것은 `payload`가 항상 `null`이고 나머지는 그대로다. 삭제했는지는 보낼 때 본다 |
+| `{ "type": "reset" }` | 이어서 보낼 수 없다. snapshot을 다시 읽어야 한다. 그 뒤로는 지금부터 생기는 이벤트를 보낸다 |
+
+| `after` | 처음 보내는 것 |
+|---|---|
+| 없음 | 지금부터 생기는 이벤트 |
+| 마지막 번호까지 10,000건 이하 | `after` 다음 번호부터 모두 |
+| 10,000건보다 많이 밀림 | `reset`과 지금부터 생기는 이벤트 |
+| 마지막 번호보다 큼(DB를 백업으로 되돌림) | `reset`과 지금부터 생기는 이벤트 |
+
+- `seq` 순서로 보내고 한 연결에서 빠지거나 겹치지 않는다. 화면은 snapshot의 `seq`나 마지막으로 받은 `seq`를 `after`로 준다. `reset` 뒤에 읽은 snapshot의 `seq`보다 작거나 같은 이벤트는 이미 반영된 것이므로 버린다.
+- DB를 되돌린 뒤 새 이벤트가 `after`를 넘을 만큼 쌓였으면 되돌린 것을 알아내지 못한다. DB를 되돌렸으면 화면을 새로 고쳐야 한다.
+- 받는 쪽이 읽지 않아 보낼 것이 1 MiB쯤 쌓이면 멈추고, 다 나가면 DB에서 이어 읽는다.
+
+연결 전의 거절은 HTTP로 답하고 연결을 닫는다. 본문과 헤더는 "본문과 응답"과 같다.
+
+| 상태 | 상황 |
+|---|---|
+| 401, 403, 404 | "받는 요청"의 표. 로그인하지 않으면 질의가 틀려도 401이다 |
+| 400 | `after`가 숫자가 아니거나 두 개, 모르는 질의, WebSocket 연결 요청의 형식이 틀림 |
+| 405 | `GET`이 아님 |
+| 500 | 내부 오류. 요청 번호만 알려 준다 |
+| 503과 `Retry-After: 30` | 연결이 이미 20개이거나 Hub를 닫는 중 |
+
+| 닫기 코드 | 상황 | 화면이 할 일 |
+|---|---|---|
+| 4401 (`SIGNED_OUT_CODE`) | 로그아웃했거나 로그인 기한이 지남. 로그아웃은 바로, 기한은 다음 이벤트를 보내기 전이나 30초 확인 때 끊는다 | 로그인 화면 |
+| 1001 | Hub를 닫음 | 마지막 `seq`로 다시 연결 |
+| 1009 | 1 KiB보다 큰 메시지를 보냄 | |
+| 1011 | 이벤트를 읽거나 보내다 오류. 이유는 로그에 있다 | 마지막 `seq`로 다시 연결 |
+| 1006 (끊김) | 30초마다 보내는 ping에 다음 확인까지 답하지 않음 | 마지막 `seq`로 다시 연결 |
+
+끊겠다고 알린 뒤 2초 안에 답이 없으면 연결을 없앤다. 연결과 거절은 로그에 남기지 않고 내부 오류만 남긴다.
+
+`attachEvents(app, deps)`는 `{ notify(), dropSession(sessionId), close() }`를 돌려준다. `buildServer`가 `notify`를 `deps.ctx.onCommit`에 걸고, 로그아웃 경로에서 `dropSession`을, Fastify의 `preClose`에서 `close`를 부른다. 그래서 `deps.ctx`는 엔진, 업무, 로그인이 쓰는 것과 같은 객체여야 한다. `notify`는 동기 함수이고 보낼 연결을 적어 두기만 한다.
 
 ## 내부 인터페이스 (`@hub/protocol`)
 
@@ -344,6 +388,8 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `migrate(db, dir?, now?)` | `dir`(기본값 `db/migrations`)의 `.sql`을 이름순으로 적용하고 새로 적용한 파일 이름을 돌려준다. `now`(기본값 현재 시각)가 `applied_at`이 된다 |
 | `appendEvent(db, { type, workId?, runId?, payload? }, now)` | 이벤트 1건을 넣고 `seq`를 돌려준다. `payload`는 JSON 문자열로 저장한다 |
 | `eventsAfter(db, seq, limit = 1000)` | `seq`보다 큰 이벤트를 순서대로 돌려준다. 행의 키는 컬럼 이름 그대로다(`work_id`, `run_id`, `created_at`, `payload`는 문자열) |
+| `visibleEventsAfter(db, seq, limit)` | 위와 같은 행을 한 건씩 읽는다. 영구 삭제한 업무의 `payload`는 `null`이다. 도는 동안 같은 연결로 쓸 수 없다 |
+| `lastSeq(db)` | 마지막 이벤트 번호. 없으면 0 |
 
 ### lease와 상태 전이
 
@@ -605,6 +651,24 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | snapshot의 실행과 승인 500개, 실행 상세의 이벤트 200개 (자체 결정) | 답의 크기에 한도를 둔다. 부작용은 그보다 앞의 것을 이 주소로는 볼 수 없는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | 업무 id 100자, 실행 지시 10000자, `Idempotency-Key` 100자 (자체 결정) | 업무 id는 폴더 이름과 주소에 쓰고, 지시는 줄이지 않고 세션에 보낸다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 | `@hub/protocol`의 `exports`에 `./api` | 화면이 Node 모듈을 쓰는 다른 파일 없이 API 규격만 가져온다. 부작용은 없다 | https://nodejs.org/docs/latest-v24.x/api/packages.html#subpath-exports | `exports`에 하위 경로를 적으면 적은 경로만 가져올 수 있다. |
+
+아래는 실시간 이벤트의 설정이다(`apps/hub/src/api/events.ts`). 이 프로세스에만 적용되고 PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 고친다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| `apps/hub`의 의존성 `ws: 8.23.4`(버전 고정)와 개발용 `@types/ws` | Node에는 WebSocket 서버가 없다. 버전에 따라 경계의 동작이 달라지지 않게 고정한다. 부작용은 보안 수정도 직접 올려야 하는 것이다. 되돌리려면 지우고 `pnpm install` | https://pnpm.io/cli/add | `--save-exact`는 범위 대신 정확한 버전을 적는다. |
+| `noServer: true`와 `app.server`의 `upgrade` 이벤트 | HTTP와 같은 표로 먼저 확인하고 통과한 것만 연결한다. 부작용은 `Upgrade` 헤더가 있는 모든 요청이 보통 요청 대신 여기로 오는 것이며, `/ws`가 아니면 404로 답한다 | https://github.com/websockets/ws/blob/8.23.4/doc/ws.md , https://nodejs.org/docs/latest-v24.x/api/http.html#event-upgrade_1 | `noServer`면 `handleUpgrade`를 직접 부른다. Node는 `upgrade`를 듣는 함수가 있으면 `request` 대신 그 함수를 부르고, 그 뒤의 통신은 소켓으로 직접 한다. |
+| 연결을 확인하는 동안 소켓에 `error` 처리를 둠 | 없으면 요청 도중 끊은 연결 하나로 Hub가 꺼진다. 직접 시험: 처리를 빼면 `apps/hub/test/api-events.test.ts`의 "요청하다 끊은 연결"이 처리하지 못한 오류로 끝난다 | https://github.com/websockets/ws/blob/8.23.4/README.md#client-authentication | 예제가 확인하기 전에 소켓에 `error` 처리를 붙인다. |
+| `wsClientError`에서 직접 답함 | ws가 스스로 보내는 답은 우리 모양과 헤더가 아니다 | https://github.com/websockets/ws/blob/8.23.4/doc/ws.md#event-wsclienterror | 연결되기 전의 오류에 나오며, 듣는 쪽이 소켓을 닫고 필요하면 HTTP로 답해야 한다. |
+| `perMessageDeflate: false` | 압축은 연결마다 메모리와 계산을 더 쓴다. 기본값과 같지만 기준을 적어 둔다. 부작용은 보내는 양이 줄지 않는 것이다 | https://github.com/websockets/ws/blob/8.23.4/doc/ws.md | 서버에서는 기본으로 꺼져 있다. |
+| `maxPayload: 1024` (값은 자체 결정) | 화면은 보낼 것이 없다. 기본값이면 메시지 하나로 100 MiB를 쓰게 할 수 있다 | https://github.com/websockets/ws/blob/8.23.4/doc/ws.md | 메시지의 최대 크기이고 기본값은 100 MiB다. |
+| `closeTimeout: 2000` (값은 자체 결정) | 로그아웃한 연결과 읽지 않는 연결을 오래 두지 않고, Hub를 닫을 때 기다리지 않는다. 부작용은 아주 느린 기기가 닫기 코드를 받지 못할 수 있는 것이다 | https://github.com/websockets/ws/blob/8.23.4/doc/ws.md | 닫기를 알린 뒤 기다리는 시간이고 기본값은 30초다. 지나면 강제로 끊는다. |
+| 보낼 것이 1 MiB 쌓이면 멈추고 소켓의 `drain`에서 이어 감 (값은 자체 결정) | 읽지 않는 기기 때문에 Hub의 메모리가 늘지 않게 한다 | https://github.com/websockets/ws/blob/8.23.4/doc/ws.md , https://nodejs.org/docs/latest-v24.x/api/stream.html#event-drain | `bufferedAmount`는 아직 나가지 않은 바이트 수다. `drain`은 다시 써도 될 때 나온다. |
+| 200건마다 `setImmediate`로 넘기고 연결을 돌아가며 보냄, 20개까지 연결, 10,000건까지 다시 보냄 (자체 결정) | 많이 밀린 기기 하나가 다른 일과 다른 기기를 막지 않는다. 사용자가 1명이라 기기마다 창을 여러 개 열어도 20개면 남고, 모두 멈춰도 쌓이는 것은 20 MiB쯤이다. 10,000건보다 밀렸으면 snapshot 하나를 읽는 것이 빠르다. 부작용은 21번째 창이 연결되지 않는 것이다 | https://nodejs.org/docs/latest-v24.x/api/timers.html#setimmediatecallback-args | 함수 안에서 다시 예약한 것은 다음 차례에 돌아, 그사이 다른 입출력을 처리한다. |
+| 30초마다 ping과 로그인 확인 (자체 결정) | 끊긴 것을 모르는 연결과 기한이 지난 로그인을 정리한다. 부작용은 1분 안에 1 MiB를 받지 못하는 느린 기기가 끊겼다가 다시 이어받는 것이다 | https://www.rfc-editor.org/rfc/rfc6455.txt (5.5.2, 5.5.3) | ping을 받으면 가능한 한 빨리 pong으로 답해야 한다. 연결이 살아 있는지 확인하는 데 쓸 수 있다. |
+| 닫기 코드 4401(값은 자체 결정), 1001, 1011 | 화면이 다시 연결할지 로그인할지 구분한다 | https://www.rfc-editor.org/rfc/rfc6455.txt (7.4.1, 7.4.2) | 1001은 서버가 내려감, 1009는 너무 큰 메시지, 1011은 서버의 예상하지 못한 오류다. 4000~4999는 응용 프로그램이 정해 쓴다. |
+| 서버를 닫을 때 `onClose`가 아니라 `preClose`에서 연결을 끊음 | `onClose`는 모든 연결이 끝난 뒤에 불려, 열린 WebSocket이 있으면 서버가 닫히지 않는다 | https://fastify.dev/docs/latest/Reference/Hooks/#preclose | `preClose`는 서버가 듣기를 멈추기 전에 부르며, WebSocket처럼 닫기를 막는 것을 정리하는 데 쓴다. |
+| 이벤트를 `iterate()`로 한 건씩 읽음 | 큰 이벤트 200건을 한꺼번에 메모리에 올리지 않고, 가득 차면 바로 그만둔다 | https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md | 행을 하나씩 돌려주며, 예제가 도중에 `break`로 그만둔다. |
 
 아래는 `limits`의 기본값이다(`apps/hub/src/config.ts`, `engine/engine.ts`). 설정 파일의 `limits`로 바꾸고, `Engine`에는 `limits`로 넘긴다. PC 설정은 바꾸지 않는다.
 

@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: API 경로(`api/works.ts`, `runs.ts`)와 그 규격(`api.ts`)을 더했다. 앞서 HTTP 서버의 경계, 설정 파일, 로그인 모듈을 더했다.
+변경 요약: 실시간 이벤트(`api/events.ts`)와 그 순서를 더했다. 앞서 API 경로(`api/works.ts`, `runs.ts`)와 그 규격(`api.ts`)을 더했고, HTTP 서버의 경계, 설정 파일, 로그인 모듈을 더했다.
 
 실행할 수 있는 것은 Runner 프로세스와 사용자 만들기 명령뿐이고 Hub 쪽은 아직 라이브러리다(시험용 Hub 프로세스는 아래 "실제 프로세스로 하는 시험"). 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -41,6 +41,7 @@ flowchart TB
     config["config.ts<br/>설정, 운영 폴더의 경로"]
     api["api/server.ts, boundary.ts<br/>Host, Origin, 로그인 확인, 오류 응답<br/>로그인, 상태 확인 주소"]
     routes["api/works.ts, runs.ts, parse.ts<br/>API 경로, 본문 검증"]
+    stream["api/events.ts<br/>/ws: 이벤트를 이어 보내기"]
   end
 
   subgraph runnerPkg["apps/runner (@hub/runner): Runner 프로세스"]
@@ -74,7 +75,8 @@ flowchart TB
   host -.-> api
   host -.-> auth & config
   api --> auth & db & errors & works & handler
-  api --> routes
+  api --> routes & stream
+  stream --> api & db & apiSchema
   routes --> engine & works & transition & store & errors & apiSchema
   api & auth --> apiSchema
   createUser --> auth & config & db
@@ -200,6 +202,37 @@ sequenceDiagram
 ```
 
 `collect`와 `verify`, `render`는 순서대로 하나씩 진행한다. 실제 순서는 `collect → draft → verify → render → confirm → publish`다.
+
+## 실시간 이벤트의 순서
+
+```mermaid
+sequenceDiagram
+  participant web as 화면 (지금은 시험의 ws 클라이언트)
+  participant ws as api/events.ts
+  participant auth as Auth
+  participant db as SQLite
+  participant tx as writeTx
+
+  web->>ws: GET /ws?after=N (upgrade)
+  ws->>auth: check(쿠키)
+  ws->>db: 마지막 seq
+  alt 틀린 요청
+    ws-->>web: HTTP 4xx, 연결을 닫음
+  else 받아들임
+    ws-->>web: 101
+    opt 이어서 보낼 수 없음
+      ws-->>web: reset
+    end
+  end
+  tx->>db: 이벤트 커밋
+  tx->>ws: ctx.onCommit = notify
+  loop 더 없을 때까지 200건씩
+    ws->>auth: check(쿠키)
+    ws->>db: 보낸 seq 다음부터 읽기
+    ws-->>web: event ...
+  end
+  Note over web,ws: 로그아웃하면 4401로 끊음
+```
 
 ## 다시 시작한 뒤의 순서
 

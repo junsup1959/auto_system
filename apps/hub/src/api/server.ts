@@ -1,6 +1,6 @@
 // Hub의 HTTP 서버. 경로를 부르기 전의 검사와 오류의 답을 한곳에서 한다.
 import { randomUUID } from 'node:crypto'
-import { type IncomingMessage, type ServerResponse, STATUS_CODES } from 'node:http'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { emptyBodySchema, loginBodySchema, type Me, type Problem } from '@hub/protocol'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 import type { ArtifactStore } from '../artifacts/store.ts'
@@ -11,7 +11,8 @@ import type { Engine } from '../engine/engine.ts'
 import { UnsupportedStep } from '../engine/steps/handler.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
-import { checkRequest, clientIp, sessionCookie } from './boundary.ts'
+import { answerSocket, checkRequest, clientIp, HEADERS, sessionCookie } from './boundary.ts'
+import { attachEvents } from './events.ts'
 import { BadRequest, parseBody, StoredDefinition } from './parse.ts'
 import { runRoutes } from './runs.ts'
 import { workRoutes } from './works.ts'
@@ -52,7 +53,6 @@ const BODY_LIMIT = 1024 * 1024
 const REQUEST_TIMEOUT_MS = 60_000
 /** Node가 checkContinue를 부를 때 쓰는 식과 같다. */
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i
-const HEADERS = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' }
 
 /** 사용자가 고치거나 기다릴 수 있는 오류의 답. 나머지는 undefined이고 내부 오류다. */
 function explain(error: unknown): { status: number; body: ErrorBody } | undefined {
@@ -136,12 +136,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     clientErrorHandler: (error, socket) => {
       if (error.code === 'ECONNRESET' || !socket.writable) return void socket.destroy()
       const status = error.code === 'ERR_HTTP_REQUEST_TIMEOUT' ? 408 : error.code === 'HPE_HEADER_OVERFLOW' ? 431 : 400
-      const body = JSON.stringify({ error: '요청을 읽을 수 없습니다' } satisfies ErrorBody)
-      const headers = {
-        ...HEADERS, 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), connection: 'close',
-      }
-      const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}`)
-      socket.end([`HTTP/1.1 ${status} ${STATUS_CODES[status]}`, ...lines, '', body].join('\r\n'), () => socket.destroy())
+      answerSocket(socket, status, '요청을 읽을 수 없습니다')
     },
   })
   // 다른 사이트의 양식은 text/plain으로 JSON 모양의 본문을 보낼 수 있다.
@@ -162,6 +157,11 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   })
   app.setErrorHandler(answerError)
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: '없는 주소입니다' }))
+
+  const events = attachEvents(app, deps)
+  ctx.onCommit = events.notify
+  // onClose는 서버가 모든 연결이 끝나기를 기다린 뒤에 부른다. 열린 WebSocket이 있으면 그때가 오지 않는다.
+  app.addHook('preClose', async () => events.close())
 
   app.get('/internal/health', async () => ({ ok: true }))
   app.get('/internal/ready', async (_request, reply) => {
@@ -184,6 +184,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.post('/api/auth/logout', async (request, reply) => {
     parseBody(emptyBodySchema, request.body)
     auth.logout(request.session!.sessionId)
+    events.dropSession(request.session!.sessionId)
     return reply.header('set-cookie', sessionCookie('', 0)).code(204).send()
   })
   workRoutes(app, deps)

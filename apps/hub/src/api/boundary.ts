@@ -1,5 +1,7 @@
 // 요청을 받을지 정하는 표. 본문을 읽기 전에 부르며, HTTP와 WebSocket 연결(upgrade)이 함께 쓴다.
+import { STATUS_CODES } from 'node:http'
 import { isIP } from 'node:net'
+import type { Duplex } from 'node:stream'
 import type { Auth, Session } from '../auth/auth.ts'
 import type { Settings } from '../config.ts'
 
@@ -12,6 +14,19 @@ export interface RequestHead {
 }
 
 export type Verdict = { ok: true; session?: Session } | { ok: false; status: 401 | 403 | 404; error: string }
+
+/** 모든 답에 붙인다. */
+export const HEADERS = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' }
+
+/** Fastify를 거치지 못하는 요청(읽을 수 없는 요청, upgrade)에 같은 모양으로 답하고 연결을 닫는다. */
+export function answerSocket(socket: Duplex, status: number, error: string, extra: Record<string, string> = {}): void {
+  const body = JSON.stringify({ error })
+  const headers = {
+    ...HEADERS, 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body), connection: 'close', ...extra,
+  }
+  const lines = Object.entries(headers).map(([name, value]) => `${name}: ${value}`)
+  socket.end([`HTTP/1.1 ${status} ${STATUS_CODES[status]}`, ...lines, '', body].join('\r\n'), () => socket.destroy())
+}
 
 /** 앞에 __Host-가 붙은 쿠키는 브라우저가 Secure이고 Path=/이며 Domain이 없을 때만 받는다. */
 const COOKIE = '__Host-hub'
