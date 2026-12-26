@@ -37,10 +37,10 @@ if (mode === 'trust') {
   const http = (name) => [{ hooks: [{ type: 'http', url: `${hub}/hooks/${name}`, timeout: 5, headers: { Authorization: 'Bearer $HUB_HOOK_TOKEN' }, allowedEnvVars: ['HUB_HOOK_TOKEN'] }] }]
   const command = (name) => [{ hooks: [{ type: 'command', command: process.execPath, args: [join(here, 'session-start-hook.mjs'), name, hub, join(DEFAULT_RUN_DIR, 'log', 'session-hook.log')], timeout: 5 }] }]
   const settings = {
-    disableClaudeAiConnectors: true,
+    disableClaudeAiConnectors: true, disableBundledSkills: true,
     crossSessionInbound: 'refuse',
     env: { CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: '2', CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1', CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: '0' },
-    permissions: { allow: ['mcp__plugin_hub-bridge_bridge__*'], deny: ['AskUserQuestion', 'Read(//c/project/auto_system/phase0/.run/**)'] },
+    permissions: { allow: ['mcp__plugin_hub-bridge_bridge__*'], deny: ['AskUserQuestion', 'mcp__claude-artifacts', 'mcp__claude-in-chrome', 'mcp__plugin_claude-platform_docs', 'Read(//c/project/auto_system/phase0/.run/**)'] },
     hooks: {
       SessionStart: command('SessionStart'), SessionEnd: command('SessionEnd'),
       ...Object.fromEntries(['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'PermissionRequest', 'SubagentStart', 'SubagentStop', 'Stop', 'StopFailure'].map((n) => [n, http(n)])),
@@ -59,7 +59,7 @@ if (mode === 'trust') {
   const args = [
     '--name', 'probe-1-4', mode === 'resume' ? '--resume' : '--session-id', id, '--model', 'opus', '--permission-mode', 'auto',
     '--setting-sources', 'project,local', '--settings', join(dir, 'settings.json'), '--append-system-prompt-file', join(dir, 'prompt.md'),
-    '--channels', 'plugin:hub-bridge@hub-local',
+    '--no-chrome', '--channels', 'plugin:hub-bridge@hub-local',
   ]
   process.on('SIGINT', () => {})
   spawn(claude, args, { cwd: workspace, env, stdio: 'inherit' }).on('exit', (c) => process.exit(c ?? 1))
