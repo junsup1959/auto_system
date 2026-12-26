@@ -24,7 +24,9 @@ const WAIT_MS = 500
 /** bridge(1-4)가 없는 동안의 세션. 모두 연결되지 않아 agent 단계는 기다린다. */
 const OFFLINE: SessionTransport = {
   send: async () => { throw new Error('세션이 연결되지 않았습니다') },
+  answerPermission: async () => { throw new Error('세션이 연결되지 않았습니다') },
   status: () => 'offline',
+  sessionKey: () => undefined,
 }
 
 export interface HubOptions {

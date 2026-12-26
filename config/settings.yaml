@@ -18,7 +18,15 @@ web:
 workspaceRoot: C:/work/hub-workspaces
 
 limits:
+  # 한꺼번에 열어 둘 수 있는 업무 세션 수
+  maxOpenSessions: 6
   # 동시에 Claude를 쓰는 업무 수
   maxActiveSessions: 2
+  # 업무 하나가 동시에 쓰는 서브에이전트 수
+  maxSubagentsPerWork: 2
   # 지시를 보내고 받았다는 답을 기다리는 시간(초)
   ackTimeoutSec: 120
+
+sessions:
+  # 업무 세션이 쓰는 Claude 모델
+  model: opus

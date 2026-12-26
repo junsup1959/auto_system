@@ -9,13 +9,14 @@ import { settleLeftover } from '../effects/publish.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
 import { readySteps, type StepRow } from './graph.ts'
+import { ackMessage, currentInstruction, deliverQueued, resendMessage } from './messages.ts'
 import { isPrepared, prepareRun, runDir } from './prepare.ts'
 import {
   type Deps, insertStep, latestSteps, needsCheck, type RunRow, type Step, type StepHandler, storeOutput, type Task,
   unreadable, UnsupportedStep,
 } from './steps/handler.ts'
 import { actionHandler } from './steps/action.ts'
-import { acceptReport, ackMessage, agentHandler, hasMessage, resendMessage, syncSession } from './steps/agent.ts'
+import { acceptReport, agentHandler, syncSession } from './steps/agent.ts'
 import { approvalHandler } from './steps/approval.ts'
 import { closeUnknownJob, confirmProblem, DEFAULT_INTERPRETERS, jobHandler, killJob, reapJob, reopenJobs } from './steps/job.ts'
 import { ENDED_SQL, isEnded, isKnownStatus, transition } from './transition.ts'
@@ -247,7 +248,7 @@ export class Engine {
       for (const { id, status } of latestSteps(ctx, runId)) {
         if (status !== 'needs_check') continue
         const kind = kindOf.get(id) as string
-        if (kind === 'agent' && !hasMessage(ctx, id)) throw new Refused(`지시를 만든 기록이 없어 이어 갈 수 없습니다: ${id}`)
+        if (kind === 'agent' && !currentInstruction(ctx, id)) throw new Refused(`지시를 만든 기록이 없어 이어 갈 수 없습니다: ${id}`)
         transition(ctx, 'step', id, 'running', why)
         // 다음 tick이 새 승인을 만든다.
         if (kind === 'approval') transition(ctx, 'step', id, 'waiting', why)
@@ -261,7 +262,7 @@ export class Engine {
     return decideApproval(this.deps, this.task, approvalId, d)
   }
 
-  /** 세션이 지시를 받았다고 알렸다. */
+  /** 세션이 메시지를 받았다고 알렸다. */
   ack(workId: string, messageId: string): ToolResult {
     return ackMessage(this.deps, workId, messageId)
   }
@@ -276,7 +277,7 @@ export class Engine {
     return acceptReport(this.deps, this.task, workId, { ...a, done: 'failed' })
   }
 
-  /** 사용자가 unconfirmed 지시를 다시 보낸다. 보낼 수 없으면 이유를 던진다. */
+  /** 사용자가 unconfirmed 메시지를 다시 보낸다. 보낼 수 없으면 이유를 던진다. */
   resend(messageId: string): void {
     resendMessage(this.deps, messageId)
   }
@@ -367,6 +368,8 @@ export class Engine {
         this.doing = undefined
       }
     }
+
+    await attempt('세션 메시지', () => deliverQueued(this.deps, () => this.stopped))
 
     const orphans = db
       .prepare(

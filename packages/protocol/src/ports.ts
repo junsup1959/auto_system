@@ -36,15 +36,25 @@ export interface JobRunner {
   kill(jobId: string): Promise<void>
 }
 
+/** 세션과 주고받는 메시지의 종류. probe는 채널이 등록됐는지 확인하는 것이고, reply만 세션이 보낸다. */
+export type MessageKind = 'instruction' | 'continue' | 'cancel' | 'note' | 'answer' | 'nudge' | 'probe' | 'reply'
+
 export interface OutboundMessage {
   messageId: string
-  runId: string
-  stepId: string
+  kind: MessageKind
+  /** 실행에 딸리지 않은 메시지(probe 등)에는 없다. */
+  runId?: string
+  stepId?: string
   body: string
 }
 
 export interface SessionTransport {
-  /** 전송까지만 보장한다. 응답이 없어도 구현이 제한 시간을 두고 반드시 끝낸다. */
+  /** 전송까지만 보장한다. 상대가 읽지 않아도 구현이 5초 안에 반드시 끝낸다. 엔진은 그동안 다른 일을 하지 못한다. */
   send(workId: string, msg: OutboundMessage): Promise<void>
+  /** 세션이 물은 도구 승인에 답한다. */
+  answerPermission(workId: string, requestId: string, behavior: 'allow' | 'deny'): Promise<void>
+  /** 확인 메시지에 ack가 온 세션만 connected다. */
   status(workId: string): 'offline' | 'connected'
+  /** 지금 열린 세션의 `${instanceId}:${sessionId}`. 바뀌면 새로 연 세션이다. */
+  sessionKey(workId: string): string | undefined
 }

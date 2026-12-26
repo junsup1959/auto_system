@@ -55,7 +55,13 @@ CREATE TABLE sessions (
   status        TEXT NOT NULL,
   model         TEXT,
   context_used  INTEGER,
-  last_seen_at  INTEGER
+  last_seen_at  INTEGER,
+  -- bridge 프로세스. session_id와 함께 어느 세션인지 가린다.
+  instance_id   TEXT,
+  -- 확인 메시지에 ack가 온 시각
+  ready_at      INTEGER,
+  -- 마지막으로 받은 사용량 이벤트의 번호. 건너뛰면 빠진 것이 있다.
+  usage_seq     INTEGER
 );
 
 CREATE TABLE runs (
@@ -149,17 +155,69 @@ CREATE TABLE effects (
 );
 
 CREATE TABLE messages (
-  id         TEXT PRIMARY KEY NOT NULL,
-  work_id    TEXT NOT NULL REFERENCES works (id),
-  run_id     TEXT REFERENCES runs (id),
-  step_id    TEXT REFERENCES steps (id),
-  direction  TEXT NOT NULL,
-  body       TEXT NOT NULL,
-  state      TEXT NOT NULL,
-  sent_at    INTEGER
+  id           TEXT PRIMARY KEY NOT NULL,
+  work_id      TEXT NOT NULL REFERENCES works (id),
+  run_id       TEXT REFERENCES runs (id),
+  step_id      TEXT REFERENCES steps (id),
+  kind         TEXT NOT NULL,
+  direction    TEXT NOT NULL,
+  body         TEXT NOT NULL,
+  state        TEXT NOT NULL,
+  sent_at      INTEGER,
+  -- ack한 세션(instance_id:session_id)
+  session_key  TEXT,
+  nudged_at    INTEGER,
+  -- 답을 못 받은 요청을 다시 보내도 메시지는 하나다.
+  request_id   TEXT UNIQUE,
+  created_at   INTEGER NOT NULL
 );
 
 CREATE INDEX messages_by_run ON messages (run_id);
+CREATE INDEX messages_by_step ON messages (step_id);
+-- 엔진이 1초마다 보낼 메시지와 ack를 기다리는 메시지를 찾는다.
+CREATE INDEX messages_by_state ON messages (state);
+
+CREATE TABLE subagent_runs (
+  id          TEXT PRIMARY KEY NOT NULL,
+  run_id      TEXT NOT NULL REFERENCES runs (id),
+  agent_id    TEXT NOT NULL,
+  agent_type  TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  started_at  INTEGER,
+  ended_at    INTEGER
+);
+
+-- 사용자가 터미널에서 직접 시킨 일은 실행과 단계가 없다.
+CREATE TABLE tool_calls (
+  id          TEXT PRIMARY KEY NOT NULL,
+  work_id     TEXT NOT NULL REFERENCES works (id),
+  run_id      TEXT REFERENCES runs (id),
+  step_id     TEXT REFERENCES steps (id),
+  agent_id    TEXT,
+  name        TEXT NOT NULL,
+  input       TEXT,
+  output      TEXT,
+  status      TEXT NOT NULL,
+  started_at  INTEGER,
+  ended_at    INTEGER
+);
+
+-- 토큰 수. 업무를 영구 삭제해도 남긴다.
+CREATE TABLE usage (
+  id              TEXT PRIMARY KEY NOT NULL,
+  work_id         TEXT NOT NULL REFERENCES works (id),
+  run_id          TEXT REFERENCES runs (id),
+  step_id         TEXT REFERENCES steps (id),
+  source          TEXT NOT NULL,
+  agent_name      TEXT,
+  model           TEXT,
+  input           INTEGER NOT NULL,
+  output          INTEGER NOT NULL,
+  cache_read      INTEGER NOT NULL,
+  cache_creation  INTEGER NOT NULL,
+  request_id      TEXT UNIQUE,
+  at              INTEGER NOT NULL
+);
 
 CREATE TABLE leases (
   name        TEXT PRIMARY KEY NOT NULL,

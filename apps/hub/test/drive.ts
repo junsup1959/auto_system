@@ -129,7 +129,7 @@ export function weeklyReport(scenario: Scenario = {}) {
         writeFileSync(outFile('report.md'), mine.content)
         mine.step = 'written'
       }
-      const report = { runId: msg.runId, stepId: msg.stepId, outputs: ['report.md'], summary: '다 썼습니다' }
+      const report = { runId: msg.runId!, stepId: msg.stepId!, outputs: ['report.md'], summary: '다 썼습니다' }
       const reply = await call(() => h.engine.completeStep(workId, report))
       if (!reply) return true
       expect(reply.answer).toEqual({ ok: true })

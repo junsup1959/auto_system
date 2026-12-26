@@ -1,0 +1,87 @@
+// 업무 세션의 bridge, hook과 Hub 사이의 규격. WebSocket의 메시지와 도구, hook의 입력이다.
+// 모르는 키는 버린다. 세션은 연 때의 bridge를 계속 쓰므로 새 버전의 Hub와도 이어져야 한다.
+import { z } from 'zod'
+
+export const SESSION_PROTOCOL = 1
+
+const id = z.string().min(1)
+
+/** bridge -> Hub */
+export const bridgeMessageSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('hello'),
+    protocol: z.int(),
+    /** bridge 프로세스마다 다르다. */
+    instanceId: id,
+    sessionId: id,
+    pid: z.int(),
+    /** Claude와 협상한 MCP 개정판 */
+    negotiated: z.string(),
+  }),
+  z.object({
+    type: z.literal('call'),
+    /** 다시 연결하면 같은 id로 다시 보낸다. */
+    id,
+    // 모르는 도구와 틀린 입력은 연결을 끊지 않고 result로 답하도록 여기서 거르지 않는다.
+    tool: z.string(),
+    args: z.record(z.string(), z.unknown()),
+  }),
+  z.object({
+    type: z.literal('permission_request'),
+    id,
+    requestId: id,
+    toolName: z.string(),
+    description: z.string(),
+    inputPreview: z.string(),
+  }),
+])
+
+/** Hub -> bridge */
+export const hubMessageSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('result'), id, ok: z.boolean(), text: z.string() }),
+  z.object({
+    type: z.literal('message'),
+    content: z.string(),
+    // 채널의 meta로 그대로 넘긴다. 키는 영문자, 숫자, 밑줄만, 값은 글자만 된다(9.2).
+    meta: z.object({
+      message_id: id,
+      // 새 버전의 Hub가 종류를 더해도 세션에 전해야 하므로 글자로 받는다.
+      kind: z.string(),
+      run_id: id.optional(),
+      step_id: id.optional(),
+    }),
+  }),
+  z.object({ type: z.literal('verdict'), requestId: id, behavior: z.enum(['allow', 'deny']) }),
+])
+
+const step = { run_id: id, step_id: id }
+
+/** bridge의 도구와 입력(9.2). 만들지 않은 도구는 넣지 않는다. */
+export const TOOL_INPUTS = {
+  ack: z.object({ message_id: id }),
+  reply: z.object({ message_id: id, text: z.string() }),
+  request_decision: z.object({ ...step, question: z.string(), options: z.array(z.string()) }),
+  complete_step: z.object({ ...step, outputs: z.array(z.string()), summary: z.string() }),
+  fail_step: z.object({ ...step, reason: z.string() }),
+}
+
+/** hook이 보내는 입력에서 Hub가 쓰는 것. 이벤트마다 있는 항목이 달라 session_id 외에는 없을 수 있다. */
+export const hookInputSchema = z.object({
+  session_id: id,
+  agent_id: z.string().optional(),
+  agent_type: z.string().optional(),
+  tool_name: z.string().optional(),
+  tool_input: z.unknown().optional(),
+  tool_response: z.unknown().optional(),
+  tool_use_id: z.string().optional(),
+  error: z.string().optional(),
+  duration_ms: z.number().optional(),
+  background_tasks: z.array(z.looseObject({ type: z.string().optional() })).optional(),
+  source: z.string().optional(),
+  reason: z.string().optional(),
+})
+
+export type BridgeMessage = z.infer<typeof bridgeMessageSchema>
+export type HubMessage = z.infer<typeof hubMessageSchema>
+export type ToolName = keyof typeof TOOL_INPUTS
+export type HookInput = z.infer<typeof hookInputSchema>

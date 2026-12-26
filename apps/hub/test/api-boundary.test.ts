@@ -36,7 +36,8 @@ beforeEach(() => {
     ctx: hub.ctx, auth, works: hub.works, engine: hub.engine, artifacts: hub.artifacts,
     settings: {
       hub: { port: 47801 }, web: { origins: ['http://localhost:47801', ORIGIN] }, workspaceRoot: hub.dirs.workspaces,
-      limits: { maxActiveSessions: 2, ackTimeoutSec: 120 },
+      limits: { maxOpenSessions: 6, maxActiveSessions: 2, maxSubagentsPerWork: 2, ackTimeoutSec: 120 },
+      sessions: { model: 'opus' },
     },
     kick: () => {}, ready: async () => ready, log: { write: (line) => void (log += line) },
   }

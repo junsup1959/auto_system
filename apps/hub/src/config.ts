@@ -12,7 +12,8 @@ export interface Settings {
   /** 브라우저가 Origin으로 보내는 모양 그대로다. */
   web: { origins: string[] }
   workspaceRoot: string
-  limits: Limits
+  limits: Limits & { maxOpenSessions: number; maxSubagentsPerWork: number }
+  sessions: { model: string }
 }
 
 /** 적힌 그대로 Origin 헤더와 비교하므로 브라우저가 보내는 모양이어야 한다. */
@@ -28,9 +29,12 @@ const settingsSchema: z.ZodType<Settings> = z.strictObject({
   }).prefault({}),
   workspaceRoot: absolutePath.default('C:/work/hub-workspaces'),
   limits: z.strictObject({
+    maxOpenSessions: z.int().positive().default(6),
     maxActiveSessions: z.int().positive().default(2),
+    maxSubagentsPerWork: z.int().positive().default(2),
     ackTimeoutSec: z.int().positive().default(120),
   }).prefault({}),
+  sessions: z.strictObject({ model: z.string().trim().min(1).default('opus') }).prefault({}),
 })
 
 /** 링크를 푼 경로. 아직 없는 부분은 적은 그대로 붙인다. */

@@ -25,7 +25,7 @@ beforeEach(() => {
       VALUES ('w', 'p', 'document', 'once', '업무', 'draft', 'external_ok', 1);
     INSERT INTO runs (id, work_id, version, trigger_kind, status, created_at) VALUES ('r', 'w', 1, 'manual', 'queued', 1);
     INSERT INTO steps (id, run_id, step_key, kind, status) VALUES ('s', 'r', 'draft', 'agent', 'pending');
-    INSERT INTO messages (id, work_id, run_id, step_id, direction, body, state) VALUES ('m', 'w', 'r', 's', 'out', '본문', 'queued');
+    INSERT INTO messages (id, work_id, run_id, step_id, kind, direction, body, state, created_at) VALUES ('m', 'w', 'r', 's', 'instruction', 'out', '본문', 'queued', 1);
     INSERT INTO approvals (id, work_id, run_id, step_id, kind, state, created_at) VALUES ('a', 'w', 'r', 's', 'step', 'pending', 1);
     INSERT INTO effects (key, run_id, action, target, state) VALUES ('e', 'r', 'file.publish', 't', 'planned');
   `)

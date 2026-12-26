@@ -116,6 +116,10 @@ export class FakeRunner implements JobRunner {
 export class FakeTransport implements SessionTransport {
   /** 실제로 나간 것만 순서대로 */
   readonly sent: { workId: string; msg: OutboundMessage }[] = []
+  /** 나간 승인 답만 순서대로 */
+  readonly verdicts: { workId: string; requestId: string; behavior: 'allow' | 'deny' }[] = []
+  /** 업무마다 지금 열린 세션. 적지 않으면 i1:s1이다. 바꾸면 세션을 새로 연 것이다. */
+  readonly keys = new Map<string, string>()
   /** true면 전송이 실패한다. */
   failing = false
   /** 내보내기 직전과 상태를 답하기 직전에 부른다. 그 순간에 일어난 일을 흉내 낸다. */
@@ -137,9 +141,18 @@ export class FakeTransport implements SessionTransport {
     this.sent.push({ workId, msg })
   }
 
+  async answerPermission(workId: string, requestId: string, behavior: 'allow' | 'deny'): Promise<void> {
+    if (this.failing) throw new Error('세션에 보낼 수 없습니다')
+    this.verdicts.push({ workId, requestId, behavior })
+  }
+
   status(workId: string): 'offline' | 'connected' {
     this.beforeStatus?.()
     return this.closed.has(workId) ? 'offline' : 'connected'
+  }
+
+  sessionKey(workId: string): string | undefined {
+    return this.closed.has(workId) ? undefined : (this.keys.get(workId) ?? 'i1:s1')
   }
 }
 

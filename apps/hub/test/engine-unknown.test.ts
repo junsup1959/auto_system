@@ -170,7 +170,7 @@ test('모르는 메시지 상태면 확인으로 넘기고 보고를 거부하�
   await h.tick()
   setMessage('future')
   const refused = { ok: false, error: expect.stringContaining('future') }
-  expect([complete(), h.engine.failStep('w', { ...report(), reason: '이유' }), h.engine.ack('w', report().stepId)]).toEqual([refused, refused, refused])
+  expect([complete(), h.engine.failStep('w', { ...report(), reason: '이유' }), h.engine.ack('w', h.transport.sent[0]!.msg.messageId)]).toEqual([refused, refused, refused])
   expect(both()).toEqual(['running', 'running'])
   await h.tick()
   expect([...both(), reason()]).toEqual(['needs_check', 'needs_check', expect.stringContaining('future')])

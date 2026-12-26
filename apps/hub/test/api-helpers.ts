@@ -18,7 +18,8 @@ export function setupApi() {
     ctx: h.ctx, auth: new Auth(h.ctx), works: h.works, engine: h.engine, artifacts: h.artifacts,
     settings: {
       hub: { port: 47801 }, web: { origins: [ORIGIN] }, workspaceRoot: h.dirs.workspaces,
-      limits: { maxActiveSessions: 2, ackTimeoutSec: 120 },
+      limits: { maxOpenSessions: 6, maxActiveSessions: 2, maxSubagentsPerWork: 2, ackTimeoutSec: 120 },
+      sessions: { model: 'opus' },
     },
     kick, ready: async () => ({ problems: [] }),
   }

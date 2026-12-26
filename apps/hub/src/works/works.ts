@@ -527,6 +527,9 @@ export class Works {
         db.prepare('UPDATE works SET purged_at = ? WHERE id = ?').run(clock.now(), workId)
         db.prepare(`UPDATE work_versions SET definition = '' WHERE work_id = ?`).run(workId)
         db.prepare(`UPDATE messages SET body = '' WHERE work_id = ?`).run(workId)
+        // 사용량은 내용이 없는 숫자라 남긴다.
+        db.prepare('DELETE FROM tool_calls WHERE work_id = ?').run(workId)
+        db.prepare('DELETE FROM subagent_runs WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)').run(workId)
         db.prepare('UPDATE runs SET request = NULL WHERE work_id = ?').run(workId)
         db.prepare('UPDATE steps SET result = NULL, feedback = NULL WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)').run(workId)
         db.prepare(`UPDATE artifacts SET path = '' WHERE run_id IN (SELECT id FROM runs WHERE work_id = ?)`).run(workId)

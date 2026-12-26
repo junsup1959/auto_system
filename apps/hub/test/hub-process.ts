@@ -17,16 +17,22 @@ class FakeSession implements SessionTransport {
   async send(workId: string, msg: OutboundMessage): Promise<void> {
     // 실제 세션처럼 send가 끝난 뒤에 답한다.
     setImmediate(() => {
-      const out = join(workspaceRoot, workId, 'runs', msg.runId, 'out')
+      const out = join(workspaceRoot, workId, 'runs', msg.runId!, 'out')
       must(engine.ack(workId, msg.messageId))
       writeFileSync(join(out, 'report.md'), `이번 주 합계: ${readFileSync(join(out, 'total.txt'), 'utf8')}`)
-      must(engine.completeStep(workId, { runId: msg.runId, stepId: msg.stepId, outputs: ['report.md'], summary: '다 썼습니다' }))
+      must(engine.completeStep(workId, { runId: msg.runId!, stepId: msg.stepId!, outputs: ['report.md'], summary: '다 썼습니다' }))
       hub.kick()
     })
   }
 
+  async answerPermission(): Promise<void> {}
+
   status(): 'connected' {
     return 'connected'
+  }
+
+  sessionKey(): string {
+    return 'i1:s1'
   }
 }
 
