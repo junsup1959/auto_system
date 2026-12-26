@@ -19,7 +19,7 @@ Claude Code가 이 문서를 읽고 구현한다. 기준일은 2026-12-24이다.
 | [확정] | 업무끼리 협업 가능 |
 | [확정] | Windows에 로그인하면 업무 세션을 자동으로 엶 |
 | [확정] | 이미 열린 Claude CLI 세션과 통신, 웹과 모바일 지원. 모바일은 앱 설치 없이 일반 웹을 사용 |
-| [확정] | 웹은 공인 IP로 직접 접속하고 HTTPS는 사설 인증서를 사용. VPN과 터널 서비스는 쓰지 않음 |
+| [확정] | 웹은 공인 IP로 직접 접속하고 HTTPS는 사용자가 직접 만든 인증서를 사용. 접속하는 쪽 IP는 제한하지 않음. VPN과 터널 서비스는 쓰지 않음 |
 | [확정] | 알림은 Discord로 받음. 이후 각 파트장을 Discord 봇으로 연계 |
 | [확정] | Git 저장소의 remote는 로컬 파일 경로(bare 저장소)로 관리. 별도 Git 서버나 PR 도구는 쓰지 않음 |
 | [확정] | 리뷰와 병합 판단을 파트장(업무 담당 Claude)에게 맡길 수 있음 |
@@ -70,7 +70,7 @@ flowchart TB
     DC["Discord"]
   end
   subgraph PC["Windows PC"]
-    P["Caddy (HTTPS, 사설 인증서)"]
+    P["Caddy (HTTPS, 직접 만든 인증서)"]
     SV["Supervisor"]
     subgraph Hub["Hub"]
       API["API와 인증"]
@@ -153,7 +153,7 @@ flowchart TB
 | D10 | Discord 봇 토큰과 연결은 Hub만 관리하고 Claude 세션에 직접 붙이지 않음 | 승인 규칙, 기록, 비밀값 처리를 한곳에서 유지 | 세션마다 Claude Code의 Discord 채널 플러그인 사용(Hub의 승인과 기록을 거치지 않음) |
 | D11 | 배포와 되돌리기는 Hub 밖의 작은 Supervisor가 담당 | Hub가 고장 나도 복구할 주체가 남음 | Hub가 자기 자신을 재시작 |
 | D12 | 스크립트와 테스트는 별도 Runner 프로세스에서 실행 | Hub를 교체해도 실행 중인 작업이 죽지 않음 | Hub의 자식 프로세스로 실행 |
-| D13 | 웹은 공인 IP와 사설 인증서 HTTPS로 직접 공개 | 도메인, VPN 앱, 외부 중계 서비스가 필요 없음 | VPN, Cloudflare Tunnel, 암호화하지 않는 HTTP |
+| D13 | 웹은 공인 IP와 직접 만든 인증서의 HTTPS로 공개 | 도메인, VPN 앱, 외부 중계 서비스가 필요 없음 | VPN, Cloudflare Tunnel, 암호화하지 않는 HTTP |
 
 ---
 
@@ -968,9 +968,11 @@ sequenceDiagram
 ```
 
 - **공개 범위:** 공유기에서 웹 포트 1개만 Caddy로 포워딩하고 Windows 방화벽도 이 포트만 연다. Hub, Caddy 관리 주소, 로컬 전용 주소(`/session`, `/hooks`, `/internal`, `/triggers`)는 `127.0.0.1`에만 열고 포워딩하지 않는다. 80번 포트와 HTTP 접속은 열지 않는다.
-- **인증서:** Caddy의 내부 인증 기관이 공인 IP용 인증서를 만들고 자동으로 갱신한다(`tls internal`). 브라우저는 IP 주소로 접속할 때 서버 이름(SNI)을 보내지 않으므로 `default_sni`에 공인 IP를 지정한다. [검증]
-- **기기 등록:** 사용할 기기마다 Caddy 루트 인증서를 한 번 설치한다. 인증서 파일은 PC에서 직접 옮긴다. 설치하지 않으면 브라우저 경고가 뜨고, 경고를 무시하면 중간에서 가로채는 가짜 서버를 구분할 수 없다. 루트 키는 기기로 옮기지 않는다.
-- **주소 등록:** 공인 IP와 포트를 설정에 등록한다. 인증서와 `Host`, `Origin` 검사(14장)가 이 값을 기준으로 한다. 통신사가 IP를 바꾸면 설정을 고치고 Caddy에 다시 반영한다. 루트 인증서는 그대로이므로 기기에 다시 설치하지 않는다.
+- **접속하는 쪽:** 어느 IP에서 오든 받는다. Caddy는 모든 네트워크 인터페이스에서 듣고(`bind`를 쓰지 않는다) IP로 거르지 않는다. 막는 것은 로그인(비밀번호와 TOTP)과 시도 제한이다. Hub의 `127.0.0.1`은 Caddy를 거치지 않고 Hub에 바로 붙지 못하게 하는 것이지 사용자의 IP를 제한하는 것이 아니다.
+- **인증서:** 사용자가 직접 만든 인증서와 키 파일(PEM)을 Caddy에 준다(`tls <인증서> <키>`). Caddy가 인증서를 만들지 않게 `tls internal`은 쓰지 않고 `auto_https off`로 둔다. 인증서의 SAN에는 접속 주소인 공인 IP가 들어 있어야 한다. 브라우저는 IP 주소로 접속할 때 서버 이름(SNI)을 보내지 않으므로 `default_sni`에 공인 IP를 지정한다. [검증]
+- **인증서 갱신:** Caddy는 직접 준 인증서를 갱신하지 않고 파일이 바뀐 것도 알아채지 못한다. 새 파일로 바꾼 뒤 `caddy reload --force`로 다시 읽힌다. 만료 30일 전부터 화면에 알린다. [기본값]
+- **기기 등록:** 사용할 기기마다 이 인증서(직접 만든 인증 기관으로 서명했으면 그 루트 인증서)를 신뢰하도록 한 번 설치한다. 설치하지 않으면 브라우저 경고가 뜨고, 경고를 무시하면 중간에서 가로채는 가짜 서버를 구분할 수 없다. 키 파일은 기기로 옮기지 않는다.
+- **서버 주소 등록:** 이 서버를 여는 주소(공인 IP와 포트)를 설정의 `web.origins`에 등록한다. 접속을 허용할 IP의 목록이 아니다. `Host`, `Origin` 검사(14장)가 이 값을 기준으로 해서, 다른 사이트의 화면이 이 서버를 몰래 부르는 것을 막는다. 통신사가 공인 IP를 바꾸면 이 값을 고치고, 새 IP가 SAN에 든 인증서로 바꾼다.
 - **같은 네트워크에서 접속:** 공유기가 내부에서 공인 IP로 돌아오는 접속(NAT loopback)을 지원하지 않으면 PC의 내부 IP도 설정에 함께 등록한다.
 - **전제 조건:** 통신사가 공인 IP를 여러 가입자와 공유시키면(CGNAT) 포트 포워딩이 되지 않는다. 4단계를 시작할 때 먼저 확인하고, 안 되면 멈추고 사용자에게 알린다. [검증]
 
@@ -1067,7 +1069,7 @@ interface LeadChannel {
 | 계정 탈취 | 비밀번호(Argon2id)와 TOTP 필수, IP별·계정별 시도 제한과 실패 시 Discord 알림, `HttpOnly`·`Secure`·`SameSite=Strict` 쿠키 |
 | 로컬 요청 위조 | 모든 HTTP와 WS에서 `Host`, `Origin` 검사 |
 | Caddy 관리 주소 악용 | 관리 주소는 기본값인 로컬 주소(`localhost:2019`)에만 두고 `enforce_origin`을 켠다. 웹 페이지의 교차 출처 요청으로 설정이 바뀌던 취약점(CVE-2026-27589)이 고쳐진 2.11.1 이상을 쓴다 |
-| 내부 인증서의 루트 키 유출 | 기기가 Caddy 루트 인증서를 신뢰하면, 루트 키를 얻은 사람이 어떤 사이트의 인증서든 만들어 그 기기를 속일 수 있다. 루트 키가 든 `caddy/` 폴더(16.2)를 세션의 거부 규칙에 넣고, 유출이 의심되면 기기에서 루트 인증서를 지우고 새로 만든다 |
+| 인증서 키 유출 | 서버 키를 얻은 사람은 이 서버인 척할 수 있고, 직접 만든 인증 기관의 키를 얻은 사람은 어떤 사이트의 인증서든 만들어 그 기기를 속일 수 있다. 서버 키가 든 `caddy/` 폴더(16.2)를 세션의 거부 규칙에 넣는다. 인증 기관의 키는 Caddy에 필요 없으므로 운영 폴더에 두지 않는다. 유출이 의심되면 기기에서 인증서를 지우고 새로 만든다 |
 | 문서나 웹에 숨은 지시 | 자료는 신뢰하지 않음. 외부 반영은 등록된 대상과 승인 규칙으로만 가능 |
 | 업무 사칭 | 업무마다 다른 토큰. 다른 업무의 메시지는 `source_work`로 표시 |
 | 프로젝트 간 유출 | 연결을 승인한 프로젝트끼리만 공유. 다른 프로젝트 경로는 거부 |
@@ -1147,12 +1149,12 @@ C:/hub/
 ├─ data/                  # DB, 산출물 사본, 로그. 버전과 분리
 ├─ works/                 # 업무 정의. 소스 저장소와 별개의 Git 저장소 (8.1)
 ├─ config/                # settings.yaml(hub.port, web.origins, workspaceRoot, limits) 등 운영 설정. 버전과 분리
-├─ caddy/                 # Caddy 설정과 내부 인증서 저장소(루트 키 포함)
+├─ caddy/                 # Caddy 설정과 직접 만든 인증서, 키 파일
 ├─ .run/                  # 세션별 생성 설정과 업무 토큰
 └─ state.json             # Supervisor의 현재 버전과 이전 버전
 ```
 
-- bridge와 hook은 Hub의 포트가 아니라 Caddy의 고정 로컬 주소에 연결한다. 로컬 전용 주소는 외부 주소와 분리한다. Caddy의 인증서 저장 위치는 운영 폴더의 `caddy/`로 지정한다.
+- bridge와 hook은 Hub의 포트가 아니라 Caddy의 고정 로컬 주소에 연결한다. 로컬 전용 주소는 외부 주소와 분리한다. 인증서와 키 파일은 운영 폴더의 `caddy/`에 둔다.
 - 개발용 저장소와 운영 폴더는 완전히 나눈다. Claude는 worktree만 고치고 운영 폴더에는 접근하지 않는다. 작업 공간(8장)도 운영 폴더 밖에 둔다.
 - Supervisor는 Windows 로그인 때 작업 스케줄러로 시작하고, Supervisor가 죽으면 작업 스케줄러가 다시 띄운다. Supervisor는 Caddy, Hub, Runner가 죽으면 다시 띄운다. Hub가 60초 안에 3번 죽으면 재시작을 멈추고 직전 버전으로 돌아간다.
 - Hub와 Runner는 Supervisor가 끝나도 함께 끝나지 않게 띄운다. Supervisor가 다시 뜨거나 교체돼도(`update-supervisor.ps1`) 실행 중인 Hub와 Runner를 끄지 않고, `state.json`과 실행 중인 프로세스를 대조해 이어받는다.
@@ -1271,7 +1273,7 @@ Hub가 응답하지 않아도 PC에서 `hubctl status`, `hubctl rollback`으로 
 | Discord | `discord.js` |
 | 업무 스크립트 | Python 또는 PowerShell |
 | Git | 로컬 bare 저장소, Git for Windows |
-| HTTPS | Caddy 2.11.1 이상. 내부 인증 기관이 만든 사설 인증서 |
+| HTTPS | Caddy 2.11.1 이상. 사용자가 직접 만든 인증서 |
 | 비밀값 저장 | Windows 자격 증명 관리자. `@napi-rs/keyring`(`keytar`는 2022년에 보관 처리되어 쓰지 않음) |
 | 테스트 | Vitest, Playwright |
 
@@ -1337,7 +1339,7 @@ bare 저장소 초기 설정, 개발 유형, 병합 요청, 리뷰, 병합, 되�
 완료 기준: 예약 업무가 5회 연속 수정 없이 승인된 뒤에야 지정한 폴더 저장의 자동 실행을 켤 수 있다. 켠 뒤에는 그 동작만 승인 없이 실행된다. 검증이 실패하면 승인 방식으로 돌아온다. PC를 재부팅하고 Windows에 로그인만 하면 모든 업무 세션이 한 개씩 열리고 `ack`가 온다.
 
 ### 4단계: 휴대폰 웹과 Discord
-반응형 화면, 공인 IP HTTPS 공개(포트 포워딩, 기기에 사설 루트 인증서 설치), Discord 알림, 질문 답변, 버튼 승인, `shared` 방식의 업무 스레드
+반응형 화면, 공인 IP HTTPS 공개(포트 포워딩, 기기에 직접 만든 인증서 설치), Discord 알림, 질문 답변, 버튼 승인, `shared` 방식의 업무 스레드
 완료 기준: 휴대폰 데이터 통신으로 공인 IP에 접속해 인증서 경고 없이 로그인하고 승인할 수 있다. 외부에서는 로컬 전용 주소에 접근할 수 없다. 집이나 회사 밖에서 Discord 알림을 받고 질문에 답하고 병합을 승인할 수 있다. 다른 Discord 계정이 누른 버튼은 거부되고, 웹에서 먼저 처리한 승인은 Discord에서도 닫힌다.
 
 ### 5단계: 자기 수정과 무중단 배포
@@ -1446,7 +1448,8 @@ ARCHITECTURE.md를 끝까지 읽어. 이 문서가 기준이다.
 - Node.js의 Windows `.cmd` 실행: https://nodejs.org/api/child_process.html#spawning-bat-and-cmd-files-on-windows
 - Git 보안(저장소 설정과 hook): https://git-scm.com/docs/git#_security
 - Caddy 관리 주소 설정: https://caddyserver.com/docs/caddyfile/options#admin
-- Caddy 사설 인증서: https://caddyserver.com/docs/automatic-https#local-https
+- Caddy에 직접 만든 인증서 쓰기: https://caddyserver.com/docs/caddyfile/directives/tls
+- Caddy 인증서 다시 읽기: https://caddyserver.com/docs/command-line#caddy-reload
 - Caddy `default_sni`: https://caddyserver.com/docs/caddyfile/options#default-sni
 - Discord Gateway: https://docs.discord.com/developers/events/gateway
 - Discord 버튼과 응답: https://docs.discord.com/developers/interactions/receiving-and-responding
