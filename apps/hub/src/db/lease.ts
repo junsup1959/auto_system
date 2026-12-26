@@ -11,7 +11,7 @@ export interface Ctx {
   db: Db
   lease: Lease
   clock: Clock
-  /** writeTx가 커밋한 뒤 부른다. */
+  /** writeTx가 커밋한 뒤 부른다. 동기 함수여야 한다. promise는 기다리지 않아 거부가 잡히지 않는다. */
   onCommit?: () => void
 }
 

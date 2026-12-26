@@ -4,6 +4,7 @@ import type { RunStatus, WorkDefinition, WorkStatus } from '@hub/protocol'
 import { resolveInside } from '../../artifacts/store.ts'
 import { appendEvent } from '../../db/events.ts'
 import type { Ctx } from '../../db/lease.ts'
+import { Refused } from '../../errors.ts'
 import { InvalidDefinition } from '../../works/works.ts'
 import type { EngineDeps } from '../engine.ts'
 import { rewind, type StepRow } from '../graph.ts'
@@ -88,8 +89,8 @@ export const outputOf = (step: Step): string | undefined => ('output' in step ? 
 /** 단계의 산출물 경로. 링크로 실행 폴더를 벗어나면 오류다. */
 export const outputPath = (dir: string, output: string): string => resolveInside(dir, `out/${output}`)
 
-/** 산출물 파일을 읽거나 보관하지 못했다. 원본이 잠겼거나 디스크가 모자란 것 등이다. */
-export class StoreError extends Error {
+/** 산출물 파일을 읽거나 보관하지 못했다. 원본이 잠겼거나 디스크가 모자란 것 등이다. 고치고 다시 할 수 있어 이유를 보여 준다. */
+export class StoreError extends Refused {
   constructor(output: string, cause: unknown) {
     super(`산출물을 보관하지 못했습니다: ${output} (${(cause as Error).message})`, { cause })
     this.name = 'StoreError'

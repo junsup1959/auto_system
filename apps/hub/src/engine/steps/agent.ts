@@ -9,7 +9,7 @@ import type { ToolResult } from '../engine.ts'
 import type { StepRow } from '../graph.ts'
 import { ForbiddenTransition, isEnded, isKnownStatus, transition } from '../transition.ts'
 import {
-  type Deps, failStep, latestSteps, needsCheck, outputOf, outputPath, type RunRow, type Step, type StepHandler, StoreError,
+  type Deps, failStep, latestSteps, needsCheck, outputOf, outputPath, type RunRow, type Step, type StepHandler,
   storeOutput, type Task, unreadable, UnsupportedStep,
 } from './handler.ts'
 
@@ -303,9 +303,8 @@ function answer(ctx: Ctx, work: () => void): ToolResult {
     return OK
   } catch (error) {
     // 허용하지 않는 전이는 위에서 상태를 확인했으므로 버그다. 세션의 잘못으로 답하지 않고 던진다.
-    const refused = error instanceof Refused && !(error instanceof ForbiddenTransition)
-    // 파일 오류는 세션이 고치고 다시 보고할 수 있다.
-    if (refused || error instanceof StoreError) return { ok: false, error: error.message }
+    // 파일 오류(StoreError)도 Refused다. 세션이 고치고 다시 보고할 수 있다.
+    if (error instanceof Refused && !(error instanceof ForbiddenTransition)) return { ok: false, error: error.message }
     const reason = unreadable(error)
     if (reason !== undefined) return { ok: false, error: reason }
     throw error

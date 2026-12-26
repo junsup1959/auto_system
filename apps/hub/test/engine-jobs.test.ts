@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { LeaseLostError, writeTx } from '../src/db/lease.ts'
+import { Refused } from '../src/errors.ts'
 import { type Hub, setupHub } from './fakes.ts'
 
 let h: Hub
@@ -505,6 +506,23 @@ test('needs_check를 성공으로 확정하려면 산출물이 있어야 하고,
   expect([h.run(), h.step('a'), h.step('b')]).toEqual(['running', 'succeeded', 'running'])
   await expect(h.engine.resolveStep(stepId, 'succeeded')).rejects.toThrow()
   await expect(h.engine.resolveStep(h.stepRow('b').id, 'failed')).rejects.toThrow()
+})
+
+test('확정할 때 산출물을 보관하지 못하면 이유를 알리고 그대로 두어 다시 확정할 수 있다', async () => {
+  const { stepId } = await toNeedsCheck(scriptOnly)
+  writeFileSync(join(h.runDir('w'), 'out', 'a.txt'), '확인함')
+  const busy = Object.assign(new Error('EBUSY: 사용 중'), { code: 'EBUSY' })
+  vi.spyOn(h.artifacts, 'put').mockImplementationOnce(() => { throw busy })
+  const state = () => [h.run(), h.step('a'), h.stepRow('a').result, jobRow(stepId), artifacts(), h.events('step.status').length]
+  const before = state()
+
+  const error = await h.engine.resolveStep(stepId, 'succeeded').catch((e: unknown) => e)
+  expect(error).toBeInstanceOf(Refused)
+  expect((error as Error).message).toContain('EBUSY')
+  expect(state()).toEqual(before)
+
+  await h.engine.resolveStep(stepId, 'succeeded')
+  expect([h.step('a'), artifacts().length]).toEqual(['succeeded', 1])
 })
 
 test('needs_check를 실패로 확정하면 onFail 없이 실행이 끝난다', async () => {
