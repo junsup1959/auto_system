@@ -4,6 +4,22 @@ import { z } from 'zod'
 
 export const SESSION_PROTOCOL = 1
 
+/** Hub가 /session 연결을 닫을 때의 코드. 1001은 Hub가 꺼지는 중, 1009는 1MB를 넘은 메시지, 1011은 내부 오류다. */
+export const SESSION_CLOSE = {
+  /** 읽을 수 없거나 순서가 틀린 메시지(hello 앞의 call 등) */
+  unreadable: 4400,
+  /** 토큰이 더는 통하지 않는다. 다시 연결하기 전에 토큰 파일을 새로 읽는다. */
+  revoked: 4401,
+  /** 연결하고 hello를 보내지 않았다. */
+  noHello: 4408,
+  /** 다른 세션이 이 업무를 맡고 있다. */
+  taken: 4409,
+  /** 같은 bridge의 새 연결로 바뀌었다. */
+  replaced: 4410,
+  /** Hub가 모르는 SESSION_PROTOCOL이다. */
+  protocol: 4426,
+} as const
+
 const id = z.string().min(1)
 
 /** bridge -> Hub */

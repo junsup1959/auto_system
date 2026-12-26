@@ -1,0 +1,496 @@
+// 업무 세션의 bridge와 맺은 연결(/session). 연결은 메모리에, 어느 세션이고 확인을 마쳤는지는 sessions에 둔다.
+// Claude는 등록되지 않은 채널의 메시지를 말없이 버린다. 확인 메시지에 ack가 온 세션만 connected로 본다(9.3).
+import { createHash } from 'node:crypto'
+import {
+  type BridgeMessage, bridgeMessageSchema, type HubMessage, type OutboundMessage, SESSION_CLOSE, SESSION_PROTOCOL, type SessionState,
+  type SessionTransport, TOOL_INPUTS, type ToolName,
+} from '@hub/protocol'
+import { WebSocket } from 'ws'
+import type { z } from 'zod'
+import { appendEvent } from '../db/events.ts'
+import { type Ctx, LeaseLostError, writeTx } from '../db/lease.ts'
+import type { Engine, ToolResult } from '../engine/engine.ts'
+import { NO_SESSION } from '../engine/messages.ts'
+import { queueMessage } from '../engine/queue.ts'
+import { transition } from '../engine/transition.ts'
+
+/** 살아 있는지 확인하는 간격. 두 번 답이 없으면 끊으므로 멈춘 세션은 20~30초 뒤에 자리를 내놓는다. */
+const PING_MS = 10_000
+const MAX_MISSED = 2
+/** SessionTransport의 5초보다 짧게 둔다. */
+const SEND_MS = 4000
+/** last_seen_at을 쓰는 가장 짧은 간격 */
+const SEEN_MS = 10_000
+/** 업무마다 기억하는 답의 수와 답 하나, 요청 id의 글자 수. 업무 하나에 2 MB쯤이 상한이다. bridge는 요청을 60초까지만 다시 보낸다. */
+const MAX_RESULTS = 1000
+const MAX_RESULT = 2000
+const MAX_CALL_ID = 200
+
+const PROBE = '이 세션이 채널의 메시지를 받는지 Hub가 확인하는 메시지다. 이 메시지의 message_id로 `ack`만 부르고 다른 일은 하지 않는다.'
+
+const DONE: Record<Exclude<ToolName, 'reply'>, string> = {
+  ack: '수신을 확인했습니다',
+  request_decision: '질문을 등록했습니다. 답은 채널로 옵니다. 답이 올 때까지 이 단계를 더 하지 마세요',
+  complete_step: '완료 보고를 받았습니다',
+  fail_step: '실패 보고를 받았습니다',
+}
+
+type Call = Extract<BridgeMessage, { type: 'call' }>
+type Result = Pick<Extract<HubMessage, { type: 'result' }>, 'ok' | 'text'>
+
+/** 소켓 하나. session은 hello를 받아들인 뒤에 있다. */
+interface Conn {
+  workId: string
+  ws: WebSocket
+  /** 연결할 때의 토큰이 아직 통하는가 */
+  allowed(): boolean
+  /** 끊기로 한 뒤에 온 메시지는 처리하지 않는다. */
+  open: boolean
+  /** 마지막 pong 뒤에 보낸 ping의 수 */
+  missed: number
+  /** hello를 기다리며 지나간 확인의 수 */
+  waited: number
+  session?: {
+    instanceId: string
+    sessionId: string
+    state: Exclude<SessionState, 'offline'>
+    /** ack를 기다리는 확인 메시지 */
+    probe?: { id: string; sentAt: number }
+    /** SessionEnd가 왔다. 곧 끊기거나 새 세션이 시작된다. pinged면 그 뒤에 ping을 보냈다. */
+    ended?: { pinged: boolean }
+  }
+}
+
+interface SessionRow {
+  status: string
+  session_id: string | null
+  instance_id: string | null
+  ready_at: number | null
+}
+
+export interface ChannelOptions {
+  ctx: Ctx
+  ackTimeoutSec: number
+  /** 엔진도 이 transport를 받아 만들므로 부를 때 가져온다. */
+  engine(): Pick<Engine, 'ack' | 'askDecision' | 'completeStep' | 'failStep' | 'sessionChanged'>
+  /** 엔진이 바로 다음 일을 하게 한다. */
+  kick(): void
+  log(what: string, error?: unknown): void
+  /** 시험만 줄인다. */
+  sendMs?: number | undefined
+}
+
+export class ChannelTransport implements SessionTransport {
+  private readonly opts: ChannelOptions
+  private readonly ctx: Ctx
+  /** 끊기로 하지 않은 모든 연결 */
+  private readonly conns = new Set<Conn>()
+  /** 업무마다 hello를 받아들인 연결 하나 */
+  private readonly links = new Map<string, Conn>()
+  /** 업무마다 마지막 bridge에 준 답. 다시 연결해 같은 요청을 보내면 같은 답을 준다. */
+  private readonly results = new Map<string, { instanceId: string; byCall: Map<string, { request: string; result: Result }> }>()
+  private readonly seenAt = new Map<string, number>()
+  private readonly timer: NodeJS.Timeout
+  private rechecking = false
+  private isClosed = false
+
+  /** lease를 얻은 뒤에 만든다. 앞의 Hub가 남긴 상태를 offline으로 바꾼다. */
+  constructor(opts: ChannelOptions) {
+    this.opts = opts
+    this.ctx = opts.ctx
+    const left = this.ctx.db.prepare("SELECT work_id FROM sessions WHERE status <> 'offline'").pluck().all() as string[]
+    if (left.length > 0) {
+      writeTx(this.ctx, () => {
+        for (const workId of left) transition(this.ctx, 'session', workId, 'offline', { reason: 'Hub가 다시 시작했습니다' })
+      })
+    }
+    this.timer = setInterval(() => this.check(), PING_MS)
+    this.timer.unref()
+  }
+
+  get closed(): boolean {
+    return this.isClosed
+  }
+
+  // SessionTransport
+
+  async send(workId: string, msg: OutboundMessage): Promise<void> {
+    const meta = {
+      message_id: msg.messageId, kind: msg.kind,
+      ...(msg.runId !== undefined && { run_id: msg.runId }), ...(msg.stepId !== undefined && { step_id: msg.stepId }),
+    }
+    await this.post(this.connected(workId), { type: 'message', content: msg.body, meta })
+  }
+
+  async answerPermission(workId: string, requestId: string, behavior: 'allow' | 'deny'): Promise<void> {
+    await this.post(this.connected(workId), { type: 'verdict', requestId, behavior })
+  }
+
+  status(workId: string): 'offline' | 'connected' {
+    return this.detail(workId) === 'connected' ? 'connected' : 'offline'
+  }
+
+  sessionKey(workId: string): string | undefined {
+    const session = this.links.get(workId)?.session
+    return session && `${session.instanceId}:${session.sessionId}`
+  }
+
+  detail(workId: string): SessionState {
+    const session = this.links.get(workId)?.session
+    return !session || session.ended ? 'offline' : session.state
+  }
+
+  /** 상태와 관계없이 열려 있는 연결의 수 */
+  openCount(): number {
+    return this.conns.size
+  }
+
+  // 연결
+
+  /** allowed는 연결할 때 확인한 토큰이 아직 이 업무의 것인지 답한다. 메시지마다 묻는다. */
+  attach(workId: string, socket: WebSocket, allowed: () => boolean = () => true): void {
+    if (this.isClosed) return socket.close(1001)
+    const conn: Conn = { workId, ws: socket, allowed, open: true, missed: 0, waited: 0 }
+    this.conns.add(conn)
+    socket.on('message', (data, isBinary) => this.guard(conn, () => this.receive(conn, isBinary ? undefined : String(data))))
+    socket.on('pong', () => this.guard(conn, () => this.ponged(conn)))
+    socket.on('close', () => this.drop(conn))
+    // 너무 큰 메시지(1009)나 끊긴 연결이다. ws가 연결을 닫는다.
+    socket.on('error', () => {})
+  }
+
+  /** 커밋한 뒤에 부른다. 토큰이 통하지 않게 된 연결을 곧 닫는다. */
+  recheck(): void {
+    if (this.rechecking || this.conns.size === 0) return
+    this.rechecking = true
+    setImmediate(() => {
+      this.rechecking = false
+      for (const conn of [...this.conns]) this.guard(conn, () => void this.permitted(conn))
+    })
+  }
+
+  /** 모든 연결을 1001로 닫고 더 받지 않는다. 세션이 떠난 것이 아니므로 실행의 상태는 그대로 둔다. */
+  close(): void {
+    this.isClosed = true
+    clearInterval(this.timer)
+    for (const conn of [...this.conns]) this.drop(conn, 1001)
+  }
+
+  /** 한 연결에서 난 오류가 다른 연결이나 Hub에 번지지 않게 한다. */
+  private guard(conn: Conn, work: () => void): void {
+    if (!conn.open) return
+    try {
+      work()
+    } catch (error) {
+      const lost = error instanceof LeaseLostError
+      if (!lost) this.opts.log(`세션의 연결을 처리하지 못해 끊습니다: ${conn.workId}`, error)
+      // 답하지 않은 요청은 bridge가 다시 연결해 보낸다. lease를 잃었으면 새 Hub가 받는다.
+      this.drop(conn, lost ? 1001 : 1011)
+    }
+  }
+
+  private permitted(conn: Conn): boolean {
+    if (conn.allowed()) return true
+    this.drop(conn, SESSION_CLOSE.revoked)
+    return false
+  }
+
+  /** 더는 쓰지 않는다. code가 없으면 이미 끊긴 것이고, 'cut'은 닫기에 답하지 않을 상대라 바로 끊는다. */
+  private drop(conn: Conn, code?: number | 'cut'): void {
+    if (!conn.open) return
+    conn.open = false
+    this.conns.delete(conn)
+    if (code === 'cut') conn.ws.terminate()
+    else if (code !== undefined) conn.ws.close(code)
+    if (this.links.get(conn.workId) !== conn) return
+    this.links.delete(conn.workId)
+    if (this.isClosed) return
+    try {
+      this.settle(conn.workId)
+    } catch (error) {
+      // 연결은 이미 없으므로 엔진은 다음 tick에 안다.
+      if (!(error instanceof LeaseLostError)) this.opts.log(`끊긴 세션을 기록하지 못했습니다: ${conn.workId}`, error)
+    }
+  }
+
+  /** PING_MS마다 토큰, 응답, 확인 메시지의 기한을 본다. */
+  private check(): void {
+    for (const conn of [...this.conns]) {
+      this.guard(conn, () => {
+        if (!this.permitted(conn)) return
+        if (conn.missed >= MAX_MISSED) return this.drop(conn, 'cut')
+        if (!conn.session && ++conn.waited >= MAX_MISSED) return this.drop(conn, SESSION_CLOSE.noHello)
+        conn.missed++
+        if (conn.session?.ended) conn.session.ended.pinged = true
+        conn.ws.ping()
+        this.expireProbe(conn)
+      })
+    }
+  }
+
+  private ponged(conn: Conn): void {
+    conn.missed = 0
+    if (conn.session?.ended?.pinged) this.alive(conn)
+  }
+
+  /** SessionEnd 뒤에도 답한다. 끝난 것은 같은 id를 쓴 다른 창이거나, 새 세션의 시작을 놓친 것이다. */
+  private alive(conn: Conn): void {
+    if (!conn.session?.ended) return
+    conn.session.ended = undefined
+    this.settle(conn.workId)
+  }
+
+  // 받기
+
+  private receive(conn: Conn, text: string | undefined): void {
+    if (!this.permitted(conn)) return
+    const message = parse(text)
+    if (!message || (message.type === 'hello') === (conn.session !== undefined)) return this.drop(conn, SESSION_CLOSE.unreadable)
+    if (message.type === 'hello') return this.hello(conn, message)
+    this.alive(conn)
+    if (message.type === 'call') return this.call(conn, message)
+    // 터미널에도 확인 창이 떠 있어 사용자는 거기서 답할 수 있다.
+    this.opts.log(`도구 승인 요청은 아직 처리하지 않습니다: ${conn.workId}`)
+  }
+
+  private hello(conn: Conn, { protocol, instanceId, sessionId }: Extract<BridgeMessage, { type: 'hello' }>): void {
+    const { workId } = conn
+    if (protocol !== SESSION_PROTOCOL) {
+      this.opts.log(`bridge의 규격이 Hub와 다릅니다: ${workId} (${protocol})`)
+      return this.drop(conn, SESSION_CLOSE.protocol)
+    }
+    const other = this.links.get(workId)
+    if (other && other.session!.instanceId !== instanceId && other.ws.readyState === WebSocket.OPEN) {
+      this.opts.log(`이미 열린 세션이 있어 새 세션을 거절했습니다: ${workId}`)
+      return this.drop(conn, SESSION_CLOSE.taken)
+    }
+
+    const { db, clock } = this.ctx
+    const now = clock.now()
+    const session = writeTx(this.ctx, (): NonNullable<Conn['session']> => {
+      const row = this.row(workId)
+      const same = row?.instance_id === instanceId
+      // bridge는 처음 id만 안다. /clear로 바뀐 id는 hook이 알린 것이 맞다.
+      const current = (same && row.session_id) || sessionId
+      db.prepare(
+        `INSERT INTO sessions (work_id, session_id, status, instance_id) VALUES (?, ?, 'offline', ?)
+         ON CONFLICT (work_id) DO UPDATE SET session_id = excluded.session_id, instance_id = excluded.instance_id,
+           ready_at = CASE WHEN ? THEN ready_at END`,
+      ).run(workId, current, instanceId, Number(same))
+      if (same && row.ready_at !== null) {
+        this.setStatus(workId, 'connected')
+        return { instanceId, sessionId: current, state: 'connected' }
+      }
+
+      const open = db
+        .prepare(`SELECT id, state FROM messages WHERE work_id = ? AND kind = 'probe' AND state IN ('sent', 'unconfirmed') ORDER BY rowid`)
+        .all(workId) as { id: string; state: string }[]
+      const kept = same ? open.pop() : undefined
+      for (const { id } of open) transition(this.ctx, 'message', id, 'cancelled', { reason: '새 세션이 연결되었습니다' })
+      const id = kept?.id ?? queueMessage(this.ctx, { workId, kind: 'probe', body: PROBE })
+      if (!kept) transition(this.ctx, 'message', id, 'sent')
+      // 다시 보내는 것이면 기한을 지금부터 센다. 끊겨 있던 시간은 세지 않는다.
+      db.prepare('UPDATE messages SET sent_at = ?, session_key = ? WHERE id = ?').run(now, `${instanceId}:${current}`, id)
+      const state = kept?.state === 'unconfirmed' ? 'no_channel' : 'checking'
+      this.setStatus(workId, state)
+      return { instanceId, sessionId: current, state, probe: { id, sentAt: now } }
+    })
+    conn.session = session
+    this.links.set(workId, conn)
+    if (other) this.drop(other, SESSION_CLOSE.replaced)
+    if (session.probe) {
+      // 보내지 못하면 연결도 끊긴다. 같은 bridge가 다시 연결하면 다시 보낸다.
+      this.post(conn, { type: 'message', content: PROBE, meta: { message_id: session.probe.id, kind: 'probe' } }).catch(() => {})
+    }
+    this.announce(workId)
+  }
+
+  private expireProbe({ workId, session }: Conn): void {
+    if (session?.state !== 'checking' || !session.probe) return
+    const { id, sentAt } = session.probe
+    const now = this.ctx.clock.now()
+    if (now - sentAt < this.opts.ackTimeoutSec * 1000) return
+    writeTx(this.ctx, () => {
+      transition(this.ctx, 'message', id, 'unconfirmed', { reason: `${this.opts.ackTimeoutSec}초 안에 ack가 없습니다` })
+      if (!session.ended) this.setStatus(workId, 'no_channel')
+      appendEvent(this.ctx.db, { type: 'sessions.channel_missing', workId, payload: { id } }, now)
+    })
+    session.state = 'no_channel'
+  }
+
+  /** 지금 bridge의 확인 메시지에 ack가 왔다. 저장하다 꺼지면 같은 bridge라도 다음 연결에서 새로 확인한다. */
+  private ready({ workId, session }: Conn): void {
+    const { db, clock } = this.ctx
+    const { id } = session!.probe!
+    writeTx(this.ctx, () => {
+      db.prepare('UPDATE sessions SET ready_at = ? WHERE work_id = ?').run(clock.now(), workId)
+      // 확인을 보낸 뒤에 고친 정의는 이 세션에 들어 있지 않을 수 있다.
+      db.prepare(
+        `UPDATE works SET restart_required = 0 WHERE id = @workId AND restart_required <> 0 AND NOT EXISTS (
+           SELECT 1 FROM events WHERE work_id = @workId AND type = 'works.updated' AND seq > COALESCE((
+             SELECT seq FROM events WHERE created_at <= (SELECT created_at FROM messages WHERE id = @id) ORDER BY seq DESC LIMIT 1), 0))`,
+      ).run({ workId, id })
+      this.setStatus(workId, 'connected')
+    })
+    session!.state = 'connected'
+    session!.probe = undefined
+  }
+
+  // 도구 호출. 모두 동기로 처리하므로 한 연결의 요청은 온 순서대로 끝난다.
+
+  private call(conn: Conn, { id, tool, args }: Call): void {
+    const { workId } = conn
+    const { instanceId } = conn.session!
+    let known = this.results.get(workId)
+    if (known?.instanceId !== instanceId) this.results.set(workId, (known = { instanceId, byCall: new Map() }))
+    const request = createHash('sha256').update(JSON.stringify([tool, args])).digest('base64')
+    const before = known.byCall.get(id)
+    let result = before?.result
+    // 다른 요청에 앞의 답을 주면 하지 않은 일이 된 것으로 보인다.
+    if (before && before.request !== request) result = failed(`다른 요청에 이미 쓴 요청 id입니다: ${id}`)
+    if (!result) {
+      try {
+        this.seen(workId)
+        result = this.run(conn, id, tool, args)
+        known.byCall.set(id, { request, result })
+        if (known.byCall.size > MAX_RESULTS) known.byCall.delete(known.byCall.keys().next().value!)
+      } catch (error) {
+        if (error instanceof LeaseLostError) throw error
+        this.opts.log(`세션의 요청을 처리하지 못했습니다: ${workId}`, error)
+        // 되돌렸으므로 기억하지 않는다. 다시 부르면 다시 처리한다.
+        result = { ok: false, text: 'Hub의 내부 오류로 처리하지 못했습니다. 잠시 뒤에 다시 부르세요' }
+      }
+    }
+    // 답이 가지 못해도 bridge가 다시 연결해 같은 id로 묻는다.
+    this.post(conn, { type: 'result', id, ...result }).catch(() => {})
+    this.announce(workId)
+  }
+
+  private run(conn: Conn, callId: string, tool: string, args: Record<string, unknown>): Result {
+    const { workId, session } = conn
+    const engine = this.opts.engine()
+    const use = <T extends Exclude<ToolName, 'reply'>>(name: T, act: (input: z.infer<(typeof TOOL_INPUTS)[T]>) => ToolResult): Result => {
+      const input = TOOL_INPUTS[name].safeParse(args)
+      if (!input.success) {
+        const problems = input.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`)
+        return failed(`입력이 맞지 않습니다. ${problems.join(', ')}`)
+      }
+      const answer = act(input.data as z.infer<(typeof TOOL_INPUTS)[T]>)
+      return answer.ok ? { ok: true, text: DONE[name] } : failed(answer.error)
+    }
+    switch (tool) {
+      case 'ack':
+        return use(tool, ({ message_id: messageId }) => {
+          const answer = engine.ack(workId, messageId)
+          if (answer.ok && session!.probe?.id === messageId) this.ready(conn)
+          return answer
+        })
+      case 'request_decision':
+        return use(tool, ({ run_id: runId, step_id: stepId, question, options }) =>
+          engine.askDecision(workId, { callId, runId, stepId, question, options }))
+      case 'complete_step':
+        return use(tool, ({ run_id: runId, step_id: stepId, outputs, summary }) => engine.completeStep(workId, { runId, stepId, outputs, summary }))
+      case 'fail_step':
+        return use(tool, ({ run_id: runId, step_id: stepId, reason }) => engine.failStep(workId, { runId, stepId, reason }))
+      default:
+        return failed(`이 Hub가 처리하지 않는 도구입니다: ${tool}`)
+    }
+  }
+
+  // hook이 알린 것
+
+  /** source는 SessionStart의 startup, resume, clear, compact다. */
+  sessionStarted(workId: string, sessionId: string, source: string): void {
+    const { db } = this.ctx
+    const session = this.links.get(workId)?.session
+    // 연결된 bridge의 세션은 /clear나 /resume으로만 바뀐다. startup은 곧 거절될 다른 창의 것이다. 맡게 되면 hello가 알린다.
+    if (session && source === 'startup' && session.sessionId !== sessionId) return
+    if (db.prepare('SELECT 1 FROM works WHERE id = ?').get(workId) === undefined) return
+    writeTx(this.ctx, () => {
+      db.prepare(
+        `INSERT INTO sessions (work_id, session_id, status) VALUES (?, ?, 'offline')
+         ON CONFLICT (work_id) DO UPDATE SET session_id = excluded.session_id`,
+      ).run(workId, sessionId)
+    })
+    this.seen(workId)
+    if (!session) return
+    session.sessionId = sessionId
+    session.ended = undefined
+    this.settle(workId)
+  }
+
+  /** 지금 세션의 끝이면 연결이 끊기거나 새 세션이 시작될 때까지 보내지 않는다. */
+  sessionEnded(workId: string, sessionId: string): void {
+    const session = this.links.get(workId)?.session
+    if (!session || session.sessionId !== sessionId) return
+    session.ended = { pinged: false }
+    this.settle(workId)
+  }
+
+  // 함께 쓰는 것
+
+  private row(workId: string): SessionRow | undefined {
+    return this.ctx.db.prepare('SELECT status, session_id, instance_id, ready_at FROM sessions WHERE work_id = ?').get(workId) as SessionRow | undefined
+  }
+
+  /** writeTx 안에서만 부른다. */
+  private setStatus(workId: string, to: SessionState): void {
+    const from = this.row(workId)?.status
+    if (from !== undefined && from !== to) transition(this.ctx, 'session', workId, to)
+  }
+
+  /** 저장한 상태를 지금 연결에 맞추고 엔진에 알린다. */
+  private settle(workId: string): void {
+    const state = this.detail(workId)
+    if (this.row(workId)?.status !== state) writeTx(this.ctx, () => this.setStatus(workId, state))
+    this.announce(workId)
+  }
+
+  private announce(workId: string): void {
+    this.opts.engine().sessionChanged(workId)
+    this.opts.kick()
+  }
+
+  private seen(workId: string): void {
+    const now = this.ctx.clock.now()
+    if (now - (this.seenAt.get(workId) ?? -Infinity) < SEEN_MS) return
+    writeTx(this.ctx, () => void this.ctx.db.prepare('UPDATE sessions SET last_seen_at = ? WHERE work_id = ?').run(now, workId))
+    this.seenAt.set(workId, now)
+  }
+
+  private connected(workId: string): Conn {
+    const conn = this.links.get(workId)
+    if (!conn || this.detail(workId) !== 'connected') throw new Error(NO_SESSION)
+    return conn
+  }
+
+  /** 운영체제에 넘길 때까지 기다린다. 상대가 읽지 않아 기한을 넘기면 그 연결을 끊는다. */
+  private post(conn: Conn, message: HubMessage): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const limit = setTimeout(() => {
+        reject(new Error('세션이 읽지 않아 시간 안에 보내지 못했습니다'))
+        this.drop(conn, 'cut')
+      }, this.opts.sendMs ?? SEND_MS)
+      conn.ws.send(JSON.stringify(message), (error) => {
+        clearTimeout(limit)
+        if (error) reject(error)
+        else resolve()
+      })
+    })
+  }
+}
+
+function parse(text: string | undefined): BridgeMessage | undefined {
+  if (text === undefined) return undefined
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  const { success, data } = bridgeMessageSchema.safeParse(raw)
+  return success && !(data.type === 'call' && data.id.length > MAX_CALL_ID) ? data : undefined
+}
+
+/** 오류에는 세션이 보낸 글이 그대로 들어갈 수 있어 자른다. */
+const failed = (text: string): Result => ({ ok: false, text: text.length > MAX_RESULT ? `${text.slice(0, MAX_RESULT)}…` : text })

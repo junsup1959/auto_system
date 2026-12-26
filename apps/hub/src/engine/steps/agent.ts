@@ -7,7 +7,7 @@ import { Refused } from '../../errors.ts'
 import type { ToolResult } from '../engine.ts'
 import type { StepRow } from '../graph.ts'
 import {
-  answer, connected, currentInstruction, endedReason, expireAck, MALFORMED, markAcked, NO_SESSION, reopened,
+  answer, connected, currentInstruction, endedReason, expireAck, MALFORMED, markAcked, markSent, NO_SESSION, reopened,
   requireInstructed, runStatus, sendMessage,
 } from '../messages.ts'
 import { INSTRUCTION_SQL, queueMessage } from '../queue.ts'
@@ -73,7 +73,7 @@ export const agentHandler: StepHandler = {
       const sending = writeTx(ctx, () => {
         if (!mayReceive(ctx, row.id)) return undefined
         const body = message.kind === 'continue' ? writeContinue(ctx, message.id, row.id) : message.body
-        transition(ctx, 'message', message.id, 'sent')
+        markSent(deps, message)
         return { ...message, body }
       })
       if (sending) await sendMessage(deps, sending)

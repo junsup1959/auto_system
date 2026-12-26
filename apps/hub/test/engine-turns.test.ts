@@ -685,6 +685,14 @@ test('새로 열린 세션에는 자리가 없어도 답만 먼저 보내지 않
   expect(complete()).toEqual(OK)
 })
 
+test.each(['rate_limit', 'server_error'])('멈춘 실행에는 새 세션의 보고를 거절하며 사용자가 먼저 이어 가야 한다고 알린다: %s', async (error) => {
+  await working()
+  h.engine.turnFailed('w', error)
+  reopen()
+  write()
+  for (const report of [complete, fail]) expect(report()).toEqual(refused('사용자가 먼저 이어서 진행을 골라야'))
+})
+
 test('이어서 진행을 넣기 전이라도 지시를 받은 세션이 아니면 보고를 거절한다', async () => {
   await working()
   reopen()

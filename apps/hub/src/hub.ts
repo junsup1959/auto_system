@@ -5,6 +5,7 @@ import type { AddressInfo } from 'node:net'
 import { setTimeout } from 'node:timers/promises'
 import type { SessionTransport } from '@hub/protocol'
 import { buildServer, type ServerDeps } from './api/server.ts'
+import { serveSessions, sessionUpgrade } from './api/session.ts'
 import { ArtifactStore } from './artifacts/store.ts'
 import { Auth } from './auth/auth.ts'
 import { hubPaths, loadSettings, type Settings } from './config.ts'
@@ -15,6 +16,7 @@ import { Engine } from './engine/engine.ts'
 import { Refused } from './errors.ts'
 import { Loop, withoutRepeats } from './loop.ts'
 import { RunnerClient } from './runner/client.ts'
+import { ChannelTransport } from './session/channel.ts'
 import { WorkTokens } from './session/tokens.ts'
 import { Works } from './works/works.ts'
 
@@ -22,17 +24,10 @@ import { Works } from './works/works.ts'
 const LEASE_MS = 15_000
 const WAIT_MS = 500
 
-/** bridge(1-4)가 없는 동안의 세션. 모두 연결되지 않아 agent 단계는 기다린다. */
-const OFFLINE: SessionTransport = {
-  send: async () => { throw new Error('세션이 연결되지 않았습니다') },
-  answerPermission: async () => { throw new Error('세션이 연결되지 않았습니다') },
-  status: () => 'offline',
-  sessionKey: () => undefined,
-}
-
 export interface HubOptions {
   /** 운영 폴더 */
   root: string
+  /** 없으면 업무 세션의 bridge를 /session으로 받는다. */
   transport?: SessionTransport
   /** 다른 Hub가 이 폴더를 쓰고 있어 기다리기 시작했다. */
   onWaiting?(): void
@@ -101,8 +96,12 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const auth = new Auth(ctx)
   const runner = new RunnerClient({ dataDir: paths.dataDir })
   const logRunError = withoutRepeats((what, err) => log(what, err))
-  const engine = new Engine({
-    ctx, works, artifacts, runner, workspaceRoot, limits, transport: opts.transport ?? OFFLINE,
+  const logSession = withoutRepeats((what, err) => log(what, err))
+  const channel = opts.transport ? undefined : new ChannelTransport({
+    ctx, ackTimeoutSec: limits.ackTimeoutSec, engine: () => engine, kick: () => kick(), log: (what, error) => logSession(what, error),
+  })
+  const engine: Engine = new Engine({
+    ctx, works, artifacts, runner, workspaceRoot, limits, transport: opts.transport ?? channel!,
     onRunError: (id, error) => logRunError(id === undefined ? '세션에 메시지를 보내지 못했습니다' : `실행을 진행하지 못했습니다: ${id}`, error),
   })
   let loop: Loop | undefined
@@ -111,6 +110,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const kick = () => loop?.kick()
   const app = buildServer({
     ctx, auth, tokens, works, engine, artifacts, settings, kick, log: opts.log, lost: () => lost,
+    session: channel && sessionUpgrade(channel, tokens),
     async ready() {
       // DB도 읽어 본다.
       assertLease(ctx)
@@ -123,6 +123,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
     },
   })
 
+  if (channel) serveSessions(app, ctx, channel)
   if (opts.log) ctx.log = log
 
   try {

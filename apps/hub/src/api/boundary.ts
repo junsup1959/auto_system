@@ -39,7 +39,7 @@ const COOKIE = '__Host-hub'
 export const sessionCookie = (value: string, maxAgeSec: number): string =>
   `${COOKIE}=${value}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`
 
-function headerValues(req: RequestHead, name: string): string[] {
+function headerValues(req: Pick<RequestHead, 'rawHeaders'>, name: string): string[] {
   return req.rawHeaders.filter((_, i) => i % 2 === 1 && req.rawHeaders[i - 1]!.toLowerCase() === name)
 }
 
@@ -87,7 +87,7 @@ export function tokenKindOf(url: string | undefined): TokenKind | undefined {
 }
 
 /** 업무 토큰을 확인한다. */
-function workOf(req: RequestHead, kind: TokenKind, tokens: WorkTokens): string | undefined {
+export function workOf(req: Pick<RequestHead, 'rawHeaders'>, kind: TokenKind, tokens: WorkTokens): string | undefined {
   const [, token] = /^Bearer (\S+)$/.exec(only(headerValues(req, 'authorization')) ?? '') ?? []
   return token === undefined ? undefined : tokens.check(token, kind)
 }

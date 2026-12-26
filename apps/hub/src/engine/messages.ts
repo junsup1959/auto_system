@@ -51,8 +51,11 @@ export function requireInstructed({ ctx, transport }: Deps, workId: string, step
   if (!current || !delivered) throw new Refused(`아직 보내지 않은 지시입니다: ${stepId}`)
   const key = transport.sessionKey(workId)
   // ack가 없으면 어느 세션이 받았는지 모르므로 받는다.
-  if (key !== undefined && delivered.session_key !== null && delivered.session_key !== key) {
-    throw new Refused(`새로 열린 세션은 아직 이 단계의 지시를 받지 않았습니다: ${stepId}. 채널로 오는 지시를 기다리세요`)
+  const acked = delivered.state !== 'sent' && delivered.state !== 'unconfirmed'
+  if (acked && key !== undefined && delivered.session_key !== null && delivered.session_key !== key) {
+    const status = runStatus(ctx, current.run_id)
+    const first = status === 'needs_check' || status === 'waiting_limit' ? '실행이 멈춰 있어 사용자가 먼저 이어서 진행을 골라야 합니다. 그 뒤에 ' : ''
+    throw new Refused(`새로 열린 세션은 아직 이 단계의 지시를 받지 않았습니다: ${stepId}. ${first}채널로 오는 지시를 기다리세요`)
   }
   return current
 }
@@ -94,7 +97,7 @@ export async function deliverQueued(deps: Deps, stopped: () => boolean = () => f
     if (stopped()) return
     // 앞의 메시지를 보내는 사이에 세션이 끊기거나 상태가 바뀌었을 수 있어 하나마다 다시 본다.
     if (!connected(deps, message.work_id) || !mayReceive.get(message.id) || mustFollow(deps, message)) continue
-    writeTx(ctx, () => transition(ctx, 'message', message.id, 'sent'))
+    writeTx(ctx, () => markSent(deps, message))
     await sendMessage(deps, message)
   }
 }
@@ -120,10 +123,19 @@ export function answer(ctx: Ctx, work: () => void): ToolResult {
   }
 }
 
-/** 받은 세션을 함께 적는다. ack 없이 온 보고와 질문도 지시를 받았다는 뜻이다. writeTx 안에서만 부른다. */
+/** 어느 세션에 보내는지 함께 적는다. writeTx 안에서만 부른다. */
+export function markSent({ ctx, transport }: Deps, { id, work_id: workId }: Pick<MessageRow, 'id' | 'work_id'>, why?: { reason: string }): void {
+  transition(ctx, 'message', id, 'sent', why)
+  ctx.db.prepare('UPDATE messages SET session_key = ? WHERE id = ?').run(transport.sessionKey(workId) ?? null, id)
+}
+
+/**
+ * ack 없이 온 보고와 질문도 지시를 받았다는 뜻이다. writeTx 안에서만 부른다.
+ * 받은 세션은 보낼 때 적은 그대로 둔다. bridge가 붙잡아 둔 ack는 /clear로 세션이 바뀐 뒤에 올 수 있다.
+ */
 export function markAcked({ ctx, transport }: Deps, { id, work_id: workId }: Pick<MessageRow, 'id' | 'work_id'>): void {
   transition(ctx, 'message', id, 'acked')
-  ctx.db.prepare('UPDATE messages SET session_key = ? WHERE id = ?').run(transport.sessionKey(workId) ?? null, id)
+  ctx.db.prepare('UPDATE messages SET session_key = COALESCE(session_key, ?) WHERE id = ?').run(transport.sessionKey(workId) ?? null, id)
 }
 
 export function ackMessage(deps: Deps, workId: string, messageId: string): ToolResult {
@@ -138,7 +150,7 @@ export function ackMessage(deps: Deps, workId: string, messageId: string): ToolR
       throw new Refused(`수신 확인을 받을 수 없는 메시지입니다: ${messageId} (${message.state})`)
     }
     markAcked(deps, message)
-    if (SIDE_KINDS.includes(message.kind)) transition(ctx, 'message', messageId, 'done')
+    if (SIDE_KINDS.includes(message.kind) || message.kind === 'probe') transition(ctx, 'message', messageId, 'done')
   })
 }
 
@@ -166,7 +178,7 @@ export function resendMessage(deps: Deps, messageId: string): void {
     if (work !== 'active' && !always) throw cannot('활성 업무가 아님')
     if (!connected(deps, found.work_id)) throw cannot(NO_SESSION)
     if (mustFollow(deps, found)) throw cannot('새로 열린 세션이 지시를 받은 뒤에 보낼 수 있음')
-    transition(ctx, 'message', messageId, 'sent', { reason: '사용자가 다시 보냄' })
+    markSent(deps, found, { reason: '사용자가 다시 보냄' })
     return found
   })
   // 전송 실패의 기록까지 실패했으면(lease를 잃음 등) 다음 tick이 알린다.

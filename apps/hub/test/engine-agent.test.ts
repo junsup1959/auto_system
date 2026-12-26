@@ -1004,16 +1004,27 @@ test('지시가 아닌 메시지는 넣은 순서대로 한 번씩 보내고, ac
   expect(messages()[0]!.state).toBe('acked')
 })
 
-test('ack한 세션을 적는다', async () => {
+test('ack는 보낼 때 열려 있던 세션의 것이라, 세션이 바뀐 뒤에 늦게 와도 이어서 진행을 보낸다', async () => {
   h.start(agentOnly())
   await h.tick()
   const { id } = messages()[0]!
-  expect(messages()[0]!.session_key).toBeNull()
-  h.transport.keys.set('w', 'i2:s9')
-  h.engine.ack('w', id)
-  h.transport.keys.set('w', 'i3:s9')
-  h.engine.ack('w', id)
-  expect(messages()[0]!.session_key).toBe('i2:s9')
+  expect(messages()[0]!.session_key).toBe('i1:s1')
+  h.transport.keys.set('w', 'i1:s2')
+  expect(h.engine.ack('w', id)).toEqual(OK)
+  expect(messages()[0]).toMatchObject({ state: 'acked', session_key: 'i1:s1' })
+  await h.tick()
+  expect(sent().map((s) => s.msg.kind)).toEqual(['instruction', 'continue'])
+  expect(messages().at(-1)!.session_key).toBe('i1:s2')
+})
+
+test('다시 보내면 그때 열려 있는 세션의 것이 된다', async () => {
+  h.start(agentOnly())
+  await h.tick()
+  h.clock.advance(120_000)
+  await h.tick()
+  h.transport.keys.set('w', 'i2:s2')
+  h.engine.resend(messages()[0]!.id)
+  expect(messages()[0]).toMatchObject({ state: 'sent', session_key: 'i2:s2' })
 })
 
 test('확인 메시지는 엔진이 보내지 않는다', async () => {

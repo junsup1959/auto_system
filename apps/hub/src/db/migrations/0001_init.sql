@@ -164,7 +164,7 @@ CREATE TABLE messages (
   body         TEXT NOT NULL,
   state        TEXT NOT NULL,
   sent_at      INTEGER,
-  -- ack한 세션(instance_id:session_id)
+  -- 보낼 때 열려 있던 세션(instance_id:session_id). ack도 이 세션의 것으로 본다.
   session_key  TEXT,
   nudged_at    INTEGER,
   -- 답을 못 받은 요청을 다시 보내도 메시지는 하나다.

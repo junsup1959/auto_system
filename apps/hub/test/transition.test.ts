@@ -28,6 +28,7 @@ beforeEach(() => {
     INSERT INTO messages (id, work_id, run_id, step_id, kind, direction, body, state, created_at) VALUES ('m', 'w', 'r', 's', 'instruction', 'out', '본문', 'queued', 1);
     INSERT INTO approvals (id, work_id, run_id, step_id, kind, state, created_at) VALUES ('a', 'w', 'r', 's', 'step', 'pending', 1);
     INSERT INTO effects (key, run_id, action, target, state) VALUES ('e', 'r', 'file.publish', 't', 'planned');
+    INSERT INTO sessions (work_id, status) VALUES ('w', 'offline');
   `)
   clock = new FakeClock(1000)
   ctx = { db, lease: acquireLease(db, 'a', 10_000, clock.now())!, clock }
@@ -45,6 +46,7 @@ const target = {
   message: { table: 'messages', column: 'state', id: 'm', key: 'id' },
   approval: { table: 'approvals', column: 'state', id: 'a', key: 'id' },
   effect: { table: 'effects', column: 'state', id: 'e', key: 'key' },
+  session: { table: 'sessions', column: 'status', id: 'w', key: 'work_id' },
 } as const
 
 const setRaw = (kind: Kind, status: string) => {
@@ -117,6 +119,12 @@ const expected: Record<Kind, Record<string, string>> = {
     needs_check: 'done failed',
     done: '',
   },
+  session: {
+    offline: 'checking no_channel connected',
+    checking: 'no_channel connected offline',
+    no_channel: 'checking connected offline',
+    connected: 'checking offline',
+  },
 }
 
 const kinds = Object.keys(expected) as Kind[]
@@ -136,6 +144,8 @@ test.each(kinds)('%s: 전이 표에 있는 것만 허용한다', (kind) => {
         if (origin) db.prepare('UPDATE works SET trashed_from = ?').run(origin)
         let allowed = (expected[kind][from]?.split(' ') ?? []).includes(to)
         if (from === 'future_state') allowed = (kind === 'run' || kind === 'step' || kind === 'effect') && to === 'needs_check'
+        // 세션의 상태는 지금 연결로 덮어쓴다.
+        if (from === 'future_state' && kind === 'session') allowed = to !== 'future_state'
         if (origin) allowed = to === origin
         const label = `${kind}: ${from}(${origin}) -> ${to}`
         const before = events().length

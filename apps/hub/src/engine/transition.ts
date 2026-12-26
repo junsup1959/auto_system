@@ -1,4 +1,4 @@
-import type { ApprovalState, EffectState, MessageState, RunStatus, StepStatus, WorkStatus } from '@hub/protocol'
+import type { ApprovalState, EffectState, MessageState, RunStatus, SessionState, StepStatus, WorkStatus } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, inWriteTx } from '../db/lease.ts'
 import { Refused } from '../errors.ts'
@@ -18,6 +18,8 @@ interface Statuses {
   message: MessageState
   approval: ApprovalState
   effect: EffectState
+  /** id는 업무 id다. */
+  session: SessionState
 }
 type Kind = keyof Statuses
 
@@ -78,6 +80,13 @@ const TABLE: { [K in Kind]: Record<Statuses[K], readonly Statuses[K][]> } = {
     needs_check: ['done', 'failed'],
     done: [],
   },
+  session: {
+    offline: ['checking', 'no_channel', 'connected'],
+    checking: ['no_channel', 'connected', 'offline'],
+    // 앞의 연결이 닫히는 중에 새 세션이 붙으면 offline을 거치지 않는다.
+    no_channel: ['checking', 'connected', 'offline'],
+    connected: ['checking', 'offline'],
+  },
 }
 
 const SELECT: Record<Kind, string> = {
@@ -87,6 +96,7 @@ const SELECT: Record<Kind, string> = {
   message: 'SELECT state AS status, work_id, run_id FROM messages WHERE id = ?',
   approval: 'SELECT state AS status, work_id, run_id FROM approvals WHERE id = ?',
   effect: 'SELECT e.state AS status, r.work_id, e.run_id FROM effects e JOIN runs r ON r.id = e.run_id WHERE e.key = ?',
+  session: 'SELECT status, work_id, NULL AS run_id FROM sessions WHERE work_id = ?',
 }
 
 interface Row {
@@ -106,6 +116,8 @@ export const isEnded = (status: string): boolean => (ENDED as readonly string[])
 function isAllowed(kind: Kind, row: Row, to: string): boolean {
   const table: Record<string, readonly string[]> = TABLE[kind]
   // 새 버전이 쓴 모르는 상태(16.4). 실행, 단계, 외부 반영만 사용자 확인으로 넘긴다.
+  // 세션의 상태는 지금 연결을 적은 것이라 덮어쓴다.
+  if (kind === 'session' && !Object.hasOwn(table, row.status)) return Object.hasOwn(table, to)
   if (!Object.hasOwn(table, row.status)) return (kind === 'run' || kind === 'step' || kind === 'effect') && to === 'needs_check'
   if (kind === 'work' && row.status === 'trashed' && to !== row.trashed_from) return false
   return table[row.status]!.includes(to)
@@ -153,6 +165,8 @@ export function transition(
       db.prepare('UPDATE approvals SET state = ? WHERE id = ?').run(to, id)
     } else if (kind === 'effect') {
       db.prepare('UPDATE effects SET state = ?, updated_at = ? WHERE key = ?').run(to, now, id)
+    } else if (kind === 'session') {
+      db.prepare('UPDATE sessions SET status = ? WHERE work_id = ?').run(to, id)
     } else {
       db.prepare('UPDATE messages SET state = ? WHERE id = ?').run(to, id)
       if (to === 'sent') db.prepare('UPDATE messages SET sent_at = ? WHERE id = ?').run(now, id)

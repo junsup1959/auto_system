@@ -12,7 +12,7 @@ export interface MessageRow {
   body: string
   state: MessageState
   sent_at: number | null
-  /** ack한 세션 */
+  /** 보낼 때 열려 있던 세션. ack도 이 세션의 것으로 본다. */
   session_key: string | null
   nudged_at: number | null
 }
