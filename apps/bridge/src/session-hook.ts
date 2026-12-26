@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { bridgeLog, kindOf } from './log.ts'
 
 /**
- * 프로세스가 시작한 때부터 끝날 때까지. Claude Code에 주는 기한(5초)보다 짧게 두어, 끊기기 전에 이유를 남긴다.
+ * 프로세스가 시작한 때부터 끝날 때까지. Claude Code에 주는 기한(15초)보다 짧게 두어, 끊기기 전에 이유를 남긴다.
  * PC가 바쁘면 Node가 뜨는 데만 몇 초가 걸리므로 그 시간도 센다. 늦게 떴어도 한 번은 보내 본다.
  */
 const LIMIT_MS = 4000

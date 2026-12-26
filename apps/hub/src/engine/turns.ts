@@ -17,8 +17,8 @@ import { isKnownStatus, transition } from './transition.ts'
 const QUIET_MS = 30 * 60_000
 /** 질문과 선택지를 합친 글자 수, 그리고 답의 글자 수의 한도 (자체 결정) */
 const MAX_QUESTION = 10_000
-/** 이유에 남기는 오류의 글자 수 */
-const MAX_ERROR = 200
+/** Claude Code가 알린 오류의 종류(server_error 등). 다른 글은 지울 수 없는 이벤트에 넣지 않는다. */
+const ERROR_KIND = /^\w{1,50}$/
 
 export const ANSWER_FIRST = '이 단계에서 앞서 한 질문이 이미 등록되어 답을 기다리는 중입니다. 같은 질문을 다시 하지 마세요. 답은 채널로 메시지가 옵니다. 답을 받은 뒤에 이어서 하세요'
 
@@ -129,6 +129,11 @@ export function turnEnded(deps: Deps, workId: string): { ask?: string } {
     const now = working(deps, workId)
     if (now?.message.state !== 'acked') return {}
     const { run, row, message } = now
+    // 답이 세션에 닿기 전에 끝난 턴이다. 답을 받으면 새 턴이 열리고, 그 턴의 끝을 본다.
+    const coming = ctx.db
+      .prepare(`SELECT 1 FROM messages WHERE step_id = ? AND direction = 'out' AND kind = 'answer' AND state IN ('queued', 'sent')`)
+      .get(row.id)
+    if (coming) return {}
     const asked = ctx.db
       .prepare(`SELECT 1 FROM events WHERE run_id = ? AND type = 'messages.report_asked' AND json_extract(payload, '$.id') = ?`)
       .get(run.id, message.id)
@@ -150,7 +155,7 @@ export function turnFailed(deps: Deps, workId: string, error: string): void {
     if (!now || now.message.state === 'queued') return
     const { run, row } = now
     if (error !== 'rate_limit') {
-      return needsCheck(ctx, { run, row }, `세션의 턴이 오류로 끝났습니다: ${error.slice(0, MAX_ERROR)}`)
+      return needsCheck(ctx, { run, row }, `세션의 턴이 오류로 끝났습니다: ${ERROR_KIND.test(error) ? error : '알 수 없는 오류'}`)
     }
     const why = { reason: '구독 한도에 걸렸습니다' }
     if (run.status !== 'running') transition(ctx, 'run', run.id, 'running', why)

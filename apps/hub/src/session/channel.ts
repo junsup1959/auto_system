@@ -36,6 +36,9 @@ const MAX_RESULTS = 1000
 const MAX_RESULT = 2000
 const MAX_CALL_ID = 200
 
+/** 닫을 때 함께 보내는 이유. WebSocket의 한도는 UTF-8로 123바이트다. */
+const OUTDATED = '이 창의 토큰이 바뀌었습니다. 창을 닫고 다시 여세요'
+
 const PROBE = '이 세션이 채널의 메시지를 받는지 Hub가 확인하는 메시지다. 이 메시지의 message_id로 `ack`만 부르고 다른 일은 하지 않는다.'
 
 const DONE: Record<ToolName, string> = {
@@ -64,6 +67,8 @@ interface Conn {
   session?: {
     instanceId: string
     sessionId: string
+    /** 창을 열 때의 hook 토큰의 해시 */
+    hookTokenHash: string
     state: Exclude<SessionState, 'offline'>
     /** ack를 기다리는 확인 메시지. sentAt은 마지막으로 보낸 때다. */
     probe?: { id: string; sentAt: number }
@@ -89,6 +94,8 @@ export interface ChannelOptions {
   permissions(): Pick<Permissions, 'requested' | 'sessionOpened'>
   /** 저장할 글의 비밀값을 가리고 자른다. */
   clean(text: string): string
+  /** 이 업무에서 지금 통하는 hook 토큰의 해시인가 */
+  hookTokenLive(workId: string, hash: string): boolean
   /** 엔진이 바로 다음 일을 하게 한다. */
   kick(): void
   log(what: string, error?: unknown): void
@@ -229,18 +236,28 @@ export class ChannelTransport implements SessionTransport {
   }
 
   private permitted(conn: Conn): boolean {
-    if (conn.allowed()) return true
-    this.drop(conn, SESSION_CLOSE.revoked)
+    if (!conn.allowed()) {
+      this.drop(conn, SESSION_CLOSE.revoked)
+      return false
+    }
+    return conn.session === undefined || this.hooksWork(conn, conn.session.hookTokenHash)
+  }
+
+  /** hook이 모두 401이 되는 창은 턴의 끝도 도구도 알 수 없다. 정상으로 보이지 않게 끊는다. */
+  private hooksWork(conn: Conn, hash: string | undefined): hash is string {
+    if (hash !== undefined && this.opts.hookTokenLive(conn.workId, hash)) return true
+    this.opts.log(`창을 연 뒤에 업무의 토큰이 바뀌어 연결을 끊습니다. 창을 닫고 다시 열어야 합니다: ${conn.workId}`)
+    this.drop(conn, SESSION_CLOSE.outdated, OUTDATED)
     return false
   }
 
   /** 더는 쓰지 않는다. code가 없으면 이미 끊긴 것이고, 'cut'은 닫기에 답하지 않을 상대라 바로 끊는다. */
-  private drop(conn: Conn, code?: number | 'cut'): void {
+  private drop(conn: Conn, code?: number | 'cut', reason?: string): void {
     if (!conn.open) return
     conn.open = false
     this.conns.delete(conn)
     if (code === 'cut') conn.ws.terminate()
-    else if (code !== undefined) conn.ws.close(code)
+    else if (code !== undefined) conn.ws.close(code, reason)
     if (this.links.get(conn.workId) !== conn) return
     this.links.delete(conn.workId)
     if (this.isClosed) return
@@ -309,11 +326,16 @@ export class ChannelTransport implements SessionTransport {
     this.post(conn, { type: 'result', id: request.id, ok: true, text: '' }).catch(() => {})
   }
 
-  private hello(conn: Conn, { protocol, instanceId, sessionId, windowId }: Extract<BridgeMessage, { type: 'hello' }>): void {
+  private hello(conn: Conn, { protocol, instanceId, sessionId, windowId, hookTokenHash }: Extract<BridgeMessage, { type: 'hello' }>): void {
     const { workId } = conn
     if (protocol !== SESSION_PROTOCOL) {
       this.opts.log(`bridge의 규격이 Hub와 다릅니다: ${workId} (${protocol})`)
       return this.drop(conn, SESSION_CLOSE.protocol)
+    }
+    if (!this.hooksWork(conn, hookTokenHash)) {
+      // 돌아올 수 없는 창이므로 새로 연 창에 자리를 바로 내준다.
+      if (this.reserved.get(workId) === instanceId) this.reserved.delete(workId)
+      return
     }
     const other = this.links.get(workId)
     if (other && other.session!.instanceId !== instanceId && other.ws.readyState === WebSocket.OPEN) {
@@ -342,7 +364,7 @@ export class ChannelTransport implements SessionTransport {
       ).run(workId, current, instanceId, windowId, Number(same))
       if (same && row.ready_at !== null) {
         this.setStatus(workId, 'connected')
-        return { instanceId, sessionId: current, state: 'connected' }
+        return { instanceId, sessionId: current, hookTokenHash, state: 'connected' }
       }
 
       const open = db
@@ -356,7 +378,7 @@ export class ChannelTransport implements SessionTransport {
       db.prepare('UPDATE messages SET sent_at = ?, session_key = ? WHERE id = ?').run(now, `${instanceId}:${current}`, id)
       const state = kept?.state === 'unconfirmed' ? 'no_channel' : 'checking'
       this.setStatus(workId, state)
-      return { instanceId, sessionId: current, state, probe: { id, sentAt: now } }
+      return { instanceId, sessionId: current, hookTokenHash, state, probe: { id, sentAt: now } }
     })
     conn.session = session
     this.links.set(workId, conn)
@@ -456,6 +478,8 @@ export class ChannelTransport implements SessionTransport {
   private run(conn: Conn, callId: string, tool: string, args: Record<string, unknown>): Result {
     const { workId, session } = conn
     const engine = this.opts.engine()
+    // 세션의 글은 저장하기 전에 가린다. 세션의 Bash는 업무 토큰을 볼 수 있다.
+    const clean = (text: string) => this.opts.clean(text)
     const use = <T extends ToolName>(name: T, act: (input: z.infer<(typeof TOOL_INPUTS)[T]>) => ToolResult): Result => {
       const input = TOOL_INPUTS[name].safeParse(args)
       if (!input.success) {
@@ -473,14 +497,19 @@ export class ChannelTransport implements SessionTransport {
           return answer
         })
       case 'reply':
-        return use(tool, ({ message_id: messageId, text }) => engine.reply(workId, { messageId, text: this.opts.clean(text) }))
+        return use(tool, ({ message_id: messageId, text }) => engine.reply(workId, { messageId, text: clean(text) }))
       case 'request_decision':
-        return use(tool, ({ run_id: runId, step_id: stepId, question, options }) =>
-          engine.askDecision(workId, { callId, runId, stepId, question, options }))
+        return use(tool, ({ run_id: runId, step_id: stepId, question, options }) => {
+          const cleaned = options.map(clean)
+          // 사용자가 어느 것을 골랐는지 알 수 없게 된다.
+          if (new Set(cleaned).size < new Set(options).size) return { ok: false, error: '비밀값을 가리면 선택지가 같아집니다. 비밀값 없이 구분되게 고쳐서 다시 부르세요' }
+          return engine.askDecision(workId, { callId, runId, stepId, question: clean(question), options: cleaned })
+        })
       case 'complete_step':
-        return use(tool, ({ run_id: runId, step_id: stepId, outputs, summary }) => engine.completeStep(workId, { runId, stepId, outputs, summary }))
+        return use(tool, ({ run_id: runId, step_id: stepId, outputs, summary }) =>
+          engine.completeStep(workId, { runId, stepId, outputs: outputs.map(clean), summary: clean(summary) }))
       case 'fail_step':
-        return use(tool, ({ run_id: runId, step_id: stepId, reason }) => engine.failStep(workId, { runId, stepId, reason }))
+        return use(tool, ({ run_id: runId, step_id: stepId, reason }) => engine.failStep(workId, { runId, stepId, reason: clean(reason) }))
       default:
         return failed(`이 Hub가 처리하지 않는 도구입니다: ${tool}`)
     }

@@ -22,6 +22,7 @@ const NO_CHANNEL_REVISION = '2026-07-28'
 
 const TAKEN = '다른 세션이 이 업무를 맡고 있다. 이 세션에서는 이 업무를 하지 말고 사용자에게 알린다'
 const WRONG_PROTOCOL = '이 세션의 bridge와 Hub의 버전이 맞지 않는다. 사용자에게 세션을 다시 열라고 알린다'
+const OUTDATED = '이 창을 연 뒤에 업무의 토큰이 바뀌어 이 창에서는 이 업무를 할 수 없다. 사용자에게 이 창을 닫고 scripts/start-work.ps1로 다시 열라고 알린다'
 /** 이미 한 번 보낸 요청에 덧붙인다. */
 const MAYBE_DONE = '. 앞서 보낸 이 요청이 처리됐는지 알 수 없다'
 const UNREADABLE = 'Hub가 이 요청을 읽지 못했다. 같은 내용으로 다시 부르지 말고 사용자에게 알린다'
@@ -52,6 +53,8 @@ export interface LinkOptions {
   tokenFile: string
   sessionId: string
   windowId: string
+  /** 창을 열 때 받은 hook 토큰의 해시 */
+  hookTokenHash: string
   log: Log
   onMessage(content: string, meta: Meta): void
   onVerdict(requestId: string, behavior: 'allow' | 'deny'): void
@@ -204,9 +207,9 @@ export class HubLink {
       if (this.closed) return socket.terminate()
       opened = true
       this.socket = socket
-      const { sessionId, windowId } = this.opts
+      const { sessionId, windowId, hookTokenHash } = this.opts
       socket.send(JSON.stringify({
-        type: 'hello', protocol: SESSION_PROTOCOL, instanceId: this.instanceId, sessionId, windowId, pid: process.pid, negotiated: this.revision!,
+        type: 'hello', protocol: SESSION_PROTOCOL, instanceId: this.instanceId, sessionId, windowId, pid: process.pid, negotiated: this.revision!, hookTokenHash,
       } satisfies BridgeMessage))
       for (const id of this.held.keys()) this.post(socket, id)
       // Hub는 hello를 거절하면 바로 닫고, 받아들였다고 따로 알리지는 않는다.
@@ -240,6 +243,11 @@ export class HubLink {
   /** 연결됐다가 닫혔다. */
   private left(socket: WebSocket, code: number): void {
     this.refusal = undefined
+    if (code === SESSION_CLOSE.outdated) {
+      // 이 창의 토큰은 다시 통하게 되지 않으므로 더 연결하지 않는다.
+      this.opts.log('window_outdated', { reason: OUTDATED })
+      return this.refuse(OUTDATED)
+    }
     if (code === SESSION_CLOSE.taken) this.refuse(TAKEN)
     if (code === SESSION_CLOSE.protocol) this.refuse(WRONG_PROTOCOL)
     if (code === SESSION_CLOSE.unreadable || code === TOO_BIG) {

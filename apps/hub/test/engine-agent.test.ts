@@ -790,7 +790,7 @@ test('긴 보고는 잘라서 저장하고 얼마나 뺐는지 적는다', async
   // 경계에 걸린 이모지를 반으로 자르지 않는다.
   const long = `${'가'.repeat(9_900)}${'😀'.repeat(3_000)}`
   expect(fail({ reason: long })).toEqual(OK)
-  const reason = h.events('step.status').at(-1).reason as string
+  const { reason } = JSON.parse(h.db.prepare("SELECT result FROM steps WHERE step_key = 'draft' AND attempt = 1").pluck().get() as string) as { reason: string }
   expect(reason.length).toBeLessThanOrEqual(10_000)
   const kept = (text: string) => text.replace(/\n\[\d+자 생략\]$/, '')
   expect(reason).toMatch(/\[\d+자 생략\]$/)

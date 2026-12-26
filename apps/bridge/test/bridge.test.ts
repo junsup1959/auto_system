@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,6 +11,7 @@ import { BOOT, type FakeClaude, MAIN, startFakeClaude } from './fake-claude.ts'
 import { FakeHub, until } from './fake-hub.ts'
 
 const TOKEN = 'c'.repeat(64)
+const HOOK_TOKEN = 'd'.repeat(64)
 let tmp: string
 let runDir: string
 let workspace: string
@@ -41,7 +43,7 @@ afterEach(async () => {
 })
 
 const env = (more: Record<string, string> = {}) => ({
-  HUB_URL: hub.url, HUB_SESSION_ID: 's1', HUB_WINDOW_ID: 'v1', WORK_ID: 'w', WORK_TOKEN_FILE: tokenFile, ...more,
+  HUB_URL: hub.url, HUB_SESSION_ID: 's1', HUB_WINDOW_ID: 'v1', WORK_ID: 'w', WORK_TOKEN_FILE: tokenFile, HUB_HOOK_TOKEN: HOOK_TOKEN, ...more,
 })
 async function open(more?: Record<string, string>): Promise<FakeClaude> {
   const session = await startFakeClaude(env(more), workspace)
@@ -62,7 +64,11 @@ test('도구 5개와 채널을 알리고 Hub에 인사한다', async () => {
     ['fail_step', ['run_id', 'step_id', 'reason']],
   ])
   expect(tools.every((t) => t.description && !('$schema' in t.inputSchema))).toBe(true)
-  expect(await hub.joined()).toMatchObject({ sessionId: 's1', windowId: 'v1', pid: session.pid, negotiated: '2025-11-25' })
+  expect(await hub.joined()).toMatchObject({ sessionId: 's1', windowId: 'v1', pid: session.pid, negotiated: '2025-11-25', hookTokenHash: createHash('sha256').update(HOOK_TOKEN).digest('hex') })
+  expect(JSON.stringify(hub.got)).not.toContain(HOOK_TOKEN)
+  // Claude Code가 bridge에 넘기는 환경 변수는 여기에 적은 것이다.
+  const { mcpServers } = JSON.parse(readFileSync(join(BOOT, '../.mcp.json'), 'utf8'))
+  expect(Object.keys(mcpServers.bridge.env).sort()).toEqual(['HUB_BRIDGE_ENTRY', ...Object.keys(env())].sort())
 })
 
 test('채널 메시지와 승인 요청이 오간다. 없는 id는 빈 값으로 보내지 않는다', async () => {
@@ -131,6 +137,7 @@ test('토큰 파일이 없으면 이유를 남기고 생길 때까지 시도한�
   expect(log()).toContain('"message_id":"m1"')
   expect(log()).not.toMatch(/비밀/)
   expect(log()).not.toContain(TOKEN)
+  expect(log()).not.toContain(HOOK_TOKEN)
   expect(readdirSync(workspace)).toEqual([])
 })
 
@@ -218,6 +225,7 @@ test.each([
   ['HUB_SESSION_ID', '', 'HUB_SESSION_ID'],
   ['WORK_ID', '${WORK_ID}', 'WORK_ID'],
   ['WORK_TOKEN_FILE', 'bridge.token', 'WORK_TOKEN_FILE'],
+  ['HUB_HOOK_TOKEN', '${HUB_HOOK_TOKEN}', 'HUB_HOOK_TOKEN'],
 ])('%s가 틀리면 이유를 stderr에 쓰고 끝난다', async (name, value, reason) => {
   const { child, seen } = raw(env({ [name]: value }))
   await until('종료', () => child.exitCode !== null && seen.stderr !== '')
@@ -238,7 +246,7 @@ test('실제 Hub에 연결해 확인 메시지에 답하면 connected가 된다'
       'id: w\nname: 시험\nproject: p\ntype: document\nlifetime: recurring\ndataPolicy: external_ok\nsteps:\n  - { id: draft, kind: agent, goal: 쓴다 }\n', {})
     real.works.setStatus('w', 'active')
     const status = () => db.prepare("SELECT status FROM sessions WHERE work_id = 'w'").pluck().get()
-    const session = await open({ HUB_URL: `ws://127.0.0.1:${real.port}/session` })
+    const session = await open({ HUB_URL: `ws://127.0.0.1:${real.port}/session`, HUB_HOOK_TOKEN: readFileSync(join(runDir, 'hook.token'), 'utf8') })
     const probe = await until('확인 메시지', () => session.messages[0])
     expect(probe.meta.kind).toBe('probe')
     expect(status()).toBe('checking')

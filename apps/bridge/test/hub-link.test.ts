@@ -39,7 +39,7 @@ afterEach(async () => {
 /** 시험에서는 간격을 줄인다. */
 function start(opts: Partial<LinkOptions> = {}, revision = '2025-11-25'): HubLink {
   const link = new HubLink({
-    url: hub.url, tokenFile, sessionId: 's1', windowId: 'v1', holdMs: 5000, minDelayMs: 20, maxDelayMs: 100, slowDelayMs: 300,
+    url: hub.url, tokenFile, sessionId: 's1', windowId: 'v1', hookTokenHash: 'h1', holdMs: 5000, minDelayMs: 20, maxDelayMs: 100, slowDelayMs: 300,
     log: (event, extra) => void logged.push({ event, ...extra }),
     onMessage: (content, meta) => void messages.push({ content, meta }),
     onVerdict: (requestId, behavior) => void verdicts.push([requestId, behavior]),
@@ -62,7 +62,7 @@ describe('연결', () => {
   test('hello를 먼저 보내고 메시지와 판정을 넘긴다', async () => {
     start()
     const hello = await hub.joined()
-    expect(hello).toEqual({ type: 'hello', protocol: 1, instanceId: hello.instanceId, sessionId: 's1', windowId: 'v1', pid: process.pid, negotiated: '2025-11-25' })
+    expect(hello).toEqual({ type: 'hello', protocol: 1, instanceId: hello.instanceId, sessionId: 's1', windowId: 'v1', pid: process.pid, negotiated: '2025-11-25', hookTokenHash: 'h1' })
     hub.send({ type: 'message', content: '확인', meta: { message_id: 'm1', kind: 'probe' } })
     hub.send({ type: '모르는 종류' })
     hub.conns[0]!.ws.send('JSON이 아님')
@@ -214,7 +214,18 @@ describe('Hub가 닫은 이유', () => {
     expect(performance.now() - from).toBeGreaterThan(150)
   })
 
-  test.each([SESSION_CLOSE.taken, SESSION_CLOSE.protocol])('답을 받지 못한 호출은 %i로 거절돼도 처리됐는지 알 수 없다고 알린다', async (code) => {
+  test('창의 hook 토큰이 바뀌었으면 다시 연결하지 않고, 도구와 기록에 창을 다시 열라고 알린다', async () => {
+    hub.onHello = () => SESSION_CLOSE.outdated
+    const link = start()
+    expect(await ack(link)).toMatchObject({ ok: false, text: expect.stringContaining('다시 열') })
+    expect((await ack(link)).text).toContain('다시 열')
+    expect(logged).toContainEqual({ event: 'hub_closed', code: 4403 })
+    expect(logged).toContainEqual({ event: 'window_outdated', reason: expect.stringContaining('다시 열') })
+    // 가장 긴 간격(300ms)의 두 배 동안 연결이 없다. 없는 일이라 기다릴 조건이 없다.
+    await expect(until('두 번째 연결', () => hub.conns.length > 1, 600)).rejects.toThrow('제한 시간')
+  })
+
+  test.each([SESSION_CLOSE.taken, SESSION_CLOSE.protocol, SESSION_CLOSE.outdated])('답을 받지 못한 호출은 %i로 거절돼도 처리됐는지 알 수 없다고 알린다', async (code) => {
     const link = start()
     await hub.joined()
     hub.onCall = () => undefined

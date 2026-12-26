@@ -164,7 +164,7 @@ export function runUsage(db: Db, runId: string): RunDetail['usage'] {
   return { ...sums, partial: db.prepare('SELECT usage_partial FROM runs WHERE id = ?').pluck().get(runId) === 1 }
 }
 
-/** 실제 값은 공식 문서와 다르다(repl_main_thread, agent:builtin:Explore, quota_check). 문서의 main과 subagent도 받고, 모르는 것은 other다. */
+/** 메인은 repl_main_thread(공식 문서와 같음), 서브에이전트는 agent:builtin:Explore처럼 온다. 통계(metric)가 쓰는 main과 subagent도 받고, quota_check처럼 모르는 것은 other다. */
 export function usageGroup(source: string): 'main' | 'subagents' | 'other' {
   if (source === 'repl_main_thread' || source === 'main') return 'main'
   return source === 'subagent' || source.startsWith('agent:') ? 'subagents' : 'other'

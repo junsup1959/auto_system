@@ -325,7 +325,7 @@ describe('세션의 답과 상태', () => {
   const user = (method: string, path: string, body?: unknown) => asUser(h, s.port)(method, path, body)
   const replies = () => h.db.prepare("SELECT * FROM messages WHERE kind = 'reply' ORDER BY rowid").all() as Record<string, any>[]
   async function working() {
-    const bridge = new Bridge(s.port, tokenOf(h))
+    const bridge = new Bridge(s.port, tokenOf(h), tokenOf(h, 'w', 'hook'))
     await bridge.opened()
     bridge.hello()
     await bridge.ack(await bridge.message('probe'))
@@ -389,7 +389,7 @@ describe('세션의 답과 상태', () => {
       return Object.fromEntries(works.map((w) => [w.id, w.session]))
     }
     expect(await states()).toEqual({ w: { state: 'offline' }, plain: null })
-    const bridge = new Bridge(s.port, tokenOf(h))
+    const bridge = new Bridge(s.port, tokenOf(h), tokenOf(h, 'w', 'hook'))
     await bridge.opened()
     bridge.hello()
     const probe = await bridge.message('probe')

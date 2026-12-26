@@ -31,11 +31,15 @@ export class Bridge {
   readonly ws: WebSocket
   readonly got: HubMessage[] = []
   code: number | undefined
+  reason = ''
+  /** hello에 넣는, 창을 열 때의 hook 토큰의 해시. undefined면 보내지 않는다. */
+  hookTokenHash: string | undefined
   private calls = 0
   private readonly name: string
 
-  constructor(port: number, token: string, options: { autoPong?: boolean } = {}) {
+  constructor(port: number, token: string, hookToken: string, options: { autoPong?: boolean } = {}) {
     this.name = `b${made++}`
+    this.hookTokenHash = createHash('sha256').update(hookToken).digest('hex')
     this.ws = new WebSocket(`ws://127.0.0.1:${port}/session`, { ...options, headers: { authorization: `Bearer ${token}` } })
     this.ws.on('message', (data) => {
       const raw = JSON.parse(String(data)) as unknown
@@ -43,7 +47,10 @@ export class Bridge {
       expect(message).toEqual(raw)
       this.got.push(message)
     })
-    this.ws.on('close', (code) => (this.code = code))
+    this.ws.on('close', (code, reason) => {
+      this.code = code
+      this.reason = String(reason)
+    })
     bridges.push(this)
   }
 
@@ -55,7 +62,7 @@ export class Bridge {
   }
   /** 창은 bridge마다 다른 것으로 둔다. */
   hello(instanceId = 'i1', sessionId = 's1', protocol = 1, windowId = `w-${instanceId}`): void {
-    this.send({ type: 'hello', protocol, instanceId, sessionId, windowId, pid: 1, negotiated: '2025-11-25' })
+    this.send({ type: 'hello', protocol, instanceId, sessionId, windowId, pid: 1, negotiated: '2025-11-25', hookTokenHash: this.hookTokenHash })
   }
   get messages(): Message[] {
     return this.got.filter((m) => m.type === 'message')
@@ -100,7 +107,8 @@ export async function bootSessions(h: Hub, opts: { errors: string[]; sendMs?: nu
   const kick = () => void engine.tick().catch((error: unknown) => void errors.push(String(error)))
   const records = new Records(h.ctx)
   const channel: ChannelTransport = new ChannelTransport({
-    ctx: h.ctx, ackTimeoutSec: ackSec, engine: () => engine, permissions: () => permissions, clean: (text) => records.cleanText(text), sendMs, kick, log,
+    ctx: h.ctx, ackTimeoutSec: ackSec, engine: () => engine, permissions: () => permissions, clean: (text) => records.cleanText(text),
+    hookTokenLive: (workId, hash) => h.tokens.isLive(workId, 'hook', hash), sendMs, kick, log,
   })
   const engine: Engine = new Engine({
     ctx: h.ctx, works: h.works, artifacts: h.artifacts, runner: h.runner, transport: channel, workspaceRoot: h.dirs.workspaces,

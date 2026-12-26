@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync, rmSync } from 'node:fs'
 import { request } from 'node:http'
 import { join } from 'node:path'
@@ -15,7 +16,7 @@ import type { ChannelTransport } from '../src/session/channel.ts'
 import { type Hub, setupHub } from './fakes.ts'
 import { until } from './processes.ts'
 import { call, makeRoot } from './server-client.ts'
-import { bootSessions, Bridge, bridges, type Message, tokenOf } from './session-client.ts'
+import { asUser, bootSessions, Bridge, bridges, type Message, postHook, tokenOf } from './session-client.ts'
 
 const ACK_SEC = 120
 const PING_MS = 10_000
@@ -73,7 +74,7 @@ afterEach(async () => {
 
 const token = (workId = 'w', kind = 'bridge') => readFileSync(join(h.tokens.folder(workId), `${kind}.token`), 'utf8')
 async function connect(workId = 'w', options?: { autoPong?: boolean }): Promise<Bridge> {
-  const bridge = new Bridge(port, token(workId), options)
+  const bridge = new Bridge(port, token(workId), token(workId, 'hook'), options)
   await bridge.opened()
   return bridge
 }
@@ -361,7 +362,7 @@ describe('연결의 수명', () => {
     expect(row()).toBeUndefined()
   })
 
-  test('토큰이 바뀌거나 폐기되면 곧 4401로 닫고, 새 토큰으로는 확인 없이 이어진다', async () => {
+  test('bridge 토큰이 바뀌거나 폐기되면 곧 4401로 닫고, hook 토큰이 그대로인 창은 새 토큰으로 확인 없이 이어진다', async () => {
     const bridge = await ready()
     rmSync(join(h.tokens.folder('w'), 'bridge.token'))
     h.tokens.ensure('w')
@@ -372,6 +373,46 @@ describe('연결의 수명', () => {
     h.works.setStatus('w', 'archived')
     expect(await again.closed()).toBe(SESSION_CLOSE.revoked)
     expect(channel.openCount()).toBe(0)
+  })
+
+  test('업무를 보관했다가 다시 켜면 열려 있던 창은 4403으로 거절하고, 새로 연 창은 지시를 받고 hook도 통한다', async () => {
+    const old = await ready()
+    const oldHook = token('w', 'hook')
+    h.works.setStatus('w', 'archived')
+    expect(await old.closed()).toBe(SESSION_CLOSE.revoked)
+    h.works.setStatus('w', 'active')
+    await startRun()
+
+    const outdated = new Bridge(port, token(), oldHook)
+    await outdated.opened()
+    outdated.hello()
+    expect(await outdated.closed()).toBe(SESSION_CLOSE.outdated)
+    expect(outdated.reason).toContain('다시 여세요')
+    await engine.tick()
+    expect([channel.detail('w'), row().status, outdated.got]).toEqual(['offline', 'offline', []])
+    expect((await postHook(h, port, 'Stop', {}, { token: oldHook })).status).toBe(401)
+
+    const reopened = await ready('i2')
+    expect(await reopened.message('instruction')).toBeDefined()
+    expect((await postHook(h, port, 'PreToolUse', { tool_name: 'Bash', tool_use_id: 't' }, { windowId: 'w-i2' })).status).toBe(200)
+  })
+
+  test.each([['없으면', undefined], ['다른 종류의 것이면', 'bridge'], ['다른 업무의 것이면', 'w2'], ['읽을 수 없으면', 'x']])('hello의 hook 토큰 해시가 %s 4403으로 거절한다', async (_name, given) => {
+    h.register(work('w2'))
+    const hashOf = (text: string) => createHash('sha256').update(text).digest('hex')
+    const bridge = await connect()
+    bridge.hookTokenHash = given === 'bridge' ? hashOf(token()) : given === 'w2' ? hashOf(token('w2', 'hook')) : given
+    bridge.hello()
+    expect(await bridge.closed()).toBe(SESSION_CLOSE.outdated)
+    expect([row(), channel.detail('w')]).toEqual([undefined, 'offline'])
+  })
+
+  test('연결된 채로 hook 토큰만 새로 만들어져도 그 창을 4403으로 끊는다', async () => {
+    const bridge = await ready()
+    rmSync(join(h.tokens.folder('w'), 'hook.token'))
+    h.tokens.ensure('w')
+    expect(await bridge.closed()).toBe(SESSION_CLOSE.outdated)
+    expect(row().status).toBe('offline')
   })
 
   test('토큰이 통하지 않게 된 뒤에 온 요청은 처리하지 않는다', async () => {
@@ -503,6 +544,47 @@ describe('도구 호출', () => {
     await restart()
     expect(await bridge.call('fail_step', reason, 'fail')).toMatchObject({ ok: true })
     expect([h.run(), h.attempts('draft')]).toEqual(['failed', 1])
+  })
+
+  test('질문, 선택지, 요약, 산출물 이름, 실패 이유의 토큰은 가려서 저장한다. 실패 이유는 이벤트에 없고 실행 상세에만 있다', async () => {
+    const [bridge, secret] = [await ready(), token('w', 'hook')]
+    /** 이벤트까지 모든 표의 내용 */
+    const stored = () => {
+      const tables = h.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all() as string[]
+      return JSON.stringify(tables.map((table) => h.db.prepare(`SELECT * FROM "${table}"`).all()))
+    }
+    await startRun()
+    await bridge.ack(await bridge.message('instruction'))
+    const question = { ...at(), question: `이 값? ${secret}`, options: [`가 ${secret}`, '나'] }
+    // 가리면 같아지는 선택지는 어느 것을 골랐는지 알 수 없다.
+    const same = await bridge.call('request_decision', { ...question, options: [secret, token()] })
+    expect(same).toMatchObject({ ok: false, text: expect.stringContaining('같아집니다') })
+    expect(h.db.prepare('SELECT COUNT(*) FROM approvals').pluck().get()).toBe(0)
+
+    expect(await bridge.call('request_decision', question, 'q')).toMatchObject({ ok: true })
+    await reboot()
+    const again = await joined()
+    expect(await again.call('request_decision', question, 'q')).toMatchObject({ ok: true })
+    const asked = h.db.prepare('SELECT id, payload FROM approvals').get() as { id: string; payload: string }
+    expect(JSON.parse(asked.payload)).toEqual({ question: '이 값? [가림]', options: ['가 [가림]', '나'] })
+    expect(engine.answerDecision(asked.id, '가 [가림]', { user: 'me' })).toMatchObject({ applied: true })
+    expect(await again.call('complete_step', { ...at(), outputs: [`${secret}.md`], summary: `끝 ${secret}` })).toMatchObject({ ok: true })
+    expect(JSON.parse(h.stepRow('draft').result!)).toMatchObject({ summary: '끝 [가림]', reportedOutputs: ['[가림].md'] })
+    await engine.tick()
+
+    await startRun()
+    await until('두 번째 지시', () => again.kinds().includes('instruction'))
+    const run = at().run_id
+    expect(await again.call('fail_step', { ...at(), reason: `원본이 비었다 ${secret}` })).toMatchObject({ ok: true })
+    expect(stored()).not.toContain(secret)
+    expect(JSON.stringify(h.db.prepare('SELECT * FROM events').all())).not.toContain('원본이 비었다')
+    const { body } = await asUser(h, port)('GET', `/api/runs/${run}`)
+    expect(body.steps[0]).toMatchObject({ status: 'failed', result: { reason: '원본이 비었다 [가림]' } })
+
+    h.works.setStatus('w', 'archived')
+    h.works.setStatus('w', 'trashed')
+    await h.works.purge('w')
+    expect(stored()).not.toContain('원본이 비었다')
   })
 
   test('다른 업무의 실행, 단계, 메시지는 답으로 거절하고 아무것도 바꾸지 않는다', async () => {
@@ -834,9 +916,9 @@ test('실제 Hub에 붙은 세션은 닫을 때 1001을 받고, 다시 켜면 �
     db.close()
     hub.works.create(work(), {})
     hub.works.setStatus('w', 'active')
-    const secret = readFileSync(join(place.root, '.run', 'w', 'bridge.token'), 'utf8')
+    const secret = (kind: string) => readFileSync(join(place.root, '.run', 'w', `${kind}.token`), 'utf8')
     const open = async () => {
-      const bridge = new Bridge(hub.port, secret)
+      const bridge = new Bridge(hub.port, secret('bridge'), secret('hook'))
       await bridge.opened()
       bridge.hello()
       return bridge
@@ -856,6 +938,22 @@ test('실제 Hub에 붙은 세션은 닫을 때 1001을 받고, 다시 켜면 �
     const second = await open()
     expect(await second.ack(instruction)).toMatchObject({ ok: true })
     expect(second.kinds()).toEqual([])
+
+    // Hub가 꺼진 사이에 hook 토큰의 파일을 잃으면 새로 만든다. 열려 있던 창의 hook은 401이 된다.
+    const old = secret('hook')
+    await hub.close()
+    rmSync(join(place.root, '.run', 'w', 'hook.token'))
+    hub = await startHub({ root: place.root })
+    const outdated = new Bridge(hub.port, secret('bridge'), old)
+    await outdated.opened()
+    outdated.hello()
+    expect(await outdated.closed()).toBe(SESSION_CLOSE.outdated)
+    // 자리를 남겨 두지 않아 새로 연 창이 바로 붙는다.
+    const reopened = new Bridge(hub.port, secret('bridge'), secret('hook'))
+    await reopened.opened()
+    reopened.hello('i2')
+    await reopened.ack(await reopened.message('probe'))
+    expect(outdated.kinds()).toEqual([])
   } finally {
     await hub.close()
     rmSync(place.tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })

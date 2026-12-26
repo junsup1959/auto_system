@@ -55,7 +55,7 @@ const task = (type: string) => ({ id: 't', type, status: 'running', description:
 const stop = (more: object = {}) => hook('Stop', { background_tasks: [], session_crons: [], stop_hook_active: false, last_assistant_message: '끝', ...more })
 
 async function ready(instanceId = 'i1', sessionId = 's1'): Promise<Bridge> {
-  const bridge = new Bridge(port, tokenOf(h))
+  const bridge = new Bridge(port, tokenOf(h), tokenOf(h, 'w', 'hook'))
   await bridge.opened()
   bridge.hello(instanceId, sessionId)
   expect(await bridge.ack(await bridge.message('probe'))).toMatchObject({ ok: true })
@@ -240,7 +240,7 @@ describe('다른 창', () => {
     const bridge = await working()
     bridge.send({ type: 'permission_request', id: 'c1', requestId: 'r1', toolName: 'Bash', description: '', inputPreview: '{ "command": "ls" }' })
     await until('저장', () => bridge.results('c1').length === 1)
-    const second = new Bridge(port, tokenOf(h))
+    const second = new Bridge(port, tokenOf(h), tokenOf(h, 'w', 'hook'))
     await second.opened()
     second.hello('i2', 's2')
     expect(await second.closed()).toBe(4409)
@@ -278,7 +278,7 @@ describe('다른 창', () => {
     await boot()
     // 첫 창이 다시 연결하기 전에도 저장한 창으로 가린다.
     await hook('PreToolUse', { ...bash('x'), session_id: 's2' }, OTHER)
-    const again = new Bridge(port, tokenOf(h))
+    const again = new Bridge(port, tokenOf(h), tokenOf(h, 'w', 'hook'))
     await again.opened()
     again.hello()
     await until('다시 연결', () => channel.detail('w') === 'connected')

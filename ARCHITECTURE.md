@@ -619,7 +619,7 @@ Tested: npm test (pass)
 
 ### 9.1 시작
 
-`agent` 단계가 있는 업무만 세션이 필요하다. Hub는 활성 업무마다 `.run/<workId>/`에 토큰 두 개(`bridge.token`, `hook.token`)를 만든다. PC에서 `start-work.ps1 <workId> -Root <root>`를 실행하면 Hub에 세션을 여는 데 필요한 값을 묻고, 같은 폴더에 `settings.json`과 `prompt.md`를 쓴 뒤 `claude`를 연다. `-All`은 열려 있어야 할 업무를 모두 시작한다. `-New`는 앞의 대화를 잇지 않고 새로 연다.
+`agent` 단계가 있는 업무만 세션이 필요하다. Hub는 활성 업무마다 `.run/<workId>/`에 토큰 두 개(`bridge.token`, `hook.token`)를 만든다. 보관하거나 휴지통에 넣으면 폐기하고 다시 켜면 새로 만든다. 창은 열 때의 hook 토큰을 계속 쓰므로, 토큰이 바뀌면 창을 닫고 다시 열어야 한다. PC에서 `start-work.ps1 <workId> -Root <root>`를 실행하면 Hub에 세션을 여는 데 필요한 값을 묻고, 같은 폴더에 `settings.json`과 `prompt.md`를 쓴 뒤 `claude`를 연다. `-All`은 열려 있어야 할 업무를 모두 시작한다. `-New`는 앞의 대화를 잇지 않고 새로 연다.
 
 ```powershell
 claude --name weekly-report `
@@ -702,7 +702,8 @@ Node로 실행하는 stdio MCP 서버다. Hub에는 WebSocket으로 **나가는*
 - `meta` 키에는 영문자, 숫자, 밑줄만 쓴다. 다른 문자가 있으면 조용히 버려진다.
 - stdout은 MCP 전용이다. 로그는 stderr나 파일에 쓴다.
 - MCP SDK 버전을 고정한다. 현재 최신 프로토콜 개정판인 `2026-07-28`은 초기화 절차와 서버가 먼저 보내는 알림의 전달 방식을 바꿨고, 이 개정판으로 협상되면 채널이 등록되지 않을 수 있다. bridge는 그 이전 개정판으로 협상되는 SDK 버전을 쓰고, 0단계에서는 `@modelcontextprotocol/sdk` 1.32.3으로 `2025-11-25`가 협상됐다.
-- 플러그인의 `.mcp.json`이 세션을 연 환경 변수에서 `HUB_URL`, `HUB_SESSION_ID`, `HUB_WINDOW_ID`, `WORK_ID`, `WORK_TOKEN_FILE`을 넘겨받는다. 토큰의 값이 아니라 파일의 경로만 넘긴다. 권한은 Hub가 토큰으로 검사한다.
+- 플러그인의 `.mcp.json`이 세션을 연 환경 변수에서 `HUB_URL`, `HUB_SESSION_ID`, `HUB_WINDOW_ID`, `HUB_HOOK_TOKEN`, `WORK_ID`, `WORK_TOKEN_FILE`을 넘겨받는다. bridge 토큰은 값이 아니라 파일의 경로만 넘긴다. 권한은 Hub가 토큰으로 검사한다.
+- bridge는 연결할 때 hook 토큰의 SHA-256 해시를 `hello`로 보낸다. 지금 통하는 토큰의 것이 아니면 그 창의 hook이 모두 거절되므로, Hub는 연결을 거절하고 창을 다시 열라고 알린다.
 - Hub와 연결이 끊긴 동안 들어온 도구 호출은 bridge가 붙잡아 두었다가, 다시 연결되면 같은 요청 id로 보낸다. 60초 안에 연결되지 않으면 오류를 돌려준다. [기본값]
 
 | 도구 | 동작 |

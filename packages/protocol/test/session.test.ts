@@ -39,6 +39,11 @@ describe.each([
   })
 })
 
+test('hello에 hook 토큰의 해시가 없어도 읽어서, Hub가 이유를 알리고 거절할 수 있게 한다', () => {
+  expect(bridgeMessageSchema.parse({ ...hello, hookTokenHash: 'h' })).toEqual({ ...hello, hookTokenHash: 'h' })
+  expect(bridgeMessageSchema.safeParse({ ...hello, hookTokenHash: 1 }).success).toBe(false)
+})
+
 test('서로 다른 방향의 메시지는 받지 않는다', () => {
   expect(hubMessageSchema.safeParse(hello).success).toBe(false)
   expect(bridgeMessageSchema.safeParse({ type: 'verdict', requestId: 'a', behavior: 'allow' }).success).toBe(false)

@@ -50,7 +50,7 @@ export async function makePlace() {
       for (const kind of ['bridge', 'hook']) secrets.add(readFileSync(join(dir, `${kind}.token`), 'utf8'))
       const claude = await startFakeClaude({
         HUB_URL: `ws://127.0.0.1:${port}/session`, HUB_SESSION_ID: `session-${workId}`, HUB_WINDOW_ID: windowId, WORK_ID: workId,
-        WORK_TOKEN_FILE: join(dir, 'bridge.token'),
+        WORK_TOKEN_FILE: join(dir, 'bridge.token'), HUB_HOOK_TOKEN: readFileSync(join(dir, 'hook.token'), 'utf8'),
       }, tmp)
       sessions.push(claude)
       const session: Session = {

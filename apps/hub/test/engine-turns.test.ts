@@ -383,6 +383,42 @@ test('시킨 일이 없거나 받지 않았으면 턴이 끝나도 아무것도 
   nothing()
 })
 
+test('답이 세션에 닿기 전에 끝난 턴은 세지 않고, 답을 받은 뒤에 보고 없이 끝나면 묻는다', async () => {
+  await working()
+  // 앞에서 이미 물었어도 확인으로 넘기지 않는다.
+  expect(h.engine.turnEnded('w').ask).toBeDefined()
+  ask()
+  reply()
+  const waiting = (state: string) => {
+    const before = eventCount()
+    expect(last('answer').state).toBe(state)
+    expect(h.engine.turnEnded('w')).toEqual({})
+    expect([eventCount(), both()]).toEqual([before, ['running', 'running']])
+  }
+  waiting('queued')
+  await h.tick()
+  waiting('sent')
+  ackLast('answer')
+  expect(h.engine.turnEnded('w')).toEqual({})
+  expect(both()).toEqual(['needs_check', 'needs_check'])
+})
+
+test('답을 받고 보고 없이 턴이 끝나면 한 번 묻는다', async () => {
+  await working()
+  ask()
+  reply()
+  await h.tick()
+  ackLast('answer')
+  expect(h.engine.turnEnded('w').ask).toBeDefined()
+})
+
+test('세션이 멈춘 오류는 종류만 이벤트에 남긴다', async () => {
+  await working()
+  h.engine.turnFailed('w', '요청에 든 글: 비밀')
+  expect(both()).toEqual(['needs_check', 'needs_check'])
+  expect(JSON.stringify(h.db.prepare('SELECT * FROM events').all())).not.toContain('비밀')
+})
+
 test('물은 뒤에 보고하면 정상으로 끝난다', async () => {
   await working()
   expect(h.engine.turnEnded('w').ask).toBeDefined()

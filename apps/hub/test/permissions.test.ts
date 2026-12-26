@@ -57,7 +57,7 @@ const bash = (command = 'echo hi') => ({ tool_name: 'Bash', tool_input: { comman
 const preview = (command = 'echo hi') => `{ "command": ${JSON.stringify(command)} }`
 
 async function join(instanceId = 'i1', sessionId = 's1'): Promise<Bridge> {
-  const bridge = new Bridge(port, tokenOf(h))
+  const bridge = new Bridge(port, tokenOf(h), tokenOf(h, 'w', 'hook'))
   await bridge.opened()
   bridge.hello(instanceId, sessionId)
   await until('hello 처리', () => s.channel.sessionKey('w') === `${instanceId}:${sessionId}`)

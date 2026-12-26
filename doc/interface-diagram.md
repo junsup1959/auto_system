@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-27
-변경 요약: Claude 세션과의 연결을 더했다. 세션 모듈의 그림, 세션을 열고 확인하는 순서, 지시와 보고, 취소, 도구 승인, 사용량의 순서다.
+변경 요약: Claude 세션과의 연결을 더했다. 세션 모듈의 그림, 세션을 열고 확인하는 순서, 지시와 보고, 취소, 도구 승인, 사용량의 순서다. 토큰이 바뀐 창의 거절도 넣었다.
 
 실행할 수 있는 것은 Hub 프로세스, Runner 프로세스, 사용자 만들기 명령, 업무 세션을 여는 명령이다. 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -224,7 +224,10 @@ sequenceDiagram
   end
   claude->>hub: POST /hooks/SessionStart
   claude->>bridge: 띄우기, MCP initialize
-  bridge->>hub: WebSocket /session, hello
+  bridge->>hub: WebSocket /session, hello (hook 토큰의 해시)
+  opt 창을 연 뒤에 토큰이 바뀜
+    hub-->>bridge: 4403으로 닫음. 창을 다시 열어야 한다
+  end
   Note over hub: offline → checking
   hub->>bridge: message (kind probe)
   bridge->>claude: 채널 알림

@@ -332,7 +332,12 @@ export function acceptReport(
       transition(ctx, 'message', message.id, 'done')
     }
 
-    if (report.done === 'failed') return failStep(ctx, task, cap(report.reason, MAX_TEXT))
+    if (report.done === 'failed') {
+      // 세션의 글은 영구 삭제가 지우는 곳(result, feedback)에만 둔다. 이벤트는 지울 수 없다.
+      const reason = cap(report.reason, MAX_TEXT)
+      ctx.db.prepare('UPDATE steps SET result = ? WHERE id = ?').run(JSON.stringify({ reason }), stepId)
+      return failStep(ctx, task, '세션이 할 수 없다고 보고했습니다', reason)
+    }
     const problem = storeOutput(deps, task)
     if (problem !== undefined) throw new Refused(problem)
     const sha256 = ctx.db.prepare('SELECT sha256 FROM artifacts WHERE step_id = ?').pluck().get(stepId) as string | undefined

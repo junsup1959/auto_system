@@ -107,6 +107,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const records = new Records(ctx)
   const channel = opts.transport ? undefined : new ChannelTransport({
     ctx, ackTimeoutSec: limits.ackTimeoutSec, engine: () => engine, permissions: () => permissions, clean: (text) => records.cleanText(text),
+    hookTokenLive: (workId, hash) => tokens.isLive(workId, 'hook', hash),
     kick: () => kick(), log: (what, error) => logSession(what, error),
   })
   const transport = opts.transport ?? channel!

@@ -1,7 +1,7 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-27
-변경 요약: "Claude 세션" 절(bridge 도구, `/session`, hook, 세션 여는 명령, 토큰, 사용량)을 더했다. API에 업무 지시(`POST /api/works/:id/messages`), 도구 승인과 질문의 판정, 업무의 세션 상태, 실행의 사용량을 더했다. `SessionTransport`, `Engine`, 이벤트, 테이블, `limits`의 설명과 근거를 코드에 맞췄다.
+변경 요약: "Claude 세션" 절(bridge 도구, `/session`, hook, 세션 여는 명령, 토큰, 사용량)을 더했다. API에 업무 지시(`POST /api/works/:id/messages`), 도구 승인과 질문의 판정, 업무의 세션 상태, 실행의 사용량을 더했다. `SessionTransport`, `Engine`, 이벤트, 테이블, `limits`의 설명과 근거를 코드에 맞췄다. 마지막으로 `hello`의 `hookTokenHash`와 닫기 코드 4403, 세션의 글을 저장하기 전에 가리는 것, 실패 이유를 `steps.result`에 두는 것을 더했다.
 
 지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`, HTTP 서버, 그리고 이를 묶어 띄우는 Hub 프로세스(`main.ts`)다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. `apps/bridge`(`@hub/bridge`)에는 Claude 세션과 Hub를 잇는 bridge와 세션을 여는 명령이 있다. Hub와 Runner를 자동으로 띄우는 프로세스는 아직 없다.
 
@@ -319,7 +319,7 @@ Claude Code 세션 하나가 업무 하나를 맡는다. 세션이 띄운 bridge
 | `claude`의 인자 | `--name`, `--session-id` 또는 `--resume`, `--model`, `--permission-mode auto`, `--append-system-prompt-file`, `--settings`, `--agents`(`config/subagents/*.md`를 JSON으로), `--setting-sources project,local`, `--tools`, `--no-chrome`, `--system-prompt-snapshot off`, `--channels plugin:hub-bridge@hub-local` |
 | 내장 도구 | `--tools`에 `Agent`, `Bash`, `Read`, `Edit`, `Write`, `Glob`, `Grep`, `WebSearch`, `WebFetch`, `TaskStop`, `ToolSearch`를 적는다. 실제 세션의 메인에는 `WebFetch`가 없다. 내장 `web-fetch` 서브에이전트가 대신한다 |
 
-토큰은 `claude`의 인자와 설정 파일에 넣지 않는다. hook 토큰은 환경 변수로, bridge 토큰은 파일의 위치(`WORK_TOKEN_FILE`)만 넘긴다. 값과 이유는 아래 "설정과 스크립트의 근거"에 있다.
+토큰은 `claude`의 인자와 설정 파일에 넣지 않는다. hook 토큰은 환경 변수로, bridge 토큰은 파일의 위치(`WORK_TOKEN_FILE`)만 넘긴다. bridge는 연결할 때마다 토큰 파일을 새로 읽지만 hook 토큰은 창을 열 때의 것 그대로다. 그래서 hook 토큰이 바뀌면 창을 새로 열어야 한다. 값과 이유는 아래 "설정과 스크립트의 근거"에 있다.
 
 ### 업무 토큰
 
@@ -328,7 +328,7 @@ Claude Code 세션 하나가 업무 하나를 맡는다. 세션이 띄운 bridge
 | 파일 | `<운영 폴더>/.run/<workId>/bridge.token`, `hook.token`. 무작위 32바이트의 16진수 |
 | DB | `work_tokens`에 sha256과 종류(`bridge`, `hook`)만 |
 | 만드는 때 | `agent` 단계가 있는 업무를 켤 때. Hub가 뜰 때도 없거나 맞지 않으면 다시 만든다 |
-| 끝나는 때 | 보관하거나 휴지통에 넣을 때. 일시정지 동안에는 그대로다 |
+| 끝나는 때 | 보관하거나 휴지통에 넣을 때. 일시정지 동안에는 그대로다. 다시 켜면 새 토큰이라 전에 연 창은 4403으로 거절된다 |
 
 ### bridge 도구
 
@@ -342,6 +342,8 @@ Claude가 보는 이름은 `mcp__plugin_hub-bridge_bridge__<도구>`(`BRIDGE_TOO
 | `complete_step` | `run_id`, `step_id`, `outputs[]`, `summary` | `Engine.completeStep` |
 | `fail_step` | `run_id`, `step_id`, `reason` | `Engine.failStep` |
 
+세션이 쓴 글(`text`, `question`, `options`, `outputs`, `summary`, `reason`)은 저장하기 전에 비밀값을 `[가림]`으로 바꾼다. 가려서 선택지가 같아지면 질문을 거절한다.
+
 입력이 틀렸거나 Hub가 거부하면 도구의 결과가 오류(`isError`)이고 이유가 글로 온다. 채널 메시지는 `content`와 `meta`(`message_id`, `kind`, 있으면 `run_id`, `step_id`)로 온다.
 
 bridge는 MCP의 stdout에 규격 밖의 것을 쓰지 않는다. 기록은 `.run/<workId>/bridge.log`에 남기며 512 KB가 되면 `.1`로 넘긴다. 토큰과 메시지의 내용은 적지 않는다. stdin이 닫히면 끝난다.
@@ -352,7 +354,7 @@ bridge는 MCP의 stdout에 규격 밖의 것을 쓰지 않는다. 기록은 `.ru
 
 | 방향 | 메시지 |
 |---|---|
-| bridge → Hub | `{ type: "hello", protocol, instanceId, sessionId, windowId, pid, negotiated }`. 연결하고 처음 보낸다 |
+| bridge → Hub | `{ type: "hello", protocol, instanceId, sessionId, windowId, pid, negotiated, hookTokenHash }`. 연결하고 처음 보낸다. `hookTokenHash`는 창을 열 때 받은 `HUB_HOOK_TOKEN`의 SHA-256(16진수)이다. 토큰은 보내지 않는다 |
 | | `{ type: "call", id, tool, args }`. 다시 연결하면 같은 `id`로 다시 보낸다. Hub는 업무마다 최근 1,000개의 답을 기억해 두 번 처리하지 않는다 |
 | | `{ type: "permission_request", id, requestId, toolName, description, inputPreview }` |
 | Hub → bridge | `{ type: "result", id, ok, text }` |
@@ -363,6 +365,7 @@ bridge는 MCP의 stdout에 규격 밖의 것을 쓰지 않는다. 기록은 `.ru
 |---|---|---|
 | 4400 `unreadable` | 읽을 수 없거나 순서가 틀린 메시지 | 30초 뒤 다시 연결 |
 | 4401 `revoked` | 토큰이 더는 통하지 않음 | 토큰 파일을 다시 읽고 연결 |
+| 4403 `outdated` | `hookTokenHash`가 이 업무에서 지금 통하는 hook 토큰의 것이 아니거나 없음. 연결된 동안 바뀌어도 닫는다. 이유(`이 창의 토큰이 바뀌었습니다. 창을 닫고 다시 여세요`)를 함께 보낸다 | 다시 연결하지 않는다. 도구 요청마다 창을 닫고 다시 열어야 한다고 답하고 `bridge.log`에 `window_outdated`를 남긴다 |
 | 4408 `noHello` | `hello`를 보내지 않음 | 다시 연결 |
 | 4409 `taken` | 다른 세션이 이 업무를 맡고 있음 | 기다리던 도구 요청에 거절로 답하고 다시 연결해 본다 |
 | 4410 `replaced` | 같은 bridge의 새 연결로 바뀜 | 새 연결을 쓴다 |
@@ -728,6 +731,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 
 - 진행 중이란 단계가 `running`이고 실행이 `running`이나 `waiting_session`인 것이다. 한도나 확인으로 멈춘(`waiting_limit`, `needs_check`) 단계의 늦은 보고도 받는다. 질문의 답을 기다리는(`waiting_input`) 동안의 보고는 거부한다.
 - 완료하면 `steps.result`에 `{ summary, reportedOutputs, artifact }`를 저장한다. `reportedOutputs`는 보고에 적힌 `outputs`를 기록만 한 것이다. 받을지는 정의의 `output`으로 정하고 `outputs`의 경로는 읽지 않는다. `artifact`는 실제로 받은 산출물 `{ name, sha256 }`이며 `output`이 없는 단계에는 없다.
+- 실패하면 `steps.result`에 `{ reason }`을 저장하고, 되돌아간 단계의 `feedback`에도 넣는다. 이벤트의 이유는 정해진 글(`세션이 할 수 없다고 보고했습니다`)이다. 이벤트는 영구 삭제로도 지울 수 없기 때문이다.
 - `reason`과 `summary`는 10,000자, `outputs`는 100개와 항목마다 1,000자까지 저장한다. 넘으면 뒤를 자르고 끝에 `[N자 생략]`, `[N개 생략]`을 적으며, 이 표시도 한도에 든다. 글자 수는 JavaScript 문자열 길이(UTF-16)다.
 
 ### 스크립트 규격
@@ -909,6 +913,7 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `--channels plugin:hub-bridge@hub-local` | Hub의 지시를 받는다. 없으면 지시가 버려진다. 부작용: 아래 관리 정책이 필요하다 | https://code.claude.com/docs/en/channels#security , https://code.claude.com/docs/en/channels-reference#notification-format | 세션마다 `--channels`로 적어야 채널이 열린다. 채널로 읽지 않은 서버의 알림은 오류 없이 버려지고 수신 확인도 없다 |
 | `C:\Program Files\ClaudeCode\managed-settings.json`의 `channelsEnabled: true`, `allowedChannelPlugins`(`hub-bridge@hub-local`)와 `HKLM\SOFTWARE\Policies\Claude`의 `disableWslSessions` = `false`. `scripts/channel-policy.ps1`이 관리자 권한으로 쓴다 | 직접 만든 채널을 경고 없이 쓴다. 없으면 `no_channel`이 된다. 뒤의 값은 관리 설정이 있으면 데스크톱 앱의 WSL 세션이 막히는 것을 푼다. 부작용: 허용 목록이 기본 목록을 대신해 다른 채널 플러그인은 막힌다. `-Remove`로 되돌리며, 이때 `disableWslSessions`는 누가 적었든 `false`면 지우고 빈 `ClaudeCode` 폴더가 남는다. 64비트 PowerShell에서 실행한다 | https://code.claude.com/docs/en/channels#restrict-which-channel-plugins-can-run , https://code.claude.com/docs/en/managed-settings , https://code.claude.com/docs/en/admin-setup#wsl-sessions-in-claude-code-desktop | 허용 목록은 `channelsEnabled`가 참일 때 기본 목록을 대신하고, 목록에 없는 플러그인은 세션은 열리지만 채널이 등록되지 않는다. 관리 설정은 다른 모든 설정보다 앞선다. WSL 세션은 레지스트리 값으로 허용한다 |
 | 플러그인 `hub-bridge@hub-local`을 `--scope local`로 설치 | 이 작업 폴더에서만 bridge가 뜬다. 없으면 도구와 채널이 없다. 되돌리기: 작업 폴더에서 `claude plugin uninstall hub-bridge@hub-local --scope local`, 모두 지울 때는 `claude plugin marketplace remove hub-local` | https://code.claude.com/docs/en/plugins/cli-reference#plugin-install , https://code.claude.com/docs/en/plugins/loading#in-place-and-copied-plugins | `local`은 `.claude/settings.local.json`에 적는다. 로컬 경로로 더한 marketplace의 상대 경로 플러그인은 복사하지 않고 그 자리에서 읽는다. marketplace는 사용자 설정에 적힌다 |
+| `.mcp.json`의 `env`에 `HUB_HOOK_TOKEN`을 `${HUB_HOOK_TOKEN}`으로 적음 | bridge가 이 창의 hook 토큰을 해시로 알려, 토큰이 바뀐 창이 정상으로 보이지 않게 한다. 파일에는 변수 이름만 있다. 없으면 bridge가 이유를 쓰고 끝난다. 부작용: bridge 프로세스의 환경 변수에 토큰이 있다. 세션의 Bash도 이미 볼 수 있는 값이다. 되돌리기: 그 줄을 지우면 세션이 연결되지 않는다 | https://code.claude.com/docs/en/mcp , https://code.claude.com/docs/en/plugins/loading (2026-12-27 확인) | `${이름}`은 환경 변수의 값으로 바뀌고, 없는 변수면 경고하고 글자 그대로 둔다. 로컬 경로로 더한 marketplace의 플러그인을 고치면 다음 세션부터 적용된다 |
 | `.mcp.json`의 `alwaysLoad: true`, `boot.mjs`가 `HUB_BRIDGE_ENTRY`를 읽음 | 보고 도구를 찾지 않고 바로 쓴다. 세션은 열 때의 bridge를 끝까지 쓴다(자체 결정). 없으면 배포로 파일이 바뀔 때 bridge가 달라진다 | https://code.claude.com/docs/en/mcp#exempt-a-server-from-deferral | `alwaysLoad`가 참이면 그 서버의 도구는 미루지 않고 처음부터 문맥에 넣는다 |
 | `permissions.allow`의 `mcp__plugin_hub-bridge_bridge__*` | 보고할 때마다 묻지 않는다. 부작용: bridge 도구는 확인 없이 실행된다 | https://code.claude.com/docs/en/mcp , https://code.claude.com/docs/en/permissions | 플러그인의 도구 이름은 `mcp__plugin_<플러그인>_<서버>__<도구>`다. `*`로 서버의 도구를 모두 가리킨다 |
 | `permissions.deny`의 경로: 운영 폴더, 작업 폴더의 `.claude`, `~/.claude`의 설정과 로그인, `~/.ssh`, `.env`, 키 파일 | 토큰과 비밀값을 읽거나 설정을 고치지 못하게 한다. 부작용: 작업 폴더의 `.env`도 읽지 못한다. 한계: `grep -r`이나 파일을 직접 여는 프로그램은 막지 못한다 | https://code.claude.com/docs/en/permissions | 거부가 가장 먼저 적용된다. `//`는 절대 경로이고 `C:\`는 `/c/`다. Bash에서는 알아보는 파일 명령만 막는다 |

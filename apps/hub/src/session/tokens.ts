@@ -14,6 +14,7 @@ import { renameWaiting } from '../locked.ts'
 export type TokenKind = 'bridge' | 'hook'
 const KINDS: readonly TokenKind[] = ['bridge', 'hook']
 
+/** 토큰과 그 해시의 모양 */
 const TOKEN = /^[0-9a-f]{64}$/
 /** 읽을 것이 없다는 뜻의 오류. 나머지(잠김, 권한)는 잠깐일 수 있어 있던 토큰을 버리지 않는다. */
 const MISSING = new Set(['ENOENT', 'ENOTDIR', 'EISDIR'])
@@ -82,8 +83,17 @@ export class WorkTokens {
 
   /** 토큰의 업무 id. 모르거나 폐기했거나 종류가 다르면 undefined */
   check(token: string, kind: TokenKind): string | undefined {
-    if (!TOKEN.test(token)) return undefined
-    const given = Buffer.from(sha256(token), 'hex')
+    return TOKEN.test(token) ? this.find(sha256(token), kind) : undefined
+  }
+
+  /** 이 업무에서 지금 통하는 토큰의 해시인가. 창을 열 때 받은 토큰을 값 없이 확인한다. */
+  isLive(workId: string, kind: TokenKind, hash: string): boolean {
+    return TOKEN.test(hash) && this.find(hash, kind) === workId
+  }
+
+  /** 해시(16진수 64자)의 업무 id. 켜졌거나 멈춘 업무의 폐기하지 않은 토큰만 본다. */
+  private find(hash: string, kind: TokenKind): string | undefined {
+    const given = Buffer.from(hash, 'hex')
     const rows = this.ctx.db
       .prepare(
         `SELECT t.token_hash AS hash, t.work_id AS workId FROM work_tokens t JOIN works w ON w.id = t.work_id

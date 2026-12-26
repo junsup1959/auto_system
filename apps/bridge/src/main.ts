@@ -1,4 +1,5 @@
 // Claude Code가 띄우는 stdio MCP 서버. 플러그인의 boot.mjs가 불러온다. stdout은 MCP 전용이라 console.log를 쓰지 않는다.
+import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, join } from 'node:path'
 import { TOOL_INPUTS, type ToolName } from '@hub/protocol'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
@@ -29,7 +30,7 @@ const permissionRequest = z.object({
 })
 
 /** 시작 스크립트가 준 환경 변수. 바뀌지 않은 `${이름}`이 그대로 올 수 있다. */
-function readEnv(): { url: string; sessionId: string; windowId: string; workId: string; tokenFile: string } {
+function readEnv(): { url: string; sessionId: string; windowId: string; hookTokenHash: string; workId: string; tokenFile: string } {
   const read = (name: string, valid: (value: string) => boolean): string => {
     const value = process.env[name] ?? ''
     if (value === '' || value.startsWith('${') || !valid(value)) {
@@ -41,18 +42,20 @@ function readEnv(): { url: string; sessionId: string; windowId: string; workId: 
     url: read('HUB_URL', (value) => /^wss?:\/\//.test(value) && URL.canParse(value)),
     sessionId: read('HUB_SESSION_ID', () => true),
     windowId: read('HUB_WINDOW_ID', () => true),
+    // Hub는 이 창의 hook이 통하는지 알아야 한다. 값은 보내지 않는다.
+    hookTokenHash: createHash('sha256').update(read('HUB_HOOK_TOKEN', () => true)).digest('hex'),
     workId: read('WORK_ID', () => true),
     tokenFile: read('WORK_TOKEN_FILE', isAbsolute),
   }
 }
 
-async function main({ url, sessionId, windowId, workId, tokenFile }: ReturnType<typeof readEnv>): Promise<void> {
+async function main({ url, sessionId, windowId, hookTokenHash, workId, tokenFile }: ReturnType<typeof readEnv>): Promise<void> {
   const log = bridgeLog(join(dirname(tokenFile), 'bridge.log'))
   const notify = (method: string, params: Record<string, unknown>): void => {
     mcp.notification({ method, params }).catch((error: unknown) => log('notification_failed', { method, error: kindOf(error) }))
   }
   const link = new HubLink({
-    url, tokenFile, sessionId, windowId, log,
+    url, tokenFile, sessionId, windowId, hookTokenHash, log,
     onMessage: (content, meta) => {
       log('message', { ...meta })
       notify('notifications/claude/channel', { content, meta })

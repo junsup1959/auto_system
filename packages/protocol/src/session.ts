@@ -14,6 +14,8 @@ export const SESSION_CLOSE = {
   unreadable: 4400,
   /** 토큰이 더는 통하지 않는다. 다시 연결하기 전에 토큰 파일을 새로 읽는다. */
   revoked: 4401,
+  /** 창을 열 때의 hook 토큰이 더는 통하지 않는다. 창의 환경 변수는 바꿀 수 없으므로 창을 새로 열어야 한다. */
+  outdated: 4403,
   /** 연결하고 hello를 보내지 않았다. */
   noHello: 4408,
   /** 다른 세션이 이 업무를 맡고 있다. */
@@ -40,6 +42,8 @@ export const bridgeMessageSchema = z.discriminatedUnion('type', [
     pid: z.int(),
     /** Claude와 협상한 MCP 개정판 */
     negotiated: z.string(),
+    /** 창을 열 때 받은 hook 토큰(HUB_HOOK_TOKEN)의 SHA-256 해시(16진수). 없으면 Hub가 outdated로 거절한다. */
+    hookTokenHash: z.string().optional(),
   }),
   z.object({
     type: z.literal('call'),
