@@ -1,7 +1,7 @@
 # 0단계 결과: 통신 검증
 
-- 최종 수정일: 2026-12-25
-- 변경 요약: 16번(장시간 유휴) 통과 결과 추가
+- 최종 수정일: 2026-12-27
+- 변경 요약: 업무 세션을 여는 방법을 실제 세션으로 확인한 결과(1-4) 추가
 - 사용자 확인: 2026-12-25 확인받고 1단계로 넘어감. 그 뒤 16번 결과를 추가했다
 
 ## 결론
@@ -68,6 +68,29 @@
 | `Stop` | http | `background_tasks`, `last_assistant_message`, `session_crons`, `stop_hook_active`, `permission_mode`, `model`, `effort`, `context_window`, `prompt_id` |
 
 `agent_id`와 `agent_type`은 서브에이전트의 이벤트에만 있다.
+
+## 1-4에서 더 확인한 것
+
+2026-12-27에 Claude Code 2.1.358로 실제 세션을 열어 확인했다. 플러그인은 `apps/bridge/marketplace`, 채널 허용은 `scripts/channel-policy.ps1`을 썼다. 시험 코드는 커밋 `68cd7bf`에 남아 있고 지금은 지웠다.
+
+| 확인한 것 | 결과 |
+|---|---|
+| 플러그인이 실행되는 위치 | 로컬 폴더 마켓플레이스라 복사하지 않고 저장소에서 바로 실행된다 |
+| 플러그인 `.mcp.json`의 `env`에 쓴 `${WORK_ID}` 등 | 세션을 연 환경 변수의 값으로 바뀐다. `OTEL_*`는 bridge에 전달되지 않는다 |
+| `--session-id`로 준 값 | hook의 `session_id`와 같다. `SessionStart`가 bridge 연결보다 0.5~1초 먼저 온다 |
+| `--setting-sources project,local` | 로그인이 유지되고 채널이 등록된다. 메시지를 보내고 1.6초, 3.0초 뒤에 `ack`가 왔다 |
+| `--resume` | `session_id`와 기억이 유지되고 새 bridge가 연결된다 |
+| `permissions.deny`의 `Read(//c/...)` | 토큰 파일 읽기가 막힌다 |
+| 사용량(`claude_code.api_request`) | `http/json`과 토큰 헤더로 온다. `query_source`는 메인이 `repl_main_thread`, 서브에이전트가 `agent:builtin:Explore`, 한도 확인이 `quota_check`다. 공식 문서의 값과 달라서 앞부분으로 구분해야 한다 |
+| 메인 세션의 `Stop` | 서브에이전트가 도는 동안에도 온다. 이때 `background_tasks`가 1개였다 |
+| 첫 요청의 토큰 | 약 2만 8,600개. 0단계(약 2만 8천)보다 줄지 않았다. 아래 도구를 막기 전의 값이다 |
+
+설계에 반영할 점:
+
+- 사용자 설정과 claude.ai 커넥터를 꺼도 `mcp__claude-artifacts__*`(게시), `mcp__claude-in-chrome__*`, `mcp__plugin_claude-platform_docs__*` 도구가 남는다. `deny`와 `--no-chrome`으로 사라지지만 대신 내장 도구 `Artifact`가 나타난다. 외부 반영은 Hub만 하므로, 막을 것을 적는 대신 **쓸 도구만 `--tools`로 허용한다.**
+- 세션의 Bash는 환경 변수 `HUB_HOOK_TOKEN`을 볼 수 있다. 그 업무의 hook 기록만 보낼 수 있는 토큰이지만, 저장하는 도구 기록에서는 값을 가린다.
+
+새 세션에서 더 확인할 것(1-4의 마지막 작업): 대화형 세션의 `--tools`, `disableBundledSkills`, 창을 닫을 때의 `SessionEnd`, 도구를 줄인 뒤 첫 요청의 토큰.
 
 ## 1단계 설계에 반영할 점
 
@@ -160,6 +183,4 @@
 - 업무 세션은 네이티브 Windows에서만 연다. WSL 세션은 사용자가 데스크톱 앱에서 이 시스템과 별개로 쓴다.
 - Windows 로그인 때 업무 세션을 자동으로 연다.
 
-## 사용자가 정할 것
-
-1. 업무 세션에서 `rtk` 같은 전역 hook을 그대로 둘지, 막을지
+- 업무 세션에서는 `rtk`를 쓰지 않는다. 2026-12-27에 사용자가 PC 전역 설정에서도 지우게 했다.
