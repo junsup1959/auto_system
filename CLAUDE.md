@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 현재 상태
 
-업무 자동화 플랫폼(Windows PC 1대, 사용자 1명)을 만드는 저장소다. 지금은 실행 엔진(`packages/protocol`, `apps/hub`의 라이브러리)과 스크립트를 실행하는 Runner 프로세스(`apps/runner`)까지 있고, Hub 서버, bridge, 웹, Supervisor는 아직 없다. 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
+'나의 업무 자동화 구축'(Windows PC 1대, 사용자 1명) 프로젝트의 저장소다. 지금은 실행 엔진(`packages/protocol`, `apps/hub`의 라이브러리)과 스크립트를 실행하는 Runner 프로세스(`apps/runner`)까지 있고, Hub 서버, bridge, 웹, Supervisor는 아직 없다. 설계의 기준 문서는 [ARCHITECTURE.md](ARCHITECTURE.md)이며, 이 파일과 다르면 그 문서가 맞다. 작업하는 부분의 장(章)을 먼저 읽는다.
 
 - `[확정]`은 바꾸지 않는다. `[기본값]`을 바꾸려면 이유를 먼저 설명한다. `[검증]`은 0단계에서 실제로 확인한다.
 - 유료 서비스와 유료 MCP는 추가하지 않는다.
