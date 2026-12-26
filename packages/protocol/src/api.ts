@@ -35,6 +35,8 @@ export const priorityBodySchema = z.strictObject({ priority: z.int() })
 export const duplicateBodySchema = z.strictObject({ id: z.string().min(1), name: chars(MAX_NAME) })
 export const revertBodySchema = z.strictObject({ baseVersion: version })
 export const startRunBodySchema = z.strictObject({ request: chars(MAX_REQUEST).optional() })
+/** 업무에 보내는 지시. 진행 중인 실행의 메모나 새 실행의 request가 된다. */
+export const messageBodySchema = z.strictObject({ text: chars(MAX_REQUEST) })
 /** 판정한 사람(by)과 경로(via)는 Hub가 정한다. */
 export const decisionBodySchema = z.strictObject({
   verdict: z.enum(['approve', 'changes', 'reject']),
@@ -67,6 +69,8 @@ export const workSchema = z.object({
   automationLevel: z.string(),
   dataPolicy: z.string(),
   trashedAt: z.number().nullable(),
+  /** 지금 세션의 상태(offline, checking, no_channel, connected). 세션을 쓰지 않거나 켜지 않은 업무는 null이다. */
+  session: z.object({ state: z.string() }).nullable(),
 })
 export const worksSchema = z.object({ works: z.array(workSchema) })
 export const workDetailSchema = z.object({ work: workSchema, yaml: z.string(), files: workFiles })
@@ -81,6 +85,8 @@ export const purgeResultSchema = z.object({ remaining: z.array(z.object({ path: 
 export const versionsSchema = z.object({ versions: z.array(z.object({ version, current: z.boolean() })) })
 export const versionSchema = z.object({ version, yaml: z.string(), files: workFiles })
 export const startedSchema = z.object({ runId: z.string() })
+/** 지시를 진행 중인 실행의 메모로 받았다. 새 실행을 만들었으면 startedSchema로 답한다. */
+export const notedSchema = z.object({ messageId: z.string() })
 export const decisionResultSchema = z.object({
   applied: z.boolean(),
   state: z.string(),
@@ -133,6 +139,7 @@ export const snapshotSchema = z.object({
   /** 여기까지의 이벤트가 반영돼 있다. */
   seq: z.number(),
 })
+const tokensSchema = z.object({ input: z.number(), output: z.number(), cacheRead: z.number(), cacheCreation: z.number() })
 export const runDetailSchema = z.object({
   run: runSchema.extend({ request: z.string().nullable() }),
   steps: z.array(
@@ -172,8 +179,12 @@ export const runDetailSchema = z.object({
   messages: z.array(
     z.object({
       id: z.string(), stepId: z.string().nullable(), kind: z.string(), direction: z.string(), state: z.string(), sentAt: z.number().nullable(),
+      /** 세션의 답(reply)은 믿지 않고 글자로만 보여 준다. */
+      body: z.string(),
     }),
   ),
+  /** 토큰 수. 받은 기록이 없으면 null이고 0이 아니라 "알 수 없음"이다. partial이면 빠진 것이 있을 수 있다. */
+  usage: z.object({ main: tokensSchema, subagents: tokensSchema, other: tokensSchema, partial: z.boolean() }).nullable(),
   /** 마지막 것들. 오래된 것부터다. */
   events: z.array(z.object({ seq: z.number(), type: z.string(), payload: z.unknown(), createdAt: z.number() })),
   moreEvents: z.boolean(),
@@ -209,5 +220,6 @@ export type Validation = z.infer<typeof validationSchema>
 export type DeleteImpact = z.infer<typeof deleteImpactSchema>
 export type Run = z.infer<typeof runSchema>
 export type Snapshot = z.infer<typeof snapshotSchema>
+export type Tokens = z.infer<typeof tokensSchema>
 export type RunDetail = z.infer<typeof runDetailSchema>
 export type StreamMessage = z.infer<typeof streamMessageSchema>

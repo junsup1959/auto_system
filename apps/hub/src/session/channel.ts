@@ -38,8 +38,9 @@ const MAX_CALL_ID = 200
 
 const PROBE = '이 세션이 채널의 메시지를 받는지 Hub가 확인하는 메시지다. 이 메시지의 message_id로 `ack`만 부르고 다른 일은 하지 않는다.'
 
-const DONE: Record<Exclude<ToolName, 'reply'>, string> = {
+const DONE: Record<ToolName, string> = {
   ack: '수신을 확인했습니다',
+  reply: '답을 사용자에게 남겼습니다. 단계의 완료 보고나 승인 요청으로 세지 않습니다',
   request_decision: '질문을 등록했습니다. 답은 채널로 옵니다. 답이 올 때까지 이 단계를 더 하지 마세요',
   complete_step: '완료 보고를 받았습니다',
   fail_step: '실패 보고를 받았습니다',
@@ -83,9 +84,11 @@ export interface ChannelOptions {
   ctx: Ctx
   ackTimeoutSec: number
   /** 엔진도 이 transport를 받아 만들므로 부를 때 가져온다. */
-  engine(): Pick<Engine, 'ack' | 'askDecision' | 'completeStep' | 'failStep' | 'sessionChanged'>
+  engine(): Pick<Engine, 'ack' | 'reply' | 'askDecision' | 'completeStep' | 'failStep' | 'sessionChanged'>
   /** 도구 승인도 이 transport로 답하므로 부를 때 가져온다. */
   permissions(): Pick<Permissions, 'requested' | 'sessionOpened'>
+  /** 저장할 글의 비밀값을 가리고 자른다. */
+  clean(text: string): string
   /** 엔진이 바로 다음 일을 하게 한다. */
   kick(): void
   log(what: string, error?: unknown): void
@@ -446,7 +449,7 @@ export class ChannelTransport implements SessionTransport {
   private run(conn: Conn, callId: string, tool: string, args: Record<string, unknown>): Result {
     const { workId, session } = conn
     const engine = this.opts.engine()
-    const use = <T extends Exclude<ToolName, 'reply'>>(name: T, act: (input: z.infer<(typeof TOOL_INPUTS)[T]>) => ToolResult): Result => {
+    const use = <T extends ToolName>(name: T, act: (input: z.infer<(typeof TOOL_INPUTS)[T]>) => ToolResult): Result => {
       const input = TOOL_INPUTS[name].safeParse(args)
       if (!input.success) {
         const problems = input.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`)
@@ -462,6 +465,8 @@ export class ChannelTransport implements SessionTransport {
           if (answer.ok && session!.probe?.id === messageId) this.ready(conn)
           return answer
         })
+      case 'reply':
+        return use(tool, ({ message_id: messageId, text }) => engine.reply(workId, { messageId, text: this.opts.clean(text) }))
       case 'request_decision':
         return use(tool, ({ run_id: runId, step_id: stepId, question, options }) =>
           engine.askDecision(workId, { callId, runId, stepId, question, options }))

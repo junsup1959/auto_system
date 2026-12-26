@@ -3,16 +3,18 @@ import { createHash } from 'node:crypto'
 import { type FileHandle, open } from 'node:fs/promises'
 import { basename } from 'node:path'
 import {
-  answerBodySchema, decisionBodySchema, emptyBodySchema, MAX_IDEMPOTENCY_KEY, parseDefinition, resolveBodySchema, type RunDetail,
+  answerBodySchema, decisionBodySchema, emptyBodySchema, MAX_IDEMPOTENCY_KEY, messageBodySchema, parseDefinition, resolveBodySchema, type RunDetail,
   type Snapshot, startRunBodySchema, toolDecisionBodySchema,
 } from '@hub/protocol'
-import type { FastifyInstance, FastifyReply } from 'fastify'
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { lastSeq } from '../db/events.ts'
 import { ENDED_SQL } from '../engine/transition.ts'
 import { NotFound, Refused } from '../errors.ts'
 import type { ToolPayload } from '../session/permissions.ts'
+import { runUsage } from '../session/usage.ts'
 import { BadRequest, onStored, parseBody } from './parse.ts'
 import type { ServerDeps } from './server.ts'
+import { withSession } from './works.ts'
 
 /** 한 번에 주는 양. 더 있으면 있다고 알린다. */
 const MAX_SNAPSHOT_ROWS = 500
@@ -44,6 +46,12 @@ function withTool<T extends ApprovalRow>({ payload, sentAt, ...approval }: T) {
     name: p.toolName, description: p.description, input: p.input, truncated: p.truncated, source: p.source, agent: p.agentType ?? null, sent: sentAt !== null,
   }
   return { ...approval, tool }
+}
+
+function idempotencyKey(request: FastifyRequest): string {
+  const key = request.headers['idempotency-key']
+  if (typeof key === 'string' && key.length >= 1 && key.length <= MAX_IDEMPOTENCY_KEY) return key
+  throw new BadRequest([{ path: 'Idempotency-Key', message: `Idempotency-Key 헤더(1~${MAX_IDEMPOTENCY_KEY}자)가 필요합니다` }])
 }
 
 /** 단계의 산출물 파일 이름. 정의를 읽을 수 없으면 단계 이름이다. */
@@ -89,8 +97,10 @@ async function openVerified(path: string, sha256: string): Promise<{ handle: Fil
   }
 }
 
-export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works, permissions, kick }: ServerDeps): void {
+export function runRoutes(app: FastifyInstance, deps: ServerDeps): void {
+  const { ctx, engine, artifacts, works, permissions, kick } = deps
   const { db } = ctx
+  const present = withSession(deps)
   const visible = (kind: keyof typeof OWNERS, id: string) => {
     const [from, name] = OWNERS[kind]
     if (!db.prepare(`SELECT 1 FROM ${from} WHERE x.id = ? AND w.purged_at IS NULL`).get(id)) throw new NotFound(`${name}이(가) 없습니다`)
@@ -121,7 +131,7 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
         .all(MAX_SNAPSHOT_ROWS + 1) as ApprovalRow[]
       return {
         projects: works.projects(),
-        works: works.list(),
+        works: works.list().map(present),
         runs: runs.slice(0, MAX_SNAPSHOT_ROWS),
         approvals: approvals.slice(0, MAX_SNAPSHOT_ROWS).map(withTool),
         moreRuns: runs.length > MAX_SNAPSHOT_ROWS,
@@ -131,13 +141,16 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
     }))
 
   app.post<ById>('/api/works/:id/runs', async (request, reply) => {
-    const requestId = request.headers['idempotency-key']
-    if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > MAX_IDEMPOTENCY_KEY) {
-      throw new BadRequest([{ path: 'Idempotency-Key', message: `Idempotency-Key 헤더(1~${MAX_IDEMPOTENCY_KEY}자)가 필요합니다` }])
-    }
+    const requestId = idempotencyKey(request)
     const { request: text } = parseBody(startRunBodySchema, request.body ?? {})
     const runId = onStored(() => engine.startRun(request.params.id, { request: text, requestId }))
     return changed(reply, 201, { runId })
+  })
+  app.post<ById>('/api/works/:id/messages', async (request, reply) => {
+    const requestId = idempotencyKey(request)
+    const { text } = parseBody(messageBodySchema, request.body)
+    const made = onStored(() => engine.instruct(request.params.id, { text, requestId }))
+    return changed(reply, 'messageId' in made ? 202 : 201, made)
   })
 
   app.get<ById>('/api/runs/:id', async (request): Promise<RunDetail> => {
@@ -176,7 +189,7 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
         )
         .all(id) as (ApprovalRow & Pick<RunDetail['approvals'][number], 'reason' | 'decidedBy' | 'decidedAt'>)[]
       const messages = db
-        .prepare('SELECT id, step_id AS stepId, kind, direction, state, sent_at AS sentAt FROM messages WHERE run_id = ? ORDER BY rowid')
+        .prepare('SELECT id, step_id AS stepId, kind, direction, state, sent_at AS sentAt, body FROM messages WHERE run_id = ? ORDER BY rowid')
         .all(id) as RunDetail['messages']
       const events = db
         .prepare('SELECT seq, type, payload, created_at AS createdAt FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT ?')
@@ -195,6 +208,7 @@ export function runRoutes(app: FastifyInstance, { ctx, engine, artifacts, works,
           }
         }),
         messages,
+        usage: runUsage(db, id),
         events: events.slice(0, MAX_EVENTS).reverse().map((e) => ({ ...e, payload: json(e.payload as string | null) })),
         moreEvents: events.length > MAX_EVENTS,
       }

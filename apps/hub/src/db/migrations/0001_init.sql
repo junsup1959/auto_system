@@ -62,8 +62,6 @@ CREATE TABLE sessions (
   window_id     TEXT,
   -- 확인 메시지에 ack가 온 시각
   ready_at      INTEGER,
-  -- 마지막으로 받은 사용량 이벤트의 번호. 건너뛰면 빠진 것이 있다.
-  usage_seq     INTEGER,
   -- SessionEnd를 받은 시각. 세션이 다시 시작하거나 살아 있음을 보이면 비운다.
   ended_at      INTEGER
 );
@@ -79,7 +77,9 @@ CREATE TABLE runs (
   started_at    INTEGER,
   ended_at      INTEGER,
   -- 답을 못 받은 시작 요청을 다시 보내도 실행은 하나다. 영구 삭제해도 남긴다.
-  request_id    TEXT UNIQUE
+  request_id    TEXT UNIQUE,
+  -- 1이면 받지 못한 사용량이 있을 수 있다.
+  usage_partial INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX runs_by_work ON runs (work_id, created_at);
@@ -179,6 +179,8 @@ CREATE TABLE messages (
   nudged_at    INTEGER,
   -- 답을 못 받은 요청을 다시 보내도 메시지는 하나다.
   request_id   TEXT UNIQUE,
+  -- 세션의 답(reply)이 답한 메시지
+  reply_to     TEXT REFERENCES messages (id),
   created_at   INTEGER NOT NULL
 );
 
@@ -186,6 +188,7 @@ CREATE INDEX messages_by_run ON messages (run_id);
 CREATE INDEX messages_by_step ON messages (step_id);
 -- 엔진이 1초마다 보낼 메시지와 ack를 기다리는 메시지를 찾는다.
 CREATE INDEX messages_by_state ON messages (state);
+CREATE INDEX messages_by_reply ON messages (reply_to) WHERE reply_to IS NOT NULL;
 
 -- 사용자가 터미널에서 직접 시킨 일은 실행이 없다.
 CREATE TABLE subagent_runs (
@@ -231,6 +234,7 @@ CREATE TABLE usage (
   work_id         TEXT NOT NULL REFERENCES works (id),
   run_id          TEXT REFERENCES runs (id),
   step_id         TEXT REFERENCES steps (id),
+  -- Claude Code가 보낸 query_source 그대로다. 나누는 것은 읽을 때 한다.
   source          TEXT NOT NULL,
   agent_name      TEXT,
   model           TEXT,
@@ -240,6 +244,19 @@ CREATE TABLE usage (
   cache_creation  INTEGER NOT NULL,
   request_id      TEXT UNIQUE,
   at              INTEGER NOT NULL
+);
+
+CREATE INDEX usage_by_run ON usage (run_id);
+
+-- 창(HUB_WINDOW_ID)마다 마지막으로 받은 텔레메트리 이벤트의 번호. 창 하나가 Claude 프로세스 하나다. 건너뛰면 빠진 것이 있다.
+CREATE TABLE usage_windows (
+  work_id    TEXT NOT NULL REFERENCES works (id),
+  window_id  TEXT NOT NULL,
+  -- 이 업무를 맡은 적이 있는 창이면 1. 거절한 창의 사용량은 실행에 붙이지 않는다.
+  accepted   INTEGER NOT NULL,
+  last_seq   INTEGER NOT NULL,
+  last_at    INTEGER NOT NULL,
+  PRIMARY KEY (work_id, window_id)
 );
 
 CREATE TABLE leases (

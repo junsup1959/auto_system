@@ -76,8 +76,7 @@ export class SessionHooks {
     try {
       const parsed = hookInputSchema.safeParse(body)
       if (!parsed.success) throw new BadRequest(parsed.error.issues.map(({ path, message }) => ({ path: path.join('.'), message })))
-      // 허용 목록에 없는 환경 변수는 빈 글이 되고, 바뀌지 않은 이름이 그대로 올 수도 있다.
-      const known = windowId && !windowId.startsWith('$') ? windowId : undefined
+      const known = knownWindow(windowId)
       if (known === undefined) this.quietly(() => this.windowMissing(workId))
       return handler(workId, parsed.data, known) ?? undefined
     } catch (error) {
@@ -197,6 +196,9 @@ export class SessionHooks {
  * ToolSearch는 도구의 설명을 읽기만 한다.
  */
 const reachesBridge = (name: string | undefined): boolean => name === 'ToolSearch' || (name?.startsWith(BRIDGE_TOOL_PREFIX) ?? false)
+
+/** 창을 알렸으면 그 id. 허용 목록에 없는 환경 변수는 빈 글이 되고, 바뀌지 않은 이름이 그대로 올 수도 있다. */
+export const knownWindow = (windowId: string | undefined): string | undefined => (windowId && !windowId.startsWith('$') ? windowId : undefined)
 
 function required(input: HookInput, key: 'tool_name' | 'agent_id'): void {
   if (!input[key]) throw new BadRequest([{ path: key, message: '필요한 값입니다' }])

@@ -1,4 +1,5 @@
 // 세션과 주고받는 메시지의 조회, 보내기, 수신 확인(9.3). 지시를 언제 보낼지는 steps/agent.ts가, 이어서 진행은 turns.ts가 정한다.
+import { randomUUID } from 'node:crypto'
 import type { MessageKind, OutboundMessage } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, writeTx } from '../db/lease.ts'
@@ -37,9 +38,17 @@ export function reopened({ transport }: Deps, message: MessageRow): boolean {
   return message.state === 'acked' && key !== undefined && key !== message.session_key
 }
 
-/** 이어서 진행이 먼저 가야 하는 메시지인가. 새 세션이 지시보다 답이나 메모를 먼저 받으면 무슨 일인지 모른다. */
-function mustFollow(deps: Deps, { kind, step_id: stepId }: MessageRow): boolean {
-  if (kind === 'cancel' || stepId === null) return false
+/** 지시나 이어서 진행이 먼저 가야 하는 메시지인가. 세션이 지시보다 답이나 메모를 먼저 받으면 무슨 일인지 모른다. */
+function mustFollow(deps: Deps, { kind, run_id: runId, step_id: stepId }: MessageRow): boolean {
+  if (kind === 'cancel') return false
+  if (kind === 'note' && runId !== null && stepId === null) {
+    // 실행에 붙은 메모는 세션이 그 실행의 지시를 받은 뒤에 보낸다.
+    const last = deps.ctx.db
+      .prepare(`SELECT * FROM messages WHERE run_id = ? AND ${INSTRUCTION_SQL} ORDER BY rowid DESC LIMIT 1`)
+      .get(runId) as MessageRow | undefined
+    return last === undefined || last.state === 'queued' || reopened(deps, last)
+  }
+  if (stepId === null) return false
   const current = currentInstruction(deps.ctx, stepId)
   return current !== undefined && (reopened(deps, current) || (current.kind === 'continue' && current.state === 'queued'))
 }
@@ -151,6 +160,30 @@ export function ackMessage(deps: Deps, workId: string, messageId: string): ToolR
     }
     markAcked(deps, message)
     if (SIDE_KINDS.includes(message.kind) || message.kind === 'probe') transition(ctx, 'message', messageId, 'done')
+  })
+}
+
+/**
+ * 세션의 답을 저장한다. bridge는 60초 안에 답을 못 받으면 새 요청 id로 다시 부를 수 있어 내용으로 같은 답인지 본다.
+ * 답은 보여 주기만 한다. 수신 확인이나 승인으로 세지 않는다.
+ */
+export function storeReply(ctx: Ctx, workId: string, { messageId, text }: { messageId: string; text: string }): ToolResult {
+  return answer(ctx, () => {
+    if (text.trim() === '') throw new Refused('답(text)이 비어 있습니다')
+    const message = findMessage(ctx, messageId)
+    if (!message || message.work_id !== workId) throw new Refused(`이 업무에 없는 메시지입니다: ${messageId}`)
+    if (message.sent_at === null) throw new Refused(`아직 보내지 않은 메시지입니다: ${messageId}`)
+    if (ctx.db.prepare("SELECT 1 FROM messages WHERE reply_to = ? AND kind = 'reply' AND body = ?").get(messageId, text)) return
+    const id = randomUUID()
+    const now = ctx.clock.now()
+    ctx.db
+      .prepare(
+        `INSERT INTO messages (id, work_id, run_id, step_id, kind, direction, body, state, reply_to, created_at)
+         VALUES (?, ?, ?, ?, 'reply', 'in', ?, 'done', ?, ?)`,
+      )
+      .run(id, workId, message.run_id, message.step_id, text, messageId, now)
+    // 답의 내용은 지울 수 없는 이벤트에 넣지 않는다.
+    appendEvent(ctx.db, { type: 'messages.replied', workId, runId: message.run_id ?? undefined, payload: { id, messageId } }, now)
   })
 }
 

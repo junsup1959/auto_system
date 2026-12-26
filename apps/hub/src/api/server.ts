@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import type { Duplex } from 'node:stream'
-import { emptyBodySchema, loginBodySchema, type Me, type Problem } from '@hub/protocol'
+import { emptyBodySchema, loginBodySchema, type Me, type Problem, type SessionState } from '@hub/protocol'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest, LogController } from 'fastify'
 import type { ArtifactStore } from '../artifacts/store.ts'
 import type { Auth, Session } from '../auth/auth.ts'
@@ -15,6 +15,7 @@ import { NotFound, Refused } from '../errors.ts'
 import { withoutRepeats } from '../loop.ts'
 import type { SessionHooks } from '../session/hooks.ts'
 import type { Permissions } from '../session/permissions.ts'
+import type { Usage } from '../session/usage.ts'
 import type { WorkTokens } from '../session/tokens.ts'
 import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
 import { answerSocket, checkRequest, clientIp, HEADERS, pathOf, sessionCookie, TAKEN_OVER, tokenKindOf, type Verdict } from './boundary.ts'
@@ -50,6 +51,10 @@ export interface ServerDeps {
   session?(req: IncomingMessage, socket: Duplex, head: Buffer, workId: string): void
   /** 업무 세션의 hook(/hooks)을 받는다. 없으면 404로 답한다. */
   hooks?: SessionHooks | undefined
+  /** 세션의 토큰 사용량(/hooks/usage)을 받는다. hooks와 함께 있다. */
+  usage?: Usage | undefined
+  /** 업무 세션의 지금 상태. 없으면 모두 offline이다. */
+  sessionState?: ((workId: string) => SessionState) | undefined
   permissions: Permissions
   /** 상태를 바꾼 뒤 부른다. 엔진이 바로 다음 일을 한다. */
   kick(): void

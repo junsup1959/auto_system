@@ -509,7 +509,7 @@ describe('도구 호출', () => {
     const before = eventCount()
     for (const [tool, args] of [
       ['ack', { message_id: instruction.meta.message_id }], ['ack', { message_id: probes()[0]!.id }], ['complete_step', complete()],
-      ['fail_step', { ...at(), reason: 'r' }], ['request_decision', { ...at(), question: 'q', options: [] }],
+      ['reply', { message_id: instruction.meta.message_id, text: '답' }], ['fail_step', { ...at(), reason: 'r' }], ['request_decision', { ...at(), question: 'q', options: [] }],
     ] as const) {
       expect(await other.call(tool, args)).toMatchObject({ ok: false, text: expect.stringContaining('이 업무에 없는') })
     }
@@ -518,7 +518,7 @@ describe('도구 호출', () => {
 
   test('모르는 도구와 틀린 입력은 연결을 끊지 않고 고칠 점을 알린다', async () => {
     const bridge = await ready()
-    for (const tool of ['nope', 'toString', 'reply']) expect(await bridge.call(tool, { message_id: 'm', text: 't' })).toMatchObject({ ok: false })
+    for (const tool of ['nope', 'toString']) expect(await bridge.call(tool, { message_id: 'm', text: 't' })).toMatchObject({ ok: false })
     expect(await bridge.call('complete_step', { run_id: 'r' })).toMatchObject({ ok: false, text: expect.stringContaining('step_id') })
     const long = await bridge.call('ack', { message_id: 'x'.repeat(500_000) })
     expect(long.ok).toBe(false)

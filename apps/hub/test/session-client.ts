@@ -14,6 +14,7 @@ import { ChannelTransport } from '../src/session/channel.ts'
 import { SessionHooks } from '../src/session/hooks.ts'
 import { Permissions } from '../src/session/permissions.ts'
 import { Records } from '../src/session/records.ts'
+import { Usage } from '../src/session/usage.ts'
 import type { Hub } from './fakes.ts'
 import { until } from './processes.ts'
 import { call, type Reply } from './server-client.ts'
@@ -97,13 +98,13 @@ export async function bootSessions(h: Hub, opts: { errors: string[]; sendMs?: nu
   const { errors, sendMs, ackSec = 120 } = opts
   const log = (what: string, error?: unknown) => void errors.push(`${what} ${error === undefined ? '' : String(error)}`)
   const kick = () => void engine.tick().catch((error: unknown) => void errors.push(String(error)))
+  const records = new Records(h.ctx)
   const channel: ChannelTransport = new ChannelTransport({
-    ctx: h.ctx, ackTimeoutSec: ackSec, engine: () => engine, permissions: () => permissions, sendMs, kick, log,
+    ctx: h.ctx, ackTimeoutSec: ackSec, engine: () => engine, permissions: () => permissions, clean: (text) => records.cleanText(text), sendMs, kick, log,
   })
   const engine: Engine = new Engine({
     ctx: h.ctx, works: h.works, artifacts: h.artifacts, runner: h.runner, transport: channel, workspaceRoot: h.dirs.workspaces,
   })
-  const records = new Records(h.ctx)
   const permissions: Permissions = new Permissions({ ctx: h.ctx, transport: channel, engine, records })
   const app = buildServer({
     ctx: h.ctx, auth: new Auth(h.ctx), tokens: h.tokens, works: h.works, engine, artifacts: h.artifacts, permissions,
@@ -113,6 +114,7 @@ export async function bootSessions(h: Hub, opts: { errors: string[]; sendMs?: nu
     },
     kick, ready: async () => ({ problems: [] }), session: sessionUpgrade(channel, h.tokens),
     hooks: new SessionHooks({ ctx: h.ctx, engine, channel, permissions, records, kick, log }),
+    usage: new Usage({ ctx: h.ctx, log }), sessionState: (workId) => channel.detail(workId),
   })
   serveSessions(app, h.ctx, channel)
   await app.listen({ host: '127.0.0.1', port: 0 })

@@ -53,7 +53,7 @@ test('1단계 테이블을 모두 만든다', () => {
   expect(tables()).toEqual(expect.arrayContaining([
     'projects', 'works', 'work_versions', 'work_tokens', 'sessions', 'runs', 'steps', 'jobs',
     'artifacts', 'approvals', 'effects', 'messages', 'leases', 'events', 'users',
-    'auth_sessions', 'schema_migrations', 'subagent_runs', 'tool_calls', 'usage',
+    'auth_sessions', 'schema_migrations', 'subagent_runs', 'tool_calls', 'usage', 'usage_windows',
   ]))
 })
 
@@ -272,7 +272,7 @@ test('메시지에는 종류와 만든 시각이 있어야 하고, 메시지와 
   usage('a')
   expect(() => usage('b')).toThrow(/UNIQUE/)
   db.exec("INSERT INTO sessions (work_id, status) VALUES ('w', 'offline')")
-  expect(db.prepare('SELECT instance_id, ready_at, usage_seq FROM sessions').get()).toEqual({ instance_id: null, ready_at: null, usage_seq: null })
+  expect(db.prepare('SELECT instance_id, ready_at FROM sessions').get()).toEqual({ instance_id: null, ready_at: null })
 })
 
 test.each([

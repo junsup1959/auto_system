@@ -1,12 +1,13 @@
 // 프로젝트와 업무 경로. 검증하고, Works를 부르고, 답한다. 업무 규칙은 Works에 둔다.
 import {
   createWorkBodySchema, type DeleteImpact, duplicateBodySchema, emptyBodySchema, priorityBodySchema, projectBodySchema,
-  revertBodySchema, type Saved, updateWorkBodySchema, validateBodySchema, type Validation, type WorkDetail,
+  revertBodySchema, type Saved, updateWorkBodySchema, validateBodySchema, type Validation, type Work, type WorkDetail,
 } from '@hub/protocol'
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import { z } from 'zod'
 import { ENDED_SQL } from '../engine/transition.ts'
 import { NotFound } from '../errors.ts'
+import type { Summary } from '../works/works.ts'
 import { onStored, parseBody } from './parse.ts'
 import type { ServerDeps } from './server.ts'
 
@@ -21,7 +22,15 @@ function versionOf(text: string): number {
   return Number(text)
 }
 
-export function workRoutes(app: FastifyInstance, { ctx, works, kick }: ServerDeps): void {
+/** 업무의 요약에 세션의 상태를 붙인다. 살아 있는 bridge 토큰이 없으면 세션을 열 수 없는 업무다. */
+export function withSession({ ctx, sessionState }: ServerDeps): (work: Summary) => Work {
+  const usable = ctx.db.prepare("SELECT 1 FROM work_tokens WHERE work_id = ? AND kind = 'bridge' AND revoked_at IS NULL")
+  return (work) => ({ ...work, session: usable.get(work.id) ? { state: sessionState?.(work.id) ?? 'offline' } : null })
+}
+
+export function workRoutes(app: FastifyInstance, deps: ServerDeps): void {
+  const { ctx, works, kick } = deps
+  const present = withSession(deps)
   /** 상태를 바꾼 요청의 답. 거절한 요청은 여기까지 오지 않는다. */
   const changed = (reply: FastifyReply, status: number, body?: unknown) => {
     kick()
@@ -36,14 +45,14 @@ export function workRoutes(app: FastifyInstance, { ctx, works, kick }: ServerDep
     return changed(reply, 201)
   })
 
-  app.get('/api/works', async () => ({ works: works.list() }))
+  app.get('/api/works', async () => ({ works: works.list().map(present) }))
   app.post('/api/works', async (request, reply) => {
     const { yaml, files } = parseBody(createWorkBodySchema, request.body)
     return create(reply, yaml, files)
   })
   app.get<ById>('/api/works/:id', async (request): Promise<WorkDetail> => {
     const work = works.summary(request.params.id)
-    return { work, ...works.read(work.id, work.version) }
+    return { work: present(work), ...works.read(work.id, work.version) }
   })
   app.put<ById>('/api/works/:id/definition', async (request, reply) => {
     const { baseVersion, yaml, files } = parseBody(updateWorkBodySchema, request.body)

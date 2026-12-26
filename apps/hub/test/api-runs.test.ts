@@ -251,7 +251,7 @@ describe('취소, 이어 가기, 확정, 재전송', () => {
     await api.h.tick()
     const detail = shaped(runDetailSchema, await api.get(`/api/runs/${runId}`))
     expect(detail.messages).toEqual([expect.objectContaining({ id, state: 'unconfirmed' })])
-    expect(JSON.stringify(detail.messages)).not.toContain('비밀 목표')
+    expect(detail.messages[0]!.body).toContain('비밀 목표')
     expect((await api.post(`/api/messages/${id}/resend`)).statusCode).toBe(204)
     expect(api.kick).toHaveBeenCalledTimes(1)
     refused(await api.post('/api/messages/none/resend'), 404)

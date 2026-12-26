@@ -21,6 +21,7 @@ import { SessionHooks } from './session/hooks.ts'
 import { Permissions } from './session/permissions.ts'
 import { Records } from './session/records.ts'
 import { WorkTokens } from './session/tokens.ts'
+import { Usage } from './session/usage.ts'
 import { Works } from './works/works.ts'
 
 /** 꺼진 Hub의 자리를 새 Hub가 기다리는 시간의 상한 */
@@ -100,24 +101,26 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const runner = new RunnerClient({ dataDir: paths.dataDir })
   const logRunError = withoutRepeats((what, err) => log(what, err))
   const logSession = withoutRepeats((what, err) => log(what, err))
+  const records = new Records(ctx)
   const channel = opts.transport ? undefined : new ChannelTransport({
-    ctx, ackTimeoutSec: limits.ackTimeoutSec, engine: () => engine, permissions: () => permissions, kick: () => kick(), log: (what, error) => logSession(what, error),
+    ctx, ackTimeoutSec: limits.ackTimeoutSec, engine: () => engine, permissions: () => permissions, clean: (text) => records.cleanText(text),
+    kick: () => kick(), log: (what, error) => logSession(what, error),
   })
   const transport = opts.transport ?? channel!
   const engine: Engine = new Engine({
     ctx, works, artifacts, runner, workspaceRoot, limits, transport,
     onRunError: (id, error) => logRunError(id === undefined ? '세션에 메시지를 보내지 못했습니다' : `실행을 진행하지 못했습니다: ${id}`, error),
   })
-  const records = new Records(ctx)
   const permissions: Permissions = new Permissions({ ctx, transport, engine, records })
   let loop: Loop | undefined
   const log = (what: string, err: unknown) => app.log.error({ err }, what)
   let lost = false
   const kick = () => loop?.kick()
   const hooks = channel && new SessionHooks({ ctx, engine, channel, permissions, records, kick, log: (what, error) => logSession(what, error) })
+  const usage = channel && new Usage({ ctx, log: (what, error) => logSession(what, error) })
   const app = buildServer({
-    ctx, auth, tokens, works, engine, artifacts, settings, kick, hooks, permissions, log: opts.log, lost: () => lost,
-    session: channel && sessionUpgrade(channel, tokens),
+    ctx, auth, tokens, works, engine, artifacts, settings, kick, hooks, usage, permissions, log: opts.log, lost: () => lost,
+    session: channel && sessionUpgrade(channel, tokens), sessionState: channel && ((workId) => channel.detail(workId)),
     async ready() {
       // DB도 읽어 본다.
       assertLease(ctx)

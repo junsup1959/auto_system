@@ -9,9 +9,9 @@ import { settleLeftover } from '../effects/publish.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, type Works } from '../works/works.ts'
 import { readySteps, type StepRow } from './graph.ts'
-import { ackMessage, deliverQueued, resendMessage } from './messages.ts'
+import { ackMessage, deliverQueued, resendMessage, storeReply } from './messages.ts'
 import { isPrepared, prepareRun, runDir } from './prepare.ts'
-import { deliveredInstruction, queueCancel } from './queue.ts'
+import { deliveredInstruction, queueCancel, queueMessage } from './queue.ts'
 import {
   type Deps, insertStep, latestSteps, needsCheck, RUN_SQL, type RunRow, type Step, type StepHandler, storeOutput, type Task,
   unreadable, UnsupportedStep,
@@ -102,35 +102,84 @@ export class Engine {
 
   /** 실행을 대기열에 넣는다. 진행은 tick이 한다. 같은 requestId로 다시 부르면 처음 만든 실행이다. */
   startRun(workId: string, opts: { request?: string; requestId: string }): string {
-    const { ctx } = this.deps
     const { requestId } = opts
     const request = opts.request ?? null
-    return writeTx(ctx, (): string => {
-      const work = ctx.db.prepare('SELECT status, current_version AS version, purged_at FROM works WHERE id = ?').get(workId) as
-        | { status: string; version: number; purged_at: number | null }
-        | undefined
-      if (!work || work.purged_at !== null) throw new NotFound(`업무가 없습니다: ${workId}`)
+    return writeTx(this.deps.ctx, (): string => {
+      const work = this.work(workId)
       // 상태를 보기 전에 돌려준다. 첫 요청 뒤에 일시정지했어도 그 요청은 이미 받은 것이다.
-      const made = ctx.db.prepare('SELECT id, work_id, request FROM runs WHERE request_id = ?').get(requestId) as
-        | { id: string; work_id: string; request: string | null }
-        | undefined
-      if (made) {
-        if (made.work_id !== workId || made.request !== request) throw new Refused(`다른 실행에 이미 쓴 요청 id입니다: ${requestId}`)
-        return made.id
-      }
+      const made = this.madeRun(workId, requestId, request)
+      if (made !== undefined) return made
       if (work.status !== 'active') throw new Refused(`활성 업무만 실행할 수 있습니다: ${workId}`)
-      const runId = randomUUID()
-      const def = this.definition(workId, work.version)
-      ctx.db
-        .prepare(
-          `INSERT INTO runs (id, work_id, version, trigger_kind, request, status, created_at, request_id)
-           VALUES (?, ?, ?, 'manual', ?, 'queued', ?, ?)`,
-        )
-        .run(runId, workId, work.version, request, ctx.clock.now(), requestId)
-      for (const step of def.steps) insertStep(ctx, runId, step)
-      appendEvent(ctx.db, { type: 'runs.created', workId, runId, payload: { version: work.version } }, ctx.clock.now())
-      return runId
+      return this.insertRun(workId, work.version, this.definition(workId, work.version), { request, requestId })
     })
+  }
+
+  /**
+   * 사용자가 업무에 보낸 지시. 끝나지 않은 실행이 있으면 그 실행의 메모로 넣고, 없으면 이 글을 request로 새 실행을 만든다.
+   * 고르는 것과 넣는 것이 한 트랜잭션이라 그사이 끝난 실행에 붙지 않는다. 메모는 승인으로 세지 않는다.
+   * 같은 requestId로 다시 부르면 처음의 답이다.
+   */
+  instruct(workId: string, { text, requestId }: { text: string; requestId: string }): { messageId: string } | { runId: string } {
+    const { ctx } = this.deps
+    return writeTx(ctx, (): { messageId: string } | { runId: string } => {
+      const work = this.work(workId)
+      const note = ctx.db.prepare('SELECT id, work_id, kind, body FROM messages WHERE request_id = ?').get(requestId) as
+        | { id: string; work_id: string; kind: string; body: string }
+        | undefined
+      if (note) {
+        if (note.work_id !== workId || note.kind !== 'note' || note.body !== text) throw new Refused(`다른 지시에 이미 쓴 요청 id입니다: ${requestId}`)
+        return { messageId: note.id }
+      }
+      const made = this.madeRun(workId, requestId, text)
+      if (made !== undefined) return { runId: made }
+      if (work.status !== 'active') throw new Refused(`활성 업무에만 지시할 수 있습니다: ${workId}`)
+
+      const noAgent = () => new Refused(`세션이 하는 단계가 없어 지시를 받을 수 없는 업무입니다: ${workId}`)
+      // 하고 있는 실행이 먼저이고, 없으면 다음에 시작할 실행이다.
+      const runId = ctx.db
+        .prepare(`SELECT id FROM runs WHERE work_id = ? AND status NOT IN ${ENDED_SQL} ORDER BY status = 'queued', created_at, rowid LIMIT 1`)
+        .pluck()
+        .get(workId) as string | undefined
+      if (runId !== undefined) {
+        if (!ctx.db.prepare("SELECT 1 FROM steps WHERE run_id = ? AND kind = 'agent'").get(runId)) throw noAgent()
+        return { messageId: queueMessage(ctx, { workId, runId, kind: 'note', body: text, requestId }) }
+      }
+      const def = this.definition(workId, work.version)
+      if (!def.steps.some((step) => step.kind === 'agent')) throw noAgent()
+      return { runId: this.insertRun(workId, work.version, def, { request: text, requestId }) }
+    })
+  }
+
+  private work(workId: string): { status: string; version: number } {
+    const work = this.deps.ctx.db.prepare('SELECT status, current_version AS version, purged_at FROM works WHERE id = ?').get(workId) as
+      | { status: string; version: number; purged_at: number | null }
+      | undefined
+    if (!work || work.purged_at !== null) throw new NotFound(`업무가 없습니다: ${workId}`)
+    return work
+  }
+
+  /** 이 requestId로 이미 만든 실행 */
+  private madeRun(workId: string, requestId: string, request: string | null): string | undefined {
+    const made = this.deps.ctx.db.prepare('SELECT id, work_id, request FROM runs WHERE request_id = ?').get(requestId) as
+      | { id: string; work_id: string; request: string | null }
+      | undefined
+    if (made && (made.work_id !== workId || made.request !== request)) throw new Refused(`다른 실행에 이미 쓴 요청 id입니다: ${requestId}`)
+    return made?.id
+  }
+
+  /** writeTx 안에서만 부른다. */
+  private insertRun(workId: string, version: number, def: WorkDefinition, a: { request: string | null; requestId: string }): string {
+    const { ctx } = this.deps
+    const runId = randomUUID()
+    ctx.db
+      .prepare(
+        `INSERT INTO runs (id, work_id, version, trigger_kind, request, status, created_at, request_id)
+         VALUES (?, ?, ?, 'manual', ?, 'queued', ?, ?)`,
+      )
+      .run(runId, workId, version, a.request, ctx.clock.now(), a.requestId)
+    for (const step of def.steps) insertStep(ctx, runId, step)
+    appendEvent(ctx.db, { type: 'runs.created', workId, runId, payload: { version } }, ctx.clock.now())
+    return runId
   }
 
   /** 할 일이 없고 시작한 복사도 모두 끝날 때까지 진행한다. 도는 중이나 복사를 기다리는 중에 부르면 같은 tick이 바로 한 번 더 본다. */
@@ -276,6 +325,11 @@ export class Engine {
   /** 세션이 메시지를 받았다고 알렸다. */
   ack(workId: string, messageId: string): ToolResult {
     return ackMessage(this.deps, workId, messageId)
+  }
+
+  /** 세션이 메시지에 답했다. text는 비밀값을 가린 것이다. 같은 메시지에 같은 답이 또 오면 하나만 남긴다. */
+  reply(workId: string, a: { messageId: string; text: string }): ToolResult {
+    return storeReply(this.deps.ctx, workId, a)
   }
 
   /** 세션의 완료 보고. outputs는 reportedOutputs로 기록만 하고, 받을지는 정의의 output 파일로 정한다. */

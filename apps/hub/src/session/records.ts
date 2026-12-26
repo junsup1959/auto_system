@@ -184,6 +184,11 @@ export class Records {
     return redact(text, this.tokenCheck())
   }
 
+  /** 한 항목으로 저장할 글. 가린 뒤에 자른다. */
+  cleanText(text: string): string {
+    return clip(this.clean(text))
+  }
+
   /** JSON 값의 모든 글자와 키의 이름을 본다. */
   cleanValue(value: unknown): unknown {
     const isToken = this.tokenCheck()

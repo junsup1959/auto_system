@@ -154,7 +154,9 @@ type Commit = typeof commitAll
 const SUMMARY = `SELECT id, project_id AS projectId, type, lifetime, name, status, priority, current_version AS version,
   restart_required AS restartRequired, automation_level AS automationLevel, data_policy AS dataPolicy, trashed_at AS trashedAt
   FROM works WHERE purged_at IS NULL`
-const toWork = (row: Omit<Work, 'restartRequired'> & { restartRequired: number }): Work => ({
+/** 세션의 상태는 연결을 아는 API가 붙인다. */
+export type Summary = Omit<Work, 'session'>
+const toWork = (row: Omit<Summary, 'restartRequired'> & { restartRequired: number }): Summary => ({
   ...row,
   restartRequired: row.restartRequired !== 0,
 })
@@ -219,12 +221,12 @@ export class Works {
   }
 
   /** 휴지통의 것을 포함한 업무 목록 */
-  list(): Work[] {
+  list(): Summary[] {
     return (this.ctx.db.prepare(`${SUMMARY} ORDER BY priority DESC, id`).all() as Parameters<typeof toWork>[0][]).map(toWork)
   }
 
   /** 없거나 영구 삭제했으면 NotFound */
-  summary(workId: string): Work {
+  summary(workId: string): Summary {
     this.work(workId)
     return toWork(this.ctx.db.prepare(`${SUMMARY} AND id = ?`).get(workId) as Parameters<typeof toWork>[0])
   }
