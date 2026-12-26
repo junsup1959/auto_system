@@ -57,8 +57,10 @@ export function redact(text: string, isToken: IsToken = () => false): string {
     if (m[3] === undefined) {
       // 모르는 방식은 값이 여러 단어일 수 있어 닫는 따옴표나 줄의 끝까지 가린다.
       const quote = m[2] ?? (m[1] === undefined ? OPENED.exec(t.slice(Math.max(0, m.index - 21), m.index))?.[0] : undefined)
-      end = next(t, /[\r\n]/g, from)
-      if (quote !== undefined) {
+      if (quote === undefined) {
+        // 이름에만 따옴표가 있으면 JSON의 null이나 숫자다. 같은 줄의 나머지는 남긴다.
+        end = next(t, m[1] === undefined ? /[\r\n]/g : /[,}\]\r\n]/g, from)
+      } else {
         const closed = quoteEnd(t, from, quote)
         end = closed >= from + quote.length && t.slice(closed - quote.length, closed) === quote ? closed - quote.length : closed
       }

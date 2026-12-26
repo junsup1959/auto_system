@@ -312,6 +312,18 @@ describe('다른 창', () => {
     expect([channel.sessionKey('w'), channel.detail('w')]).toEqual(['i2:s3', 'connected'])
   })
 
+  test('앞 창에서 끝난 세션을 /resume으로 연 창도 받아들여진 뒤에는 그 세션으로 본다', async () => {
+    const first = await ready()
+    await hook('SessionEnd', { reason: 'clear' })
+    await hook('SessionStart', { session_id: 's2', source: 'clear' })
+    await hook('SessionStart', { session_id: 's1', source: 'resume' }, OTHER)
+    first.ws.close()
+    await until('끊김', () => channel.detail('w') === 'offline')
+    await ready('i2', 's9')
+    await hook('Stop', { background_tasks: [] }, OTHER)
+    expect(channel.sessionKey('w')).toBe('i2:s1')
+  })
+
   test.each([[''], ['$HUB_WINDOW_ID']])('창을 알리지 않는 hook(%s)은 기록과 이벤트로 드러낸다. 이벤트는 Hub를 켤 때마다 업무에 하나다', async (windowId) => {
     const missing = () => h.events('sessions.window_missing')
     await working()

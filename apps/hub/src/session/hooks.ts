@@ -14,7 +14,7 @@ const BACKGROUND: readonly (string | undefined)[] = ['subagent', 'shell']
 /** 공식 문서에는 running만 있다. 모르는 상태는 돌고 있는 것으로 본다. 끝난 것으로 잘못 보면 일하는 세션에 보고를 재촉한다. */
 const OVER = /^(completed|succeeded|done|failed|error|killed|stopped|cancell?ed|timed_?out)$/i
 
-/** 업무마다 기억하는 끝난 세션의 수. 늦은 hook은 바로 앞 세션의 것이다. */
+/** 창마다 기억하는 끝난 세션의 수. 늦은 hook은 바로 앞 세션의 것이다. */
 const MAX_ENDED = 20
 
 /** windowId는 hook이 알린 창이다. 없을 수 있다. */
@@ -33,7 +33,7 @@ export interface HooksOptions {
 
 export class SessionHooks {
   private readonly opts: HooksOptions
-  /** 업무를 맡은 창에서 끝난 세션. 늦게 온 hook이 지금 세션을 되돌리지 못하게 한다. */
+  /** 창의 id -> 업무를 맡은 동안 그 창에서 끝난 세션. 다른 창은 같은 세션을 /resume으로 열었을 수 있다. 늦게 온 hook이 지금 세션을 되돌리지 못하게 한다. */
   private readonly ended = new Map<string, Set<string>>()
   /** 창을 알리지 않는 hook이 온 업무 */
   private readonly windowless = new Set<string>()
@@ -124,13 +124,13 @@ export class SessionHooks {
     const stored = this.stored(workId, windowId)
     if (!stored) return
     // /resume으로 앞 세션에 돌아왔을 수 있다.
-    this.ended.get(workId)?.delete(sessionId)
-    this.changed(workId, stored.sessionId, sessionId)
+    this.ended.get(windowId!)?.delete(sessionId)
+    this.changed(workId, windowId!, stored.sessionId, sessionId)
   }
 
   private sessionEnd(workId: string, input: HookInput, windowId: string | undefined): void {
     if (!this.isCurrent(workId, input, windowId)) return
-    this.over(workId, input.session_id)
+    this.over(windowId!, input.session_id)
     this.opts.channel.sessionEnded(workId, input.session_id)
     this.opts.permissions.sessionEnded(workId, input.session_id)
     this.opts.records.unfinished(workId)
@@ -149,19 +149,19 @@ export class SessionHooks {
     // SessionEnd 뒤에 온 것은 늦은 것이다. 끝나지 않았던 세션이면 channel이 endedAt을 비운다.
     if (this.isCurrent(workId, input, windowId)) return stored?.endedAt === null
     const { session_id: sessionId, agent_id: agentId } = input
-    if (agentId !== undefined || !stored || this.ended.get(workId)?.has(sessionId)) return false
-    this.changed(workId, stored.sessionId, sessionId)
+    if (agentId !== undefined || !stored || this.ended.get(windowId!)?.has(sessionId)) return false
+    this.changed(workId, windowId!, stored.sessionId, sessionId)
     return true
   }
 
-  private changed(workId: string, from: string | null, to: string): void {
-    if (from !== null && from !== to) this.over(workId, from)
+  private changed(workId: string, windowId: string, from: string | null, to: string): void {
+    if (from !== null && from !== to) this.over(windowId, from)
     this.opts.channel.sessionStarted(workId, to)
   }
 
-  private over(workId: string, sessionId: string): void {
-    const ids = this.ended.get(workId) ?? new Set()
-    this.ended.set(workId, ids.add(sessionId))
+  private over(windowId: string, sessionId: string): void {
+    const ids = this.ended.get(windowId) ?? new Set()
+    this.ended.set(windowId, ids.add(sessionId))
     if (ids.size > MAX_ENDED) ids.delete(ids.values().next().value!)
   }
 

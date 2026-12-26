@@ -33,6 +33,8 @@ describe('redact', () => {
     ['password := secret x', 'password := [가림] x'],
     [String.raw`{\u0022password\u0022:\u0022my secret\u0022,\u0022a\u0022:1}`, String.raw`{\u0022password\u0022:[가림],\u0022a\u0022:1}`],
     [String.raw`\u0022authorization\u0022:\u0022Bearer secret\u0022`, String.raw`\u0022authorization\u0022:\u0022Bearer [가림]\u0022`],
+    ['{"authorization": null, "a": 1}', '{"authorization": [가림], "a": 1}'],
+    ['[{"Authorization":123},{"a":[1]}]', '[{"Authorization":[가림]},{"a":[1]}]'],
     ['OPENAI=sk-proj-secret_1234', 'OPENAI=[가림]'],
     [`a\n${PEM}\nb`, 'a\n[가림]\nb'],
     // 끝이 잘린 키도 남기지 않는다.
@@ -48,18 +50,31 @@ describe('redact', () => {
     expect(redact(text)).toBe(text)
   })
 
+  // PreToolUse의 기한은 5초이고, 그동안 Hub의 다른 일도 멈춘다. 맞을 때마다 뒤를 끝까지 훑으면 한 줄짜리 출력에서 넘긴다.
   test('8 MB의 까다로운 글도 hook의 기한 안에 끝난다', () => {
     const big = (unit: string) => unit.repeat(Math.ceil(8_000_000 / unit.length))
-    for (const unit of ['password="', 'password ', 'authorization: a', '-----BEGIN PRIVATE KEY-', 'a1', `${'0f'.repeat(40)} `, '\\', 'password=\\"', 'sk-']) {
+    const slow: [string, number][] = []
+    for (const unit of [
+      'password="', "password='", 'password=\\"', 'password=\\u0022', 'password ', 'password=x ', 'password=x,', '{"password":"x"},', '{"password":null},',
+      '{\\"password\\":\\"x\\"},',
+      '{"authorization":"AWS4 secret"},', '{"authorization":"Bearer secret"},', '{"authorization":null},', '{\\"authorization\\":\\"AWS4 secret\\"},',
+      '\\u0022authorization\\u0022:\\u0022AWS4 secret\\u0022,', '"Authorization: AWS4 secret" ', "'authorization: x' ", 'authorization: a', 'authorization: x, ',
+      'authorization: Bearer x, ', 'authorization: "x ', '"authorization: x ', 'authorization:"', 'authorization ',
+      '-----BEGIN PRIVATE KEY-', '-----BEGIN PRIVATE KEY----- ', '-----BEGIN RSA PRIVATE KEY----- x -----END RSA PRIVATE KEY-----', '-----BEGIN A PRIVATE KEY----------END B PRIVATE KEY-----',
+      'a1', `${'0f'.repeat(40)} `, `${'0f'.repeat(31)} `, '\\', '"', 'sk-', 'sk-12345678 ', 'ghp_', 'ghp_a ', '\\nghp_a',
+    ]) {
+      const text = big(unit)
       const began = performance.now()
-      redact(big(unit), () => false)
-      expect([unit, performance.now() - began < 3000]).toEqual([unit, true])
+      redact(text, () => false)
+      const ms = Math.round(performance.now() - began)
+      if (ms >= 2500) slow.push([unit, ms])
     }
+    expect(slow).toEqual([])
     // 값 하나가 몇 MB여도 끝까지 가린다.
     for (const start of ['password=', 'password="', 'password=\\"', 'Authorization: Bearer ', 'ghp_', 'sk-', '-----BEGIN PRIVATE KEY-----']) {
       expect(redact(start + big('xy')).length).toBeLessThan(60)
     }
-  })
+  }, 60_000)
 })
 
 describe('기록', () => {
