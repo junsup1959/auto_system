@@ -43,6 +43,7 @@ interface Pending {
 
 interface Seen {
   at: number
+  sessionId: string
   toolName: string
 }
 
@@ -69,6 +70,7 @@ export class Permissions {
     const { db, clock } = this.ctx
     const { id: callId, requestId } = request
     const now = clock.now()
+    const sessionId = sessionOf(session)
     const toolName = request.toolName.slice(0, MAX_NAME)
     writeTx(this.ctx, () => {
       const same = db
@@ -86,22 +88,23 @@ export class Permissions {
         `INSERT INTO approvals (id, work_id, run_id, step_id, kind, request_id, payload, state, created_at) VALUES (?, ?, ?, ?, 'tool', ?, ?, 'pending', ?)`,
       ).run(id, workId, step?.runId ?? null, step?.stepId ?? null, requestId, JSON.stringify(payload), now)
       appendEvent(this.ctx.db, { type: 'approvals.created', workId, runId: step?.runId, payload: { id, stepId: step?.stepId, kind: 'tool' } }, now)
-      this.near(workId).asks.push({ id, at: now, toolName })
-      this.match(workId, toolName, id)
+      this.near(workId).asks.push({ id, at: now, sessionId, toolName })
+      this.match(workId, sessionId, toolName, id)
     })
   }
 
   /** PermissionRequest hook. 채널의 요청에 없는 서브에이전트의 이름이 들어 있다. */
-  noticed(workId: string, { tool_name: tool, agent_id: agentId, agent_type: agentType }: HookInput): void {
+  noticed(workId: string, { session_id: sessionId, tool_name: tool, agent_id: agentId, agent_type: agentType }: HookInput): void {
     const toolName = tool!.slice(0, MAX_NAME)
-    this.near(workId).hooks.push({ at: this.ctx.clock.now(), toolName, agentId, agentType: agentType?.slice(0, MAX_NAME) })
-    writeTx(this.ctx, () => this.match(workId, toolName))
+    this.near(workId).hooks.push({ at: this.ctx.clock.now(), sessionId, toolName, agentId, agentType: agentType?.slice(0, MAX_NAME) })
+    writeTx(this.ctx, () => this.match(workId, sessionId, toolName))
   }
 
   /** 도구의 결과가 왔다. 이 호출을 물었던 요청이면 터미널에서 허용한 것이다. */
   callEnded(workId: string, call: EndedCall): void {
     const candidates = this.pending(workId).filter(({ payload: p, createdAt }) =>
-      p.toolName === call.toolName
+      sessionOf(p.session) === call.sessionId
+      && p.toolName === call.toolName
       && (p.source === 'unknown' || p.agentId === call.agentId)
       // 요청은 PreToolUse 뒤에 온다. 늦게 시작한 호출의 것일 수 없다.
       && (call.startedAt === undefined || call.startedAt <= createdAt))
@@ -110,6 +113,7 @@ export class Permissions {
     const same = candidates.find(({ payload }) => !payload.truncated && comparable(parsed(payload.input)) === input)
       // 전체 내용이 없어 비교할 수 없으면, 이 요청의 것일 수 있는 호출이 모두 끝났는지 본다.
       ?? candidates.find(({ payload, createdAt }) => payload.truncated && !running.get(workId, payload.toolName, createdAt))
+    // 똑같은 호출이 나란히 돌면 어느 것의 결과인지 알 수 없어 먼저 물은 것을 닫는다. 내용이 같아 바뀌어도 사용자가 정하는 일은 같다.
     if (same) this.closeAll([same], ON_PC)
   }
 
@@ -123,7 +127,7 @@ export class Permissions {
   }
 
   sessionEnded(workId: string, sessionId: string): void {
-    this.closeAll(this.pending(workId).filter(({ payload }) => payload.session.endsWith(`:${sessionId}`)), ON_PC)
+    this.closeAll(this.pending(workId).filter(({ payload }) => sessionOf(payload.session) === sessionId), ON_PC)
   }
 
   /** 세션이 연결되거나 바뀌었다. 다른 세션이 물은 것은 닫고, 이 세션에 전하지 못한 판정은 다시 보낸다. */
@@ -203,10 +207,9 @@ export class Permissions {
 
   private shown(preview: string): Pick<ToolPayload, 'input' | 'truncated'> {
     const value = parsed(preview)
-    const before = value === undefined ? preview : JSON.stringify(value)
     const cleaned = value === undefined ? this.opts.records.clean(preview) : JSON.stringify(this.opts.records.cleanValue(value))
     const input = clip(cleaned)
-    return { input, truncated: value === undefined || OMITTED.test(preview) || cleaned !== before || input !== cleaned }
+    return { input, truncated: value === undefined || OMITTED.test(preview) || cleaned !== stringify(value) || input !== cleaned }
   }
 
   private near(workId: string) {
@@ -220,11 +223,11 @@ export class Permissions {
   }
 
   /** 가까운 요청의 출처를 다시 정한다. 뒤에 온 것 때문에 알던 출처를 모르게 될 수도 있다. writeTx 안에서만 부른다. */
-  private match(workId: string, toolName: string, created?: string): void {
+  private match(workId: string, sessionId: string, toolName: string, created?: string): void {
     const { db, clock } = this.ctx
     const recent = this.near(workId)
-    const asks = recent.asks.filter((a) => a.toolName === toolName)
-    const hooks = recent.hooks.filter((a) => a.toolName === toolName)
+    const asks = recent.asks.filter((a) => a.sessionId === sessionId && a.toolName === toolName)
+    const hooks = recent.hooks.filter((a) => a.sessionId === sessionId && a.toolName === toolName)
     const near = (a: Seen, b: Seen) => Math.abs(a.at - b.at) <= NEAR_MS
     const pending = new Map(this.pending(workId).map((p) => [p.id, p.payload]))
     for (const ask of asks) {
@@ -241,6 +244,18 @@ export class Permissions {
       db.prepare('UPDATE approvals SET payload = ? WHERE id = ?').run(JSON.stringify(next), ask.id)
       if (ask.id !== created) appendEvent(db, { type: 'approvals.updated', workId, payload: { id: ask.id } }, clock.now())
     }
+  }
+}
+
+/** instance_id:session_id의 뒤쪽 */
+const sessionOf = (key: string): string => key.slice(key.indexOf(':') + 1)
+
+/** 너무 깊어 만들 수 없으면 undefined */
+function stringify(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return undefined
   }
 }
 

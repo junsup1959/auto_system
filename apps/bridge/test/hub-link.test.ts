@@ -39,7 +39,7 @@ afterEach(async () => {
 /** 시험에서는 간격을 줄인다. */
 function start(opts: Partial<LinkOptions> = {}, revision = '2025-11-25'): HubLink {
   const link = new HubLink({
-    url: hub.url, tokenFile, sessionId: 's1', holdMs: 5000, minDelayMs: 20, maxDelayMs: 100, slowDelayMs: 300,
+    url: hub.url, tokenFile, sessionId: 's1', windowId: 'v1', holdMs: 5000, minDelayMs: 20, maxDelayMs: 100, slowDelayMs: 300,
     log: (event, extra) => void logged.push({ event, ...extra }),
     onMessage: (content, meta) => void messages.push({ content, meta }),
     onVerdict: (requestId, behavior) => void verdicts.push([requestId, behavior]),
@@ -62,7 +62,7 @@ describe('연결', () => {
   test('hello를 먼저 보내고 메시지와 판정을 넘긴다', async () => {
     start()
     const hello = await hub.joined()
-    expect(hello).toEqual({ type: 'hello', protocol: 1, instanceId: hello.instanceId, sessionId: 's1', pid: process.pid, negotiated: '2025-11-25' })
+    expect(hello).toEqual({ type: 'hello', protocol: 1, instanceId: hello.instanceId, sessionId: 's1', windowId: 'v1', pid: process.pid, negotiated: '2025-11-25' })
     hub.send({ type: 'message', content: '확인', meta: { message_id: 'm1', kind: 'probe' } })
     hub.send({ type: '모르는 종류' })
     hub.conns[0]!.ws.send('JSON이 아님')

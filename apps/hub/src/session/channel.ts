@@ -75,6 +75,7 @@ interface SessionRow {
   status: string
   session_id: string | null
   instance_id: string | null
+  window_id: string | null
   ready_at: number | null
 }
 
@@ -298,7 +299,7 @@ export class ChannelTransport implements SessionTransport {
     this.post(conn, { type: 'result', id: request.id, ok: true, text: '' }).catch(() => {})
   }
 
-  private hello(conn: Conn, { protocol, instanceId, sessionId }: Extract<BridgeMessage, { type: 'hello' }>): void {
+  private hello(conn: Conn, { protocol, instanceId, sessionId, windowId }: Extract<BridgeMessage, { type: 'hello' }>): void {
     const { workId } = conn
     if (protocol !== SESSION_PROTOCOL) {
       this.opts.log(`bridge의 규격이 Hub와 다릅니다: ${workId} (${protocol})`)
@@ -321,13 +322,14 @@ export class ChannelTransport implements SessionTransport {
     const session = writeTx(this.ctx, (): NonNullable<Conn['session']> => {
       const row = this.row(workId)
       const same = row?.instance_id === instanceId
-      // bridge는 처음 id만 안다. /clear로 바뀐 id는 hook이 알린 것이 맞다.
-      const current = (same && row.session_id) || sessionId
+      // bridge는 창을 열 때의 id만 안다. 그 창에서 /clear로 바뀐 id는 hook이 알린 것이 맞다.
+      const current = (row?.window_id === windowId && row.session_id) || sessionId
       db.prepare(
-        `INSERT INTO sessions (work_id, session_id, status, instance_id) VALUES (?, ?, 'offline', ?)
-         ON CONFLICT (work_id) DO UPDATE SET session_id = excluded.session_id, instance_id = excluded.instance_id, ended_at = NULL,
+        `INSERT INTO sessions (work_id, session_id, status, instance_id, window_id) VALUES (?, ?, 'offline', ?, ?)
+         ON CONFLICT (work_id) DO UPDATE SET session_id = excluded.session_id, instance_id = excluded.instance_id,
+           window_id = excluded.window_id, ended_at = NULL,
            ready_at = CASE WHEN ? THEN ready_at END`,
-      ).run(workId, current, instanceId, Number(same))
+      ).run(workId, current, instanceId, windowId, Number(same))
       if (same && row.ready_at !== null) {
         this.setStatus(workId, 'connected')
         return { instanceId, sessionId: current, state: 'connected' }
@@ -474,20 +476,10 @@ export class ChannelTransport implements SessionTransport {
 
   // hook이 알린 것
 
-  /** source는 SessionStart의 startup, resume, clear, compact다. */
-  sessionStarted(workId: string, sessionId: string, source: string): void {
-    const { db } = this.ctx
+  /** 이 업무를 맡은 창의 세션이 시작했거나 바뀌었다. 어느 창의 것인지는 부르는 쪽이 가린다. */
+  sessionStarted(workId: string, sessionId: string): void {
     const conn = this.links.get(workId)
-    const row = this.row(workId)
-    // bridge의 세션은 /clear나 /resume으로만 바뀐다. startup은 다른 창의 것이고, 그 창이 업무를 맡으면 뒤에 오는 hello가 알린다.
-    if (source === 'startup' && row?.instance_id && row.session_id !== sessionId) return
-    if (db.prepare('SELECT 1 FROM works WHERE id = ?').get(workId) === undefined) return
-    writeTx(this.ctx, () => {
-      db.prepare(
-        `INSERT INTO sessions (work_id, session_id, status) VALUES (?, ?, 'offline')
-         ON CONFLICT (work_id) DO UPDATE SET session_id = excluded.session_id, ended_at = NULL`,
-      ).run(workId, sessionId)
-    })
+    writeTx(this.ctx, () => void this.ctx.db.prepare('UPDATE sessions SET session_id = ?, ended_at = NULL WHERE work_id = ?').run(sessionId, workId))
     this.seen(workId)
     if (!conn?.session) return
     const changed = conn.session.sessionId !== sessionId
@@ -517,7 +509,7 @@ export class ChannelTransport implements SessionTransport {
   // 함께 쓰는 것
 
   private row(workId: string): SessionRow | undefined {
-    return this.ctx.db.prepare('SELECT status, session_id, instance_id, ready_at FROM sessions WHERE work_id = ?').get(workId) as SessionRow | undefined
+    return this.ctx.db.prepare('SELECT status, session_id, instance_id, window_id, ready_at FROM sessions WHERE work_id = ?').get(workId) as SessionRow | undefined
   }
 
   /** writeTx 안에서만 부른다. */

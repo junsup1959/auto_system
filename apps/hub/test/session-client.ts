@@ -52,8 +52,9 @@ export class Bridge {
   send(message: object): void {
     this.ws.send(JSON.stringify(message))
   }
-  hello(instanceId = 'i1', sessionId = 's1', protocol = 1): void {
-    this.send({ type: 'hello', protocol, instanceId, sessionId, pid: 1, negotiated: '2025-11-25' })
+  /** 창은 bridge마다 다른 것으로 둔다. */
+  hello(instanceId = 'i1', sessionId = 's1', protocol = 1, windowId = `w-${instanceId}`): void {
+    this.send({ type: 'hello', protocol, instanceId, sessionId, windowId, pid: 1, negotiated: '2025-11-25' })
   }
   get messages(): Message[] {
     return this.got.filter((m) => m.type === 'message')
@@ -121,10 +122,12 @@ export async function bootSessions(h: Hub, opts: { errors: string[]; sendMs?: nu
 export const tokenOf = (h: Hub, workId = 'w', kind: 'bridge' | 'hook' = 'bridge'): string =>
   readFileSync(join(h.tokens.folder(workId), `${kind}.token`), 'utf8')
 
-/** Claude Code가 보내는 HTTP hook 하나. 공통 필드는 0단계에서 기록한 것이다. */
-export function postHook(h: Hub, port: number, event: string, input: object, token = tokenOf(h, 'w', 'hook')): Promise<Reply> {
+/** Claude Code가 보내는 HTTP hook 하나. 공통 필드는 0단계에서 기록한 것이다. windowId가 ''면 창을 알리지 않는다. */
+export function postHook(
+  h: Hub, port: number, event: string, input: object, { token = tokenOf(h, 'w', 'hook'), windowId = 'w-i1' }: { token?: string; windowId?: string } = {},
+): Promise<Reply> {
   const common = { session_id: 's1', hook_event_name: event, cwd: 'C:\\work', transcript_path: 't', scratchpad_dir: 's', prompt_id: 'p' }
-  return call(port, 'POST', `/hooks/${event}`, { host: `127.0.0.1:${port}`, authorization: `Bearer ${token}` }, { ...common, ...input })
+  return call(port, 'POST', `/hooks/${event}`, { host: `127.0.0.1:${port}`, authorization: `Bearer ${token}`, ...(windowId && { 'x-hub-window': windowId }) }, { ...common, ...input })
 }
 
 /** 로그인한 사용자로 API를 부른다. */

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import { bridgeMessageSchema, hookInputSchema, hubMessageSchema, SESSION_PROTOCOL, TOOL_INPUTS } from '../src/index.ts'
 
-const hello = { type: 'hello', protocol: 1, instanceId: 'i1', sessionId: 's1', pid: 10, negotiated: '2025-11-25' }
+const hello = { type: 'hello', protocol: 1, instanceId: 'i1', sessionId: 's1', windowId: 'v1', pid: 10, negotiated: '2025-11-25' }
 const permission = {
   type: 'permission_request', id: '2', requestId: 'abcde', toolName: 'Bash', description: '명령 실행', inputPreview: '{"command":"dir"}',
 }

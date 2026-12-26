@@ -15,11 +15,17 @@ const KEEP_MS = 30 * 86_400_000
 const BATCH = 500
 
 const MASK = '[가림]'
+/** 이보다 깊은 값은 빼고 저장한다. 끝까지 따라가면 스택이 넘친다. */
+const MAX_DEPTH = 100
+const TOO_DEEP = '[너무 깊어 생략]'
 /** 값의 길이는 정하지 않고 시작만 찾는다. 정규식 하나로 끝까지 맞추면 몇 MB짜리 값에서 스택이 넘친다. */
 const HEX = /[0-9a-f]{64}/gi
-const PASSWORD = /passw(?:or)?d(?:\\{0,16}["'])?[ \t]{0,20}[=:][ \t]{0,20}(\\{0,16}["'])?/gi
-const AUTHORIZATION = /authorization["'\\]{0,16}[ \t]{0,20}[:=,][ \t]{0,20}["'\\]{0,16}(?:[a-z-]{1,40}[ \t]{1,20})?/gi
-const API_KEY = /(?<![A-Za-z0-9])(?:gh[pousr]_(?=[A-Za-z0-9])|github_pat_(?=\w)|sk-(?=[\w-]{8}))/g
+const PASSWORD = /passw(?:or)?d(?:\\{0,16}["']|\\{1,16}u002[27])?[ \t]{0,20}[=:]{1,3}>?[ \t]{0,20}(\\{0,16}["']|\\{1,16}u002[27])?/gi
+/** 아는 방식이면 이름은 남긴다. */
+const AUTHORIZATION =
+  /authorization(?:["'\\]|u002[27]){0,16}[ \t]{0,20}(?:[:=]{1,3}>?|,)[ \t]{0,20}(?:["'\\]|u002[27]){0,16}((?:bearer|basic|digest|token|negotiate)[ \t]{1,20})?/gi
+/** JSON 안의 줄바꿈은 글자 n이라 단어의 가운데로 보인다. */
+const API_KEY = /(?:(?<![A-Za-z0-9])|(?<=\\(?:[nrtbf]|u[0-9a-f]{4})))(?:gh[pousr]_(?=[A-Za-z0-9])|github_pat_(?=\w)|sk-(?=[\w-]{8}))/g
 const PRIVATE_KEY = /-----BEGIN ([A-Z0-9 ]{0,40})PRIVATE KEY( BLOCK)?-----/g
 const SECRET_NAME = /passw(?:or)?d|^authorization$/i
 
@@ -45,7 +51,12 @@ export function redact(text: string, isToken: IsToken = () => false): string {
   })
   out = replaceFrom(out, AUTHORIZATION, (t, m) => {
     const from = m.index + m[0].length
-    const end = next(t, /[\s"'\\]/g, from)
+    let end = next(t, /[\s"'\\]/g, from)
+    if (m[1] === undefined && end > from) {
+      // 모르는 방식이면 첫 단어가 이름인지 값인지 알 수 없어 둘 다 가린다.
+      const second = next(t, /[^ \t]/g, end)
+      if (second > end) end = next(t, /[\s"'\\]/g, second)
+    }
     return [m[0] + (end > from ? MASK : ''), end]
   })
   return replaceFrom(out, API_KEY, (t, m) => [MASK, next(t, /[^\w-]/g, m.index)])
@@ -71,7 +82,7 @@ function next(text: string, what: RegExp, from: number): number {
 /** 여는 것과 같은 따옴표의 뒤. 그 줄에 없으면 줄의 끝이다. */
 function quoteEnd(text: string, from: number, quote: string): number {
   // 따옴표 앞에 \가 있으면 JSON 안의 JSON이라 \"가 닫는 따옴표다.
-  const stop = quote.length === 1 ? /\\[^\r\n]|["']|[\r\n]/g : /\\{1,16}["']|[\r\n]/g
+  const stop = quote.length === 1 ? /\\[^\r\n]|["']|[\r\n]/g : /\\{1,16}(?:["']|u002[27])|[\r\n]/g
   stop.lastIndex = from
   for (let m = stop.exec(text); m; m = stop.exec(text)) {
     if (m[0] === quote) return stop.lastIndex
@@ -120,6 +131,7 @@ export function currentStep(ctx: Ctx, workId: string): { runId: string; stepId: 
 }
 
 export interface EndedCall {
+  sessionId: string
   toolName: string
   /** 가린 입력 */
   input: unknown
@@ -128,7 +140,10 @@ export interface EndedCall {
   startedAt: number | undefined
 }
 
-/** tool_calls의 status: running, done, failed, denied(Hub가 막음), unfinished(결과를 받지 못함). subagent_runs는 running, done, unfinished다. */
+/**
+ * current는 이 업무를 맡은 창의 지금 세션이 보낸 것인지다. 아니면 실행과 단계 없이 남긴다. 이벤트는 처음 적은 실행에 붙인다.
+ * tool_calls의 status: running, done, failed, denied(Hub가 막음), unfinished(결과를 받지 못함). subagent_runs는 running, done, unfinished다.
+ */
 export class Records {
   private readonly ctx: Ctx
 
@@ -144,32 +159,34 @@ export class Records {
   /** JSON 값의 모든 글자와 키의 이름을 본다. */
   cleanValue(value: unknown): unknown {
     const isToken = this.tokenCheck()
-    const walk = (v: unknown): unknown => {
+    const walk = (v: unknown, depth: number): unknown => {
       if (typeof v === 'string') return redact(v, isToken)
-      if (Array.isArray(v)) return v.map(walk)
+      if (depth > MAX_DEPTH && typeof v === 'object' && v !== null) return TOO_DEEP
+      if (Array.isArray(v)) return v.map((item) => walk(item, depth + 1))
       if (typeof v !== 'object' || v === null) return v
       return Object.fromEntries(
         Object.entries(v).map(([key, item]) => {
           const secret = SECRET_NAME.test(key) && (typeof item === 'string' || typeof item === 'number')
-          return [redact(key, isToken), secret ? MASK : walk(item)]
+          return [redact(key, isToken), secret ? MASK : walk(item, depth + 1)]
         }),
       )
     }
-    return walk(value)
+    return walk(value, 0)
   }
 
   /** PreToolUse. 결과를 먼저 받은 호출이면 그대로 둔다. */
-  started(workId: string, input: HookInput, denied: boolean): void {
+  started(workId: string, input: HookInput, { denied, current }: { denied: boolean; current: boolean }): void {
     const now = this.ctx.clock.now()
     const text = stored(this.cleanValue(input.tool_input))
     writeTx(this.ctx, () => {
-      const id = this.insert(workId, input, { input: text, output: null, status: denied ? 'denied' : 'running', startedAt: now, endedAt: denied ? now : null })
-      if (id !== undefined) this.event('tools.started', workId, id)
+      const step = current ? currentStep(this.ctx, workId) : undefined
+      const id = this.insert(workId, step, input, { input: text, output: null, status: denied ? 'denied' : 'running', startedAt: now, endedAt: denied ? now : null })
+      if (id !== undefined) this.event('tools.started', workId, step?.runId, id)
     })
   }
 
   /** PostToolUse와 PostToolUseFailure */
-  ended(workId: string, input: HookInput, status: 'done' | 'failed'): EndedCall {
+  ended(workId: string, input: HookInput, { status, current }: { status: 'done' | 'failed'; current: boolean }): EndedCall {
     const { db, clock } = this.ctx
     const cleaned = this.cleanValue(input.tool_input)
     const text = stored(cleaned)
@@ -177,28 +194,30 @@ export class Records {
     const now = clock.now()
     const startedAt = writeTx(this.ctx, (): number | undefined => {
       const row = input.tool_use_id === undefined ? undefined : (db
-        .prepare('SELECT id, started_at FROM tool_calls WHERE work_id = ? AND tool_use_id = ?')
-        .get(workId, name(input.tool_use_id)) as { id: string; started_at: number } | undefined)
-      let id = row?.id
+        .prepare('SELECT id, run_id, started_at FROM tool_calls WHERE work_id = ? AND tool_use_id = ?')
+        .get(workId, name(input.tool_use_id)) as { id: string; run_id: string | null; started_at: number } | undefined)
       if (row) {
         // 다른 hook이 입력을 바꿨을 수 있어 실제로 실행한 것으로 고친다.
         db.prepare('UPDATE tool_calls SET input = ?, output = ?, status = ?, ended_at = ? WHERE id = ?').run(text, output, status, now, row.id)
+        this.event('tools.ended', workId, row.run_id, row.id)
       } else {
-        id = this.insert(workId, input, { input: text, output, status, startedAt: now - Math.max(0, input.duration_ms ?? 0), endedAt: now })
+        const step = current ? currentStep(this.ctx, workId) : undefined
+        const id = this.insert(workId, step, input, { input: text, output, status, startedAt: now - Math.max(0, input.duration_ms ?? 0), endedAt: now })
+        if (id !== undefined) this.event('tools.ended', workId, step?.runId, id)
       }
-      if (id !== undefined) this.event('tools.ended', workId, id)
       return row?.started_at
     })
-    return { toolName: name(input.tool_name!), input: cleaned, agentId: input.agent_id, startedAt }
+    return { sessionId: input.session_id, toolName: name(input.tool_name!), input: cleaned, agentId: input.agent_id, startedAt }
   }
 
-  agentStarted(workId: string, input: HookInput): void {
+  agentStarted(workId: string, input: HookInput, current: boolean): void {
     const { db, clock } = this.ctx
     writeTx(this.ctx, () => {
       const id = randomUUID()
+      const runId = current ? currentStep(this.ctx, workId)?.runId : undefined
       db.prepare(`INSERT INTO subagent_runs (id, work_id, run_id, agent_id, agent_type, status, started_at) VALUES (?, ?, ?, ?, ?, 'running', ?)`)
-        .run(id, workId, currentStep(this.ctx, workId)?.runId ?? null, name(input.agent_id!), name(input.agent_type ?? ''), clock.now())
-      this.event('subagents.started', workId, id)
+        .run(id, workId, runId ?? null, name(input.agent_id!), name(input.agent_type ?? ''), clock.now())
+      this.event('subagents.started', workId, runId, id)
     })
   }
 
@@ -206,13 +225,12 @@ export class Records {
   agentStopped(workId: string, agentId: string): boolean {
     const { db, clock } = this.ctx
     return writeTx(this.ctx, (): boolean => {
-      const id = db
-        .prepare(`SELECT id FROM subagent_runs WHERE work_id = ? AND agent_id = ? AND status <> 'done' ORDER BY rowid DESC LIMIT 1`)
-        .pluck()
-        .get(workId, name(agentId)) as string | undefined
-      if (id === undefined) return false
-      db.prepare(`UPDATE subagent_runs SET status = 'done', ended_at = ? WHERE id = ?`).run(clock.now(), id)
-      this.event('subagents.ended', workId, id)
+      const row = db
+        .prepare(`SELECT id, run_id FROM subagent_runs WHERE work_id = ? AND agent_id = ? AND status <> 'done' ORDER BY rowid DESC LIMIT 1`)
+        .get(workId, name(agentId)) as { id: string; run_id: string | null } | undefined
+      if (!row) return false
+      db.prepare(`UPDATE subagent_runs SET status = 'done', ended_at = ? WHERE id = ?`).run(clock.now(), row.id)
+      this.event('subagents.ended', workId, row.run_id, row.id)
       return true
     })
   }
@@ -223,8 +241,8 @@ export class Records {
     const now = clock.now()
     writeTx(this.ctx, () => {
       for (const [table, event] of [['tool_calls', 'tools.ended'], ['subagent_runs', 'subagents.ended']] as const) {
-        const ids = db.prepare(`UPDATE ${table} SET status = 'unfinished', ended_at = ? WHERE work_id = ? AND status = 'running' RETURNING id`).pluck()
-        for (const id of ids.all(now, workId) as string[]) this.event(event, workId, id)
+        const rows = db.prepare(`UPDATE ${table} SET status = 'unfinished', ended_at = ? WHERE work_id = ? AND status = 'running' RETURNING id, run_id`)
+        for (const { id, run_id: runId } of rows.all(now, workId) as { id: string; run_id: string | null }[]) this.event(event, workId, runId, id)
       }
     })
   }
@@ -241,11 +259,11 @@ export class Records {
   /** 새로 넣었으면 id. 같은 호출이 이미 있으면 undefined다. writeTx 안에서만 부른다. */
   private insert(
     workId: string,
+    step: { runId: string; stepId: string } | undefined,
     input: HookInput,
     row: { input: string | null; output: string | null; status: string; startedAt: number; endedAt: number | null },
   ): string | undefined {
     const id = randomUUID()
-    const step = currentStep(this.ctx, workId)
     const { changes } = this.ctx.db
       .prepare(
         `INSERT INTO tool_calls (id, work_id, run_id, step_id, agent_id, tool_use_id, name, input, output, status, started_at, ended_at)
@@ -258,8 +276,8 @@ export class Records {
     return changes === 1 ? id : undefined
   }
 
-  private event(type: string, workId: string, id: string): void {
-    appendEvent(this.ctx.db, { type, workId, runId: currentStep(this.ctx, workId)?.runId, payload: { id } }, this.ctx.clock.now())
+  private event(type: string, workId: string, runId: string | null | undefined, id: string): void {
+    appendEvent(this.ctx.db, { type, workId, runId: runId ?? undefined, payload: { id } }, this.ctx.clock.now())
   }
 
   /** Hub에는 토큰의 해시만 있어 후보의 해시를 비교한다. */

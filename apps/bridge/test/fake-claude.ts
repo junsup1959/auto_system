@@ -39,7 +39,7 @@ export interface FakeClaude {
   close(): Promise<void>
 }
 
-/** env에는 HUB_URL, HUB_SESSION_ID, WORK_ID, WORK_TOKEN_FILE이 있어야 한다. MCP 초기화까지 마치고 돌려준다. */
+/** env에는 HUB_URL, HUB_SESSION_ID, HUB_WINDOW_ID, WORK_ID, WORK_TOKEN_FILE이 있어야 한다. MCP 초기화까지 마치고 돌려준다. */
 export async function startFakeClaude(env: Record<string, string>, cwd?: string): Promise<FakeClaude> {
   const transport = new StdioClientTransport({
     command: process.execPath, args: [BOOT], env: { HUB_BRIDGE_ENTRY: MAIN, ...env }, stderr: 'pipe', ...(cwd !== undefined && { cwd }),

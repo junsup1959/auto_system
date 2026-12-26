@@ -58,6 +58,8 @@ CREATE TABLE sessions (
   last_seen_at  INTEGER,
   -- bridge 프로세스. session_id와 함께 어느 세션인지 가린다.
   instance_id   TEXT,
+  -- 마지막으로 받아들인 bridge가 있는 창(HUB_WINDOW_ID). 다른 창의 hook은 세션을 바꾸지 못한다.
+  window_id     TEXT,
   -- 확인 메시지에 ack가 온 시각
   ready_at      INTEGER,
   -- 마지막으로 받은 사용량 이벤트의 번호. 건너뛰면 빠진 것이 있다.

@@ -29,7 +29,7 @@ const permissionRequest = z.object({
 })
 
 /** 시작 스크립트가 준 환경 변수. 바뀌지 않은 `${이름}`이 그대로 올 수 있다. */
-function readEnv(): { url: string; sessionId: string; workId: string; tokenFile: string } {
+function readEnv(): { url: string; sessionId: string; windowId: string; workId: string; tokenFile: string } {
   const read = (name: string, valid: (value: string) => boolean): string => {
     const value = process.env[name] ?? ''
     if (value === '' || value.startsWith('${') || !valid(value)) {
@@ -40,18 +40,19 @@ function readEnv(): { url: string; sessionId: string; workId: string; tokenFile:
   return {
     url: read('HUB_URL', (value) => /^wss?:\/\//.test(value) && URL.canParse(value)),
     sessionId: read('HUB_SESSION_ID', () => true),
+    windowId: read('HUB_WINDOW_ID', () => true),
     workId: read('WORK_ID', () => true),
     tokenFile: read('WORK_TOKEN_FILE', isAbsolute),
   }
 }
 
-async function main({ url, sessionId, workId, tokenFile }: ReturnType<typeof readEnv>): Promise<void> {
+async function main({ url, sessionId, windowId, workId, tokenFile }: ReturnType<typeof readEnv>): Promise<void> {
   const log = bridgeLog(join(dirname(tokenFile), 'bridge.log'))
   const notify = (method: string, params: Record<string, unknown>): void => {
     mcp.notification({ method, params }).catch((error: unknown) => log('notification_failed', { method, error: kindOf(error) }))
   }
   const link = new HubLink({
-    url, tokenFile, sessionId, log,
+    url, tokenFile, sessionId, windowId, log,
     onMessage: (content, meta) => {
       log('message', { ...meta })
       notify('notifications/claude/channel', { content, meta })

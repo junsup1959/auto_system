@@ -19,6 +19,16 @@ describe('redact', () => {
     ['curl -H "Authorization: Bearer abc.secret" u', 'curl -H "Authorization: Bearer [가림]" u'],
     ['{"authorization":"Basic c2VjcmV0"}', '{"authorization":"Basic [가림]"}'],
     ['token ghp_secret1234567890 end', 'token [가림] end'],
+    ...['n', 'r', 't', 'b', 'f', 'u000a'].flatMap((e) => [
+      [`{"text":"a\\${e}ghp_secret1234"}`, `{"text":"a\\${e}[가림]"}`], [`{"text":"a\\${e}sk-secret1234"}`, `{"text":"a\\${e}[가림]"}`],
+    ] as [string, string][]),
+    ['Authorization: Custom secret1 x', 'Authorization: [가림] x'],
+    ['Authorization: secret1', 'Authorization: [가림]'],
+    ['curl -H "Authorization: secret1" u', 'curl -H "Authorization: [가림]" u'],
+    ['"password" => "secret", x', '"password" => [가림], x'],
+    ['password := secret x', 'password := [가림] x'],
+    [String.raw`{\u0022password\u0022:\u0022my secret\u0022,\u0022a\u0022:1}`, String.raw`{\u0022password\u0022:[가림],\u0022a\u0022:1}`],
+    [String.raw`\u0022authorization\u0022:\u0022Bearer secret\u0022`, String.raw`\u0022authorization\u0022:\u0022Bearer [가림]\u0022`],
     ['OPENAI=sk-proj-secret_1234', 'OPENAI=[가림]'],
     [`a\n${PEM}\nb`, 'a\n[가림]\nb'],
     // 끝이 잘린 키도 남기지 않는다.
@@ -77,11 +87,18 @@ describe('기록', () => {
     })
   })
 
+  test('아주 깊은 값은 깊은 곳을 빼고 저장한다', () => {
+    const deep = JSON.parse(`${'{"a":['.repeat(50_000)}"password=x1"${']}'.repeat(50_000)}`) as unknown
+    records.ended('w', { ...pre('deep'), tool_input: deep, tool_response: deep }, { status: 'done', current: true })
+    expect(calls()[0]).toMatchObject({ input: expect.stringContaining('너무 깊어'), output: expect.stringContaining('너무 깊어') })
+    expect(calls()[0]!.input).not.toContain('x1')
+  })
+
   test('가린 뒤에 64KB로 자르므로 잘린 자리에 비밀값의 반쪽이 남지 않는다', () => {
     const hook = tokenOf(h, 'w', 'hook')
     for (let shift = 0; shift < 80; shift += 7) {
       const output = `${'가'.repeat(10_900)}${'x'.repeat(shift)} ${hook} ${'끝'.repeat(100_000)}`
-      records.ended('w', { ...pre(`t${shift}`), tool_response: { stdout: output } }, 'done')
+      records.ended('w', { ...pre(`t${shift}`), tool_response: { stdout: output } }, { status: 'done', current: true })
       const { output: saved } = calls().at(-1)!
       expect(Buffer.byteLength(saved)).toBeLessThanOrEqual(KB64)
       expect(saved).toContain('생략')
@@ -91,11 +108,11 @@ describe('기록', () => {
   })
 
   test('30일이 지난 기록만 지운다', async () => {
-    records.started('w', pre('old'), false)
-    records.agentStarted('w', { session_id: 's1', agent_id: 'old', agent_type: 'Explore' })
+    records.started('w', pre('old'), { denied: false, current: true })
+    records.agentStarted('w', { session_id: 's1', agent_id: 'old', agent_type: 'Explore' }, true)
     h.clock.advance(1)
-    records.started('w', pre('new'), false)
-    records.agentStarted('w', { session_id: 's1', agent_id: 'new', agent_type: 'Explore' })
+    records.started('w', pre('new'), { denied: false, current: true })
+    records.agentStarted('w', { session_id: 's1', agent_id: 'new', agent_type: 'Explore' }, true)
     h.clock.advance(30 * DAY - 1)
     await records.deleteOld()
     expect(calls().map((c) => c.tool_use_id)).toEqual(['new'])
@@ -115,8 +132,8 @@ describe('기록', () => {
     const seen: string[] = []
     const prepare = h.db.prepare.bind(h.db)
     h.db.prepare = ((sql: string) => (seen.push(sql), prepare(sql))) as typeof h.db.prepare
-    records.started('w', pre('a'), false)
-    records.ended('w', { ...pre('a'), tool_response: 'x' }, 'done')
+    records.started('w', pre('a'), { denied: false, current: true })
+    records.ended('w', { ...pre('a'), tool_response: 'x' }, { status: 'done', current: true })
     records.unfinished('w')
     h.engine.toolsBlocked('w')
     h.db.prepare = prepare

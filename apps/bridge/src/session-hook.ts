@@ -1,5 +1,5 @@
 // SessionStart와 SessionEnd를 Hub에 알리는 command hook. 이 두 이벤트의 HTTP hook은 없거나 세션이 끝날 때 잘릴 수 있다.
-// 사용법: node session-hook.ts <SessionStart|SessionEnd> <Hub의 http 주소> <.run/업무 id 폴더>, 토큰은 HUB_HOOK_TOKEN
+// 사용법: node session-hook.ts <SessionStart|SessionEnd> <Hub의 http 주소> <.run/업무 id 폴더>, 토큰은 HUB_HOOK_TOKEN, 창은 HUB_WINDOW_ID
 // stdout은 Claude의 문맥에 들어가므로 아무것도 쓰지 않는다. 실패해도 세션을 막지 않도록 항상 0으로 끝난다.
 import { type ClientRequest, request } from 'node:http'
 import { join } from 'node:path'
@@ -10,6 +10,7 @@ const LIMIT_MS = 3000
 
 const [event = '', url = '', dir] = process.argv.slice(2)
 const token = process.env.HUB_HOOK_TOKEN ?? ''
+const windowId = process.env.HUB_WINDOW_ID ?? ''
 let sending: ClientRequest | undefined
 let finished = false
 
@@ -34,7 +35,7 @@ process.on('uncaughtException', (error) => finish(kindOf(error)))
 function send(body: Buffer): void {
   sending = request(`${url}/hooks/${event}`, {
     method: 'POST', agent: false,
-    headers: { 'content-type': 'application/json', 'content-length': body.length, authorization: `Bearer ${token}` },
+    headers: { 'content-type': 'application/json', 'content-length': body.length, authorization: `Bearer ${token}`, 'x-hub-window': windowId },
   }, (res) => {
     const { statusCode = 0 } = res
     finish(statusCode >= 200 && statusCode < 300 ? undefined : `status ${statusCode}`)
@@ -45,6 +46,7 @@ function send(body: Buffer): void {
 
 if (!EVENTS.includes(event) || !dir) finish('사용법: session-hook.ts <SessionStart|SessionEnd> <Hub 주소> <.run 폴더>')
 else if (token === '') finish('HUB_HOOK_TOKEN이 없습니다')
+else if (windowId === '') finish('HUB_WINDOW_ID가 없습니다')
 else {
   const chunks: Buffer[] = []
   process.stdin.on('data', (chunk: Buffer) => chunks.push(chunk))

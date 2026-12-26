@@ -43,7 +43,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-const hook = (event: string, input: object = {}) => postHook(h, port, event, input)
+const hook = (event: string, input: object = {}, windowId?: string) => postHook(h, port, event, input, windowId === undefined ? {} : { windowId })
 const calls = () => h.db.prepare('SELECT * FROM tool_calls ORDER BY rowid').all() as Record<string, any>[]
 const agents = () => h.db.prepare('SELECT * FROM subagent_runs ORDER BY rowid').all() as Record<string, any>[]
 const row = () => h.db.prepare("SELECT * FROM sessions WHERE work_id = 'w'").get() as Record<string, any>
@@ -123,6 +123,14 @@ describe('턴의 끝', () => {
     expect([h.run(), h.events('messages.report_asked').length, calls()[0]!.status]).toEqual(['running', 0, 'running'])
   })
 
+  test('끝난 상태의 것은 돌고 있는 것이 아니고, 모르는 상태는 돌고 있는 것으로 본다', async () => {
+    await working()
+    for (const status of ['pending', '새 상태', undefined]) expect(await stop({ background_tasks: [{ ...task('shell'), status }] })).toMatchObject(empty)
+    expect(h.events('messages.report_asked')).toEqual([])
+    const ended = ['completed', 'failed', 'killed', 'stopped', 'cancelled'].map((status) => ({ ...task('subagent'), status }))
+    expect((await stop({ background_tasks: ended })).body.decision).toBe('block')
+  })
+
   test('지켜보는 것만 남았으면 끝난 것이다', async () => {
     await working()
     expect((await stop({ background_tasks: [task('monitor'), task('workflow')] })).body.decision).toBe('block')
@@ -162,33 +170,16 @@ describe('세션이 바뀜', () => {
     expect([channel.detail('w'), channel.sessionKey('w')]).toEqual(['connected', 'i1:s2'])
   })
 
-  test.each(['PreToolUse', 'Stop'])('SessionStart를 놓쳤어도 메인의 %s로 알아내 이어서 진행을 보낸다', async (event) => {
+  test.each(['PreToolUse', 'Stop', 'StopFailure'])('SessionStart를 놓쳤어도 같은 창의 메인이 보낸 %s로 알아내 이어서 진행을 보낸다', async (event) => {
     const bridge = await working()
     // 서브에이전트의 것과 끝난 도구의 늦은 결과는 근거가 아니다.
     await hook('PreToolUse', { ...bash('a'), ...SUB, session_id: 's2' })
     await hook('PostToolUse', { ...bash('b'), tool_response: 'x', session_id: 's2' })
     expect(channel.sessionKey('w')).toBe('i1:s1')
-    expect(await hook(event, { ...bash('c'), session_id: 's2', background_tasks: [] })).toMatchObject(empty)
+    expect(await hook(event, { ...bash('c'), session_id: 's2', background_tasks: [], error: 'rate_limit' })).toMatchObject(empty)
     expect(channel.sessionKey('w')).toBe('i1:s2')
     await bridge.message('continue')
     expect(h.run()).toBe('running')
-  })
-
-  test('거절된 두 번째 창과 끝난 세션의 이벤트는 지금 세션의 것으로 보지 않는다', async () => {
-    await working()
-    await hook('SessionStart', { session_id: '다른 창', source: 'startup' })
-    await hook('PreToolUse', { ...bash(), session_id: '다른 창' })
-    expect(await stop({ session_id: '다른 창' })).toMatchObject(empty)
-    expect(await hook('StopFailure', { session_id: '다른 창', error: 'rate_limit' })).toMatchObject(empty)
-    expect([channel.sessionKey('w'), h.run(), h.events('messages.report_asked')]).toEqual(['i1:s1', 'running', []])
-
-    await hook('SessionEnd', { reason: 'clear' })
-    await hook('SessionStart', { session_id: 's2', source: 'clear' })
-    await stop({ session_id: 's1' })
-    expect(channel.sessionKey('w')).toBe('i1:s2')
-    // 다시 연 세션은 지금 세션이다.
-    await hook('SessionStart', { session_id: 's1', source: 'resume' })
-    expect(channel.sessionKey('w')).toBe('i1:s1')
   })
 
   test('hook도 last_seen_at을 10초에 한 번 고친다', async () => {
@@ -200,6 +191,104 @@ describe('세션이 바뀜', () => {
     h.clock.advance(1)
     await hook('PostToolUse', { ...bash('a'), ...SUB, tool_response: '' })
     expect(row().last_seen_at).toBe(start + 10_000)
+  })
+})
+
+describe('다른 창', () => {
+  const OTHER = 'w-i2'
+  const state = () => JSON.stringify([
+    row(), channel.sessionKey('w'), channel.detail('w'), h.run(),
+    h.db.prepare('SELECT kind, state FROM messages ORDER BY rowid').all(), h.db.prepare('SELECT state FROM approvals').all(),
+  ])
+  /** 첫 창이 일하고 승인을 기다리는 동안 두 번째 창이 거절됐다. */
+  async function refused(): Promise<Bridge> {
+    const bridge = await working()
+    bridge.send({ type: 'permission_request', id: 'c1', requestId: 'r1', toolName: 'Bash', description: '', inputPreview: '{ "command": "ls" }' })
+    await until('저장', () => bridge.results('c1').length === 1)
+    const second = new Bridge(port, tokenOf(h))
+    await second.opened()
+    second.hello('i2', 's2')
+    expect(await second.closed()).toBe(4409)
+    h.clock.advance(20_000)
+    return bridge
+  }
+
+  test.each([[OTHER], ['']])('거절된 창(%s)의 무엇도 첫 세션의 상태를 바꾸지 않는다', async (windowId) => {
+    const bridge = await refused()
+    const before = state()
+    for (const [event, input] of [
+      ['SessionStart', { session_id: 's2', source: 'startup' }], ['SessionEnd', { session_id: 's2' }],
+      ['SessionStart', { session_id: 's3', source: 'clear' }], ['SessionStart', { session_id: 's1', source: 'resume' }],
+      ['PreToolUse', { ...bash('a'), session_id: 's3' }], ['PermissionRequest', { ...bash(), session_id: 's3', ...SUB }],
+      ['PostToolUse', { ...bash('a'), session_id: 's3', tool_response: '' }],
+      // 첫 창과 같은 세션을 /resume으로 열었다.
+      ['PreToolUse', bash('b')], ['PostToolUse', { ...bash('b'), tool_response: '' }], ['PostToolUseFailure', { ...bash('c'), error: 'e' }],
+      ['SubagentStart', SUB], ['SubagentStop', SUB],
+      ['Stop', { background_tasks: [] }], ['Stop', { session_id: 's3', background_tasks: [] }],
+      ['StopFailure', { error: 'rate_limit' }], ['SessionEnd', {}],
+    ] as const) {
+      expect([event, await hook(event, input, windowId)]).toMatchObject([event, empty])
+      expect([event, state()]).toEqual([event, before])
+    }
+    expect(bridge.kinds()).toEqual(['probe', 'instruction'])
+    expect(calls().map((c) => [c.run_id, c.step_id, c.status])).toEqual([[null, null, 'done'], [null, null, 'done'], [null, null, 'failed']])
+    expect(agents()).toMatchObject([{ run_id: null, status: 'done' }])
+  })
+
+  test('Hub를 다시 켠 뒤 두 창이 번갈아 도구를 써도 이어서 진행을 보내지 않는다', async () => {
+    await working()
+    await app.close()
+    await engine.stop()
+    h.restart()
+    await boot()
+    // 첫 창이 다시 연결하기 전에도 저장한 창으로 가린다.
+    await hook('PreToolUse', { ...bash('x'), session_id: 's2' }, OTHER)
+    const again = new Bridge(port, tokenOf(h))
+    await again.opened()
+    again.hello()
+    await until('다시 연결', () => channel.detail('w') === 'connected')
+    for (let i = 0; i < 3; i++) {
+      await hook('PreToolUse', { ...bash(`a${i}`), session_id: 's2' }, OTHER)
+      await hook('PreToolUse', bash(`b${i}`))
+    }
+    await engine.tick()
+    await again.call('없는 도구', {})
+    expect([again.kinds(), channel.sessionKey('w'), h.run()]).toEqual([[], 'i1:s1', 'running'])
+  })
+
+  test('새 창의 SessionStart는 hello보다 먼저 와도 앞 창의 세션을 바꾸지 않는다', async () => {
+    const first = await ready()
+    first.ws.close()
+    await until('끊김', () => channel.detail('w') === 'offline')
+    await hook('SessionStart', { session_id: 's9', source: 'startup' }, OTHER)
+    expect(row()).toMatchObject({ session_id: 's1', window_id: 'w-i1' })
+    await ready('i2', 's9')
+    expect([row().window_id, channel.sessionKey('w')]).toEqual([OTHER, 'i2:s9'])
+  })
+
+  test('거절된 동안 /clear를 한 창은 받아들여진 뒤 다음 hook에서 진짜 세션이 된다', async () => {
+    const first = await refused()
+    await hook('SessionStart', { session_id: 's3', source: 'clear' }, OTHER)
+    first.ws.close()
+    await until('끊김', () => channel.detail('w') === 'offline')
+    await ready('i2', 's2')
+    expect(channel.sessionKey('w')).toBe('i2:s2')
+    await hook('PreToolUse', { ...bash('z'), session_id: 's3' }, OTHER)
+    expect([channel.sessionKey('w'), channel.detail('w')]).toEqual(['i2:s3', 'connected'])
+  })
+
+  test('세션 안에서 띄운 Claude는 창이 같아도 세션을 바꾸지 않는다', async () => {
+    await refused()
+    const before = state()
+    const nested = { session_id: '안쪽' }
+    await hook('SessionStart', { ...nested, source: 'startup' })
+    await hook('PreToolUse', { ...bash('n'), ...nested })
+    await hook('PermissionRequest', { ...bash(), ...nested, ...SUB })
+    await hook('PostToolUse', { ...bash('n'), ...nested, tool_response: '' })
+    await hook('Stop', { ...nested, background_tasks: [] })
+    await hook('SessionEnd', nested)
+    expect(state()).toBe(before)
+    expect(calls()).toMatchObject([{ run_id: null, step_id: null }])
   })
 })
 
@@ -262,6 +351,38 @@ describe('기록', () => {
   })
 })
 
+describe('늦게 온 이벤트', () => {
+  const runIds = (type: string) => h.db.prepare('SELECT run_id FROM events WHERE type = ? ORDER BY seq').pluck().all(type)
+
+  test('끝난 실행의 도구와 서브에이전트의 결과는 새 실행이 아니라 그 실행에 적는다', async () => {
+    const bridge = await working()
+    const first = h.stepRow('draft')
+    await hook('PreToolUse', bash('a'))
+    await hook('SubagentStart', SUB)
+    expect(await bridge.call('complete_step', { run_id: first.run_id, step_id: first.id, outputs: [], summary: '끝' })).toMatchObject({ ok: true })
+    await until('실행의 끝', () => h.run() === 'succeeded')
+    h.follow(engine.startRun('w', { requestId: '다음' }))
+    await engine.tick()
+    const second = await until('다음 지시', () => bridge.messages.filter((m) => m.meta.kind === 'instruction')[1])
+    await bridge.ack(second)
+    expect(h.stepRow('draft').run_id).not.toBe(first.run_id)
+    await hook('PostToolUse', { ...bash('a'), tool_response: '' })
+    await hook('SubagentStop', SUB)
+    expect([runIds('tools.ended'), runIds('subagents.ended')]).toEqual([[first.run_id], [first.run_id]])
+  })
+
+  test('단계를 끝낸 complete_step의 결과도 그 실행에 적는다', async () => {
+    const bridge = await working()
+    const { id, run_id: runId } = h.stepRow('draft')
+    const tool = { ...bash('done'), tool_name: 'mcp__plugin_hub-bridge_bridge__complete_step' }
+    await hook('PreToolUse', tool)
+    await bridge.call('complete_step', { run_id: runId, step_id: id, outputs: [], summary: '끝' })
+    await until('실행의 끝', () => h.run() === 'succeeded')
+    await hook('PostToolUse', { ...tool, tool_response: '' })
+    expect(runIds('tools.ended')).toEqual([runId])
+  })
+})
+
 describe('받지 않는 것', () => {
   test('모르는 이벤트와 틀린 모양은 2xx가 아니고, 기록에 내용을 남기지 않는다', async () => {
     expect((await hook('Notification')).status).toBe(404)
@@ -269,7 +390,7 @@ describe('받지 않는 것', () => {
     expect((await hook('PreToolUse', { tool_input: { command: '비밀' } })).status).toBe(400)
     expect((await hook('SubagentStart')).status).toBe(400)
     expect((await hook('PostToolUse', { ...bash(), session_id: 1 })).status).toBe(400)
-    expect((await postHook(h, port, 'PreToolUse', bash(), tokenOf(h))).status).toBe(401)
+    expect((await postHook(h, port, 'PreToolUse', bash(), { token: tokenOf(h) })).status).toBe(401)
     expect(calls()).toEqual([])
     expect(errors.join()).toContain('PreToolUse')
     expect(errors.join()).not.toMatch(/비밀|Notification/)
@@ -291,8 +412,8 @@ describe('받지 않는 것', () => {
   })
 })
 
-test('세션이 없는 업무의 hook도 받는다', async () => {
+test('세션이 연결된 적 없는 업무의 hook도 기록한다', async () => {
   expect(await hook('PreToolUse', bash())).toMatchObject(empty)
   await until('기록', () => calls().length === 1)
-  expect(row()).toMatchObject({ session_id: 's1', status: 'offline' })
+  expect(row()).toBeUndefined()
 })

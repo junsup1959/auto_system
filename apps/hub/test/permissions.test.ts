@@ -202,6 +202,30 @@ describe('출처', () => {
   })
 })
 
+test('다른 세션의 hook은 이름을 붙이지도 닫지도 않는다', async () => {
+  const bridge = await ready()
+  await ask(bridge)
+  // 같은 창의 앞 세션에서 돌던 서브에이전트
+  const old = { ...bash(), ...SUB, session_id: '앞 세션' }
+  await hook('PermissionRequest', old)
+  await hook('PostToolUse', { ...old, tool_use_id: 'a', tool_response: '' })
+  expect(last()).toMatchObject({ state: 'pending', payload: { source: 'unknown' } })
+  s.permissions.callEnded('w', { sessionId: '앞 세션', toolName: 'Bash', input: { command: 'echo hi' }, agentId: undefined, startedAt: undefined })
+  expect(last().state).toBe('pending')
+  await hook('PermissionRequest', bash())
+  expect(last().payload.source).toBe('main')
+  // /clear 앞의 hook은 새 세션의 요청에 붙지 않는다.
+  await hook('PermissionRequest', { ...bash(), tool_name: 'Write' })
+  await hook('SessionStart', { session_id: 's2', source: 'clear' })
+  await ask(bridge, { toolName: 'Write' })
+  expect(last().payload.source).toBe('unknown')
+})
+
+test('아주 깊은 미리보기도 저장한다', async () => {
+  await ask(await ready(), { inputPreview: `${'['.repeat(100_000)}${']'.repeat(100_000)}` })
+  expect(last().payload).toMatchObject({ truncated: true, input: expect.stringContaining('너무 깊어') })
+})
+
 describe('판정', () => {
   test.each([['allow', 'approved'], ['deny', 'rejected']])('%s는 저장한 뒤 한 번만 보낸다', async (behavior, state) => {
     const bridge = await ready()

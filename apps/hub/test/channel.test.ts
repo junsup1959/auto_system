@@ -263,9 +263,6 @@ describe('연결의 수명', () => {
     expect(channel.openCount()).toBe(2)
     second.hello('i2', 's2')
     expect(await second.closed()).toBe(SESSION_CLOSE.taken)
-    // 거절된 세션의 hook이 알린 것도 먼저 연 세션과 관계없다.
-    channel.sessionStarted('w', 's2', 'startup')
-    channel.sessionEnded('w', 's2')
     expect([eventCount(), row()]).toEqual(before)
     expect([channel.openCount(), channel.detail('w'), channel.sessionKey('w'), first.code]).toEqual([1, 'connected', 'i1:s1', undefined])
     await channel.send('w', { messageId: 'x', kind: 'note', body: 'b' })
@@ -558,7 +555,7 @@ describe('도구 호출', () => {
     await bridge.call('ack', { message_id: '없음' })
     expect(row().last_seen_at).toBe(first + 10_000)
     h.clock.advance(10_000)
-    channel.sessionStarted('w', 's1', 'compact')
+    channel.sessionStarted('w', 's1')
     expect(row().last_seen_at).toBe(first + 20_000)
   })
 })
@@ -570,7 +567,7 @@ describe('세션의 시작과 끝', () => {
     await bridge.ack(await bridge.message('instruction'))
     channel.sessionEnded('w', 's1')
     expect([channel.detail('w'), h.run()]).toEqual(['offline', 'waiting_session'])
-    channel.sessionStarted('w', 's2', 'clear')
+    channel.sessionStarted('w', 's2')
     expect([channel.detail('w'), channel.sessionKey('w'), row().session_id]).toEqual(['connected', 'i1:s2', 's2'])
     channel.sessionEnded('w', 's1')
     expect(channel.detail('w')).toBe('connected')
@@ -590,17 +587,17 @@ describe('세션의 시작과 끝', () => {
     const bridge = await ready()
     await startRun()
     const instruction = await bridge.message('instruction')
-    channel.sessionStarted('w', 's2', 'clear')
+    channel.sessionStarted('w', 's2')
     expect(await bridge.ack(instruction)).toMatchObject({ ok: true })
     await bridge.message('continue')
   })
 
-  test.each(['clear', 'resume'])('ack하기 전에 세션이 바뀌면(%s) 새 세션에 같은 확인 메시지를 다시 보내고 기한을 다시 센다', async (source) => {
+  test('ack하기 전에 세션이 바뀌면 새 세션에 같은 확인 메시지를 다시 보내고 기한을 다시 센다', async () => {
     const bridge = await joined()
     const probe = await bridge.message('probe')
     h.clock.advance(ACK_SEC * 1000 - 1)
     channel.sessionEnded('w', 's1')
-    channel.sessionStarted('w', 's2', source)
+    channel.sessionStarted('w', 's2')
     expect(channel.detail('w')).toBe('checking')
     await until('두 번째 확인 메시지', () => bridge.kinds().length === 2, 5000)
     expect(bridge.messages[1]).toEqual(probe)
@@ -611,7 +608,7 @@ describe('세션의 시작과 끝', () => {
     await bridge.ack(bridge.messages[1]!)
     expect([channel.detail('w'), channel.sessionKey('w')]).toEqual(['connected', 'i1:s2'])
     // 확인을 마친 뒤의 /clear에는 보내지 않는다.
-    channel.sessionStarted('w', 's3', source)
+    channel.sessionStarted('w', 's3')
     await settled(bridge)
     expect(bridge.kinds()).toEqual(['probe', 'probe'])
   })
@@ -621,7 +618,7 @@ describe('세션의 시작과 끝', () => {
     await bridge.message('probe')
     h.clock.advance(ACK_SEC * 1000)
     await settled(bridge)
-    channel.sessionStarted('w', 's2', 'clear')
+    channel.sessionStarted('w', 's2')
     await until('두 번째 확인 메시지', () => bridge.kinds().length === 2, 5000)
     expect([channel.detail('w'), h.events('sessions.channel_missing').length]).toEqual(['no_channel', 1])
     await bridge.ack(bridge.messages[1]!)
@@ -638,7 +635,7 @@ describe('세션의 시작과 끝', () => {
 
   test.each<[string, (bridge: Bridge) => Promise<Bridge>]>([
     ['SessionStart', async (bridge) => {
-      channel.sessionStarted('w', 's2', 'clear')
+      channel.sessionStarted('w', 's2')
       return bridge
     }],
     ['새 bridge', async (bridge) => {
@@ -690,25 +687,23 @@ describe('세션의 시작과 끝', () => {
     await until('다시 연결', () => channel.detail('w') === 'connected', 5000)
   })
 
-  test('새로 연 세션의 시작은 hello보다 먼저 와도 앞 bridge의 세션을 바꾸지 않고, hello가 바꾼다', async () => {
-    await leave(await ready())
-    channel.sessionStarted('w', 's9', 'startup')
-    expect(row()).toMatchObject({ session_id: 's1', instance_id: 'i1' })
-    // 그 창이 붙지 못하고 앞의 bridge가 돌아왔다.
-    await leave(await joined())
-    expect(row().session_id).toBe('s1')
-    channel.sessionStarted('w', 's9', 'startup')
-    await ready('i2', 's9')
-    expect([row().session_id, channel.sessionKey('w')]).toEqual(['s9', 'i2:s9'])
+  test('같은 창에서 bridge만 다시 뜨면 /clear로 바뀐 세션을 이어받는다', async () => {
+    const first = await ready()
+    channel.sessionStarted('w', 's2')
+    await leave(first)
+    const again = await connect()
+    // bridge는 창을 열 때의 id만 안다.
+    again.hello('i2', 's1', 1, 'w-i1')
+    await again.message('probe')
+    expect([channel.sessionKey('w'), row()]).toEqual(['i2:s2', expect.objectContaining({ session_id: 's2', window_id: 'w-i1' })])
   })
 
-  test('연결보다 먼저 온 시작도 저장하고, 모르는 업무의 것은 버린다', async () => {
-    channel.sessionStarted('w', 's7', 'startup')
-    expect(row()).toMatchObject({ session_id: 's7', instance_id: null, status: 'offline' })
-    await ready('i1', 's7')
-    expect(() => channel.sessionStarted('없음', 's', 'startup')).not.toThrow()
-    channel.sessionEnded('없음', 's')
-    expect(channel.detail('없음')).toBe('offline')
+  test('같은 창에서 띄운 다른 Claude의 bridge도 4409로 거절한다', async () => {
+    await ready()
+    const nested = await connect()
+    nested.hello('i2', 's1', 1, 'w-i1')
+    expect(await nested.closed()).toBe(SESSION_CLOSE.taken)
+    expect(row()).toMatchObject({ instance_id: 'i1', status: 'connected' })
   })
 })
 
@@ -754,7 +749,7 @@ describe('Hub를 켠 직후의 자리', () => {
   test('/clear 뒤에 이어진 세션은 끝난 것이 아니다', async () => {
     await ready()
     channel.sessionEnded('w', 's1')
-    channel.sessionStarted('w', 's2', 'clear')
+    channel.sessionStarted('w', 's2')
     await reboot()
     channel.listening()
     const other = await connect()

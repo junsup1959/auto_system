@@ -51,6 +51,7 @@ export interface LinkOptions {
   url: string
   tokenFile: string
   sessionId: string
+  windowId: string
   log: Log
   onMessage(content: string, meta: Meta): void
   onVerdict(requestId: string, behavior: 'allow' | 'deny'): void
@@ -203,9 +204,9 @@ export class HubLink {
       if (this.closed) return socket.terminate()
       opened = true
       this.socket = socket
-      const { sessionId } = this.opts
+      const { sessionId, windowId } = this.opts
       socket.send(JSON.stringify({
-        type: 'hello', protocol: SESSION_PROTOCOL, instanceId: this.instanceId, sessionId, pid: process.pid, negotiated: this.revision!,
+        type: 'hello', protocol: SESSION_PROTOCOL, instanceId: this.instanceId, sessionId, windowId, pid: process.pid, negotiated: this.revision!,
       } satisfies BridgeMessage))
       for (const id of this.held.keys()) this.post(socket, id)
       // Hub는 hello를 거절하면 바로 닫고, 받아들였다고 따로 알리지는 않는다.

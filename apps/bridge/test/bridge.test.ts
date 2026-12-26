@@ -41,7 +41,7 @@ afterEach(async () => {
 })
 
 const env = (more: Record<string, string> = {}) => ({
-  HUB_URL: hub.url, HUB_SESSION_ID: 's1', WORK_ID: 'w', WORK_TOKEN_FILE: tokenFile, ...more,
+  HUB_URL: hub.url, HUB_SESSION_ID: 's1', HUB_WINDOW_ID: 'v1', WORK_ID: 'w', WORK_TOKEN_FILE: tokenFile, ...more,
 })
 async function open(more?: Record<string, string>): Promise<FakeClaude> {
   const session = await startFakeClaude(env(more), workspace)
@@ -62,7 +62,7 @@ test('도구 5개와 채널을 알리고 Hub에 인사한다', async () => {
     ['fail_step', ['run_id', 'step_id', 'reason']],
   ])
   expect(tools.every((t) => t.description && !('$schema' in t.inputSchema))).toBe(true)
-  expect(await hub.joined()).toMatchObject({ sessionId: 's1', pid: session.pid, negotiated: '2025-11-25' })
+  expect(await hub.joined()).toMatchObject({ sessionId: 's1', windowId: 'v1', pid: session.pid, negotiated: '2025-11-25' })
 })
 
 test('채널 메시지와 승인 요청이 오간다. 없는 id는 빈 값으로 보내지 않는다', async () => {

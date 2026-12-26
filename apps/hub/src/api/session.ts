@@ -1,4 +1,5 @@
 // 업무 세션이 부르는 경로. 연결 요청(/session)은 WebSocket으로 바꿔 ChannelTransport에, hook(/hooks)은 SessionHooks에 넘긴다. 토큰은 표에서 확인했다.
+import { WINDOW_HEADER } from '@hub/protocol'
 import type { FastifyInstance } from 'fastify'
 import { type ServerOptions, WebSocketServer } from 'ws'
 import type { Ctx } from '../db/lease.ts'
@@ -45,7 +46,8 @@ export function hookRoutes(app: FastifyInstance, { hooks, tokens }: ServerDeps):
       const work = request.work!
       // 본문을 받는 사이에 업무를 버렸을 수 있다.
       if (workOf(request.raw, 'hook', tokens) !== work) return reply.code(401).send({ error: '업무 토큰이 필요합니다' })
-      return reply.code(200).send(hooks.handle(work, request.params.event, request.body))
+      const windowId = request.headers[WINDOW_HEADER]
+      return reply.code(200).send(hooks.handle(work, request.params.event, request.body, typeof windowId === 'string' ? windowId : undefined))
     })
   })
 }

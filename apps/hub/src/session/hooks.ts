@@ -10,8 +10,11 @@ import type { Records } from './records.ts'
 
 /** 이 종류가 돌고 있으면 메인이 멈춰도 턴이 끝난 것이 아니다. 끝나면 메인이 이어서 일한다. */
 const BACKGROUND: readonly (string | undefined)[] = ['subagent', 'shell']
+/** 공식 문서에는 running만 있다. 모르는 상태는 돌고 있는 것으로 본다. 끝난 것으로 잘못 보면 일하는 세션에 보고를 재촉한다. */
+const OVER = /^(completed|succeeded|done|failed|error|killed|stopped|cancell?ed|timed_?out)$/i
 
-type Handler = (workId: string, input: HookInput) => object | void
+/** windowId는 hook이 알린 창이다. 없을 수 있다. */
+type Handler = (workId: string, input: HookInput, windowId: string | undefined) => object | void
 
 export interface HooksOptions {
   ctx: Ctx
@@ -26,37 +29,38 @@ export interface HooksOptions {
 
 export class SessionHooks {
   private readonly opts: HooksOptions
-  /** 업무마다 지금 세션이 아닌 것으로 아는 session_id. 끝난 세션이거나, 업무를 맡지 못한 다른 창이다. */
-  private readonly others = new Map<string, Set<string>>()
+  /** 업무를 맡은 창 안에서 따로 띄운 Claude의 session_id. 환경 변수를 물려받아 창의 id가 같다. */
+  private readonly nested = new Map<string, Set<string>>()
   private readonly handlers: Map<string, Handler>
 
   constructor(opts: HooksOptions) {
     this.opts = opts
     this.handlers = new Map<string, Handler>([
-      ['SessionStart', (workId, input) => this.sessionStart(workId, input)],
-      ['SessionEnd', (workId, input) => this.sessionEnd(workId, input)],
-      ['PreToolUse', (workId, input) => this.preToolUse(workId, input)],
-      ['PostToolUse', (workId, input) => this.toolEnded(workId, input, 'done')],
-      ['PostToolUseFailure', (workId, input) => this.toolEnded(workId, input, 'failed')],
-      ['PermissionRequest', (workId, input) => {
+      ['SessionStart', (...args) => this.sessionStart(...args)],
+      ['SessionEnd', (...args) => this.sessionEnd(...args)],
+      ['PreToolUse', (...args) => this.preToolUse(...args)],
+      ['PostToolUse', (...args) => this.toolEnded('done', ...args)],
+      ['PostToolUseFailure', (...args) => this.toolEnded('failed', ...args)],
+      ['PermissionRequest', (workId, input, windowId) => {
         required(input, 'tool_name')
-        opts.permissions.noticed(workId, input)
+        if (this.isCurrent(workId, input, windowId)) opts.permissions.noticed(workId, input)
       }],
-      ['SubagentStart', (workId, input) => {
+      ['SubagentStart', (workId, input, windowId) => {
         required(input, 'agent_id')
-        opts.records.agentStarted(workId, input)
+        opts.records.agentStarted(workId, input, this.isCurrent(workId, input, windowId))
       }],
-      ['SubagentStop', (workId, input) => {
+      ['SubagentStop', (workId, input, windowId) => {
         required(input, 'agent_id')
-        if (opts.records.agentStopped(workId, input.agent_id!)) opts.permissions.agentEnded(workId, input.agent_id!)
+        const known = opts.records.agentStopped(workId, input.agent_id!)
+        if (this.isCurrent(workId, input, windowId) && known) opts.permissions.agentEnded(workId, input.agent_id!)
       }],
-      ['Stop', (workId, input) => this.stop(workId, input)],
-      ['StopFailure', (workId, input) => this.stopFailure(workId, input)],
+      ['Stop', (...args) => this.stop(...args)],
+      ['StopFailure', (...args) => this.stopFailure(...args)],
     ])
   }
 
   /** 돌려준 것이 hook의 답이다. 없으면 빈 답이다. 던지면 2xx가 아닌 답이 되어 Claude는 하던 대로 한다. */
-  handle(workId: string, event: string, body: unknown): object | undefined {
+  handle(workId: string, event: string, body: unknown, windowId?: string): object | undefined {
     const handler = this.handlers.get(event)
     if (!handler) {
       // 이름은 요청에 적힌 글이라 남기지 않는다.
@@ -66,33 +70,32 @@ export class SessionHooks {
     try {
       const parsed = hookInputSchema.safeParse(body)
       if (!parsed.success) throw new BadRequest(parsed.error.issues.map(({ path, message }) => ({ path: path.join('.'), message })))
-      return handler(workId, parsed.data) ?? undefined
+      return handler(workId, parsed.data, windowId) ?? undefined
     } catch (error) {
       if (error instanceof BadRequest) this.opts.log(`hook의 입력을 읽을 수 없습니다: ${event} (${error.problems.map((p) => p.path).join(', ')})`)
       throw error
-    } finally {
-      this.quietly(() => this.opts.channel.seen(workId))
     }
   }
 
-  private preToolUse(workId: string, input: HookInput): object | undefined {
-    // 막을지를 먼저 정한다. 아래에서 무엇이 실패해도 막을 것은 막는다.
+  private preToolUse(workId: string, input: HookInput, windowId: string | undefined): object | undefined {
+    // 막을지를 먼저 정한다. 어느 창의 것이든, 아래에서 무엇이 실패해도 막을 것은 막는다.
     const reason = reachesBridge(input.tool_name) ? undefined : this.opts.engine.toolsBlocked(workId)
     if (reason === undefined) required(input, 'tool_name')
-    this.quietly(() => this.isCurrent(workId, input))
-    this.quietly(() => this.opts.records.started(workId, input, reason !== undefined))
+    this.quietly(() => this.opts.records.started(workId, input, { denied: reason !== undefined, current: this.isTurn(workId, input, windowId) }))
     if (reason === undefined) return undefined
     return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }
   }
 
-  private toolEnded(workId: string, input: HookInput, status: 'done' | 'failed'): void {
+  private toolEnded(status: 'done' | 'failed', workId: string, input: HookInput, windowId: string | undefined): void {
     required(input, 'tool_name')
-    this.opts.permissions.callEnded(workId, this.opts.records.ended(workId, input, status))
+    const current = this.isCurrent(workId, input, windowId)
+    const call = this.opts.records.ended(workId, input, { status, current })
+    if (current) this.opts.permissions.callEnded(workId, call)
   }
 
-  private stop(workId: string, input: HookInput): object | undefined {
-    if (input.agent_id !== undefined || !this.isCurrent(workId, input)) return undefined
-    if (input.background_tasks?.some(({ type }) => BACKGROUND.includes(type))) return undefined
+  private stop(workId: string, input: HookInput, windowId: string | undefined): object | undefined {
+    if (input.agent_id !== undefined || !this.isTurn(workId, input, windowId)) return undefined
+    if (input.background_tasks?.some(({ type, status }) => BACKGROUND.includes(type) && !OVER.test(String(status)))) return undefined
     this.quietly(() => this.opts.records.unfinished(workId))
     this.quietly(() => this.opts.permissions.turnEnded(workId))
     // 물었다고 저장한 뒤에 실패하면 묻지 못한 채로 다음 턴이 확인으로 넘어가므로 마지막에 한다.
@@ -101,42 +104,53 @@ export class SessionHooks {
     return ask === undefined ? undefined : { decision: 'block', reason: ask }
   }
 
-  private stopFailure(workId: string, input: HookInput): void {
-    if (input.agent_id !== undefined || !this.isCurrent(workId, input)) return
+  private stopFailure(workId: string, input: HookInput, windowId: string | undefined): void {
+    if (input.agent_id !== undefined || !this.isTurn(workId, input, windowId)) return
     this.quietly(() => this.opts.permissions.turnEnded(workId, { failed: true }))
     this.opts.engine.turnFailed(workId, input.error ?? 'unknown')
     this.opts.kick()
   }
 
-  private sessionStart(workId: string, { session_id: sessionId, source }: HookInput): void {
-    this.opts.channel.sessionStarted(workId, sessionId, source ?? 'startup')
-    if (this.stored(workId) === sessionId) this.others.get(workId)?.delete(sessionId)
-    else this.other(workId, sessionId)
+  private sessionStart(workId: string, { session_id: sessionId, source = 'startup' }: HookInput, windowId: string | undefined): void {
+    const stored = this.stored(workId, windowId)
+    if (!stored) return
+    // 창의 세션은 /clear나 /resume으로만 바뀐다. 처음 시작이 또 오면 그 안에서 띄운 다른 Claude다.
+    if (source === 'startup' && stored.sessionId !== sessionId) {
+      this.nested.set(workId, (this.nested.get(workId) ?? new Set()).add(sessionId))
+      return
+    }
+    this.opts.channel.sessionStarted(workId, sessionId)
   }
 
-  private sessionEnd(workId: string, { session_id: sessionId }: HookInput): void {
-    const current = this.stored(workId) === sessionId
-    this.opts.channel.sessionEnded(workId, sessionId)
-    this.other(workId, sessionId)
-    this.opts.permissions.sessionEnded(workId, sessionId)
-    if (current) this.opts.records.unfinished(workId)
+  private sessionEnd(workId: string, input: HookInput, windowId: string | undefined): void {
+    if (!this.isCurrent(workId, input, windowId)) return
+    this.opts.channel.sessionEnded(workId, input.session_id)
+    this.opts.permissions.sessionEnded(workId, input.session_id)
+    this.opts.records.unfinished(workId)
   }
 
-  /** 지금 세션의 것인가. 모르는 세션의 메인이 보냈으면 Hub가 꺼진 사이 SessionStart를 놓친 것이므로 세션이 바뀐 것으로 본다. */
-  private isCurrent(workId: string, { session_id: sessionId, agent_id: agentId }: HookInput): boolean {
-    if (this.stored(workId) === sessionId) return true
-    if (agentId !== undefined || this.others.get(workId)?.has(sessionId)) return false
-    this.opts.channel.sessionStarted(workId, sessionId, 'resume')
+  /** 이 업무를 맡은 창의 지금 세션이 보냈는가. 아니면 기록만 한다. */
+  private isCurrent(workId: string, { session_id: sessionId }: HookInput, windowId: string | undefined): boolean {
+    if (this.stored(workId, windowId)?.sessionId !== sessionId) return false
+    this.quietly(() => this.opts.channel.seen(workId))
     return true
   }
 
-  private stored(workId: string): string | null | undefined {
-    return this.opts.ctx.db.prepare('SELECT session_id FROM sessions WHERE work_id = ?').pluck().get(workId) as string | null | undefined
+  /** 같은 창의 메인이 턴 안에서 보냈는데 세션이 다르면, Hub가 SessionStart를 놓쳤거나 창이 거절된 동안 바뀐 것이다. */
+  private isTurn(workId: string, input: HookInput, windowId: string | undefined): boolean {
+    if (this.isCurrent(workId, input, windowId)) return true
+    const { session_id: sessionId, agent_id: agentId } = input
+    if (agentId !== undefined || !this.stored(workId, windowId) || this.nested.get(workId)?.has(sessionId)) return false
+    this.opts.channel.sessionStarted(workId, sessionId)
+    return true
   }
 
-  private other(workId: string, sessionId: string): void {
-    const known = this.others.get(workId) ?? new Set()
-    this.others.set(workId, known.add(sessionId))
+  /** hello가 저장한 창과 같을 때만 있다. 끊긴 동안에도 마지막 창으로 가린다. */
+  private stored(workId: string, windowId: string | undefined): { sessionId: string | null } | undefined {
+    if (!windowId) return undefined
+    return this.opts.ctx.db.prepare('SELECT session_id AS sessionId FROM sessions WHERE work_id = ? AND window_id = ?').get(workId, windowId) as
+      | { sessionId: string | null }
+      | undefined
   }
 
   /** 하나가 실패해도 나머지는 한다. 저장하지 못한 것은 기록에 남는다. */

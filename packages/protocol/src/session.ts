@@ -3,6 +3,8 @@
 import { z } from 'zod'
 
 export const SESSION_PROTOCOL = 1
+/** hook이 어느 창(HUB_WINDOW_ID)에서 왔는지 알리는 헤더 */
+export const WINDOW_HEADER = 'x-hub-window'
 
 /** Hub가 /session 연결을 닫을 때의 코드. 1001은 Hub가 꺼지는 중, 1009는 1MB를 넘은 메시지, 1011은 내부 오류다. */
 export const SESSION_CLOSE = {
@@ -29,7 +31,10 @@ export const bridgeMessageSchema = z.discriminatedUnion('type', [
     protocol: z.int(),
     /** bridge 프로세스마다 다르다. */
     instanceId: id,
+    /** 창을 열 때의 id. /clear와 /resume 뒤에는 옛것이다. */
     sessionId: id,
+    /** 창을 열 때마다 새로 만든 id(HUB_WINDOW_ID). 그 안에서 다시 뜬 bridge도 같다. */
+    windowId: id,
     pid: z.int(),
     /** Claude와 협상한 MCP 개정판 */
     negotiated: z.string(),
