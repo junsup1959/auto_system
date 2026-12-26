@@ -135,6 +135,7 @@ node apps/hub/src/main.ts "C:/hub-test"     # 저장소 루트에서
 | `/internal/ready`가 `runner`를 문제로 알림 | Runner를 띄운다. 떠 있으면 폴더를 `<운영 폴더>/data`로 적었는지 본다. Hub를 다시 띄울 필요는 없다 |
 | `다른 Hub가 이 운영 폴더를 쓰고 있어 끝날 때까지 기다립니다`가 계속됨 | 먼저 띄운 Hub를 그대로 쓰거나 끈다. 사용자 만들기 명령이 열려 있어도 기다린다 |
 | `Hub를 끝냅니다. ...lease를 잃었습니다` | 절전이나 멈춤 사이에 다른 Hub가 이어받았다. 남은 Hub를 쓴다. 없으면 다시 띄운다 |
+| 이벤트 `works.git_failed`에 `index.lock`과 `File exists`가 나옴 | 커밋하던 git이 강제로 꺼져 남은 잠금이다. Hub가 30초를 기다렸다 지우고 다시 하므로 그대로 두면 된다. 계속 나오면 `<운영 폴더>/works`를 쓰는 다른 git 프로그램을 끄고, Hub를 끈 뒤 `works/.git/index.lock`을 지우고 다시 띄운다. 업무 저장은 그동안에도 된다 |
 | `Hub를 10초 안에 닫지 못해 그대로 끝냅니다` | 다시 띄우면 이어서 한다 |
 | `터미널(Windows Terminal, PowerShell)에서 직접 실행하세요` | 파이프나 리디렉션 없이 Windows Terminal이나 PowerShell에서 실행한다 |
 | `DB가 없습니다`(`--reset`) | 운영 폴더 경로를 확인한다 |

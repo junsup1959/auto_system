@@ -497,8 +497,8 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `definitionIdProblem(yaml, workId)`, `assertNotPurged(workId)`, `assertPurgeable(workId)` | API가 쓰는 검사. 첫째는 문제 목록 |
 | `purge(workId)` | promise. `{ remaining: { path, reason }[] }`. 비어 있으면 모두 지웠다. 휴지통에 없거나 스크립트가 아직 돌 수 있으면 `Refused`이고 아무것도 지우지 않는다. 지우는 사이에 lease를 잃으면 `LeaseLostError` |
 | `purgeExpired()` | promise. 휴지통에서 30일이 지난 업무와 파일이 남은 업무를 지운다. 거절된 업무는 건너뛴다. 다른 오류는 모두 본 뒤 던진다(여러 건이면 `AggregateError`) |
-| `reconcile()` | promise. 업무 폴더를 현재 버전과 맞추고 커밋한다. Hub가 뜰 때 한 번 부른다. 커밋에 실패하면 업무 없는 `works.git_failed`를 남긴다. 거부되지 않는다 |
-| `stop()` | promise. 하던 영구 삭제와 커밋이 끝나면 풀린다. 도는 `purgeExpired`는 다음 업무로 넘어가지 않는다. 거부되지 않는다 |
+| `reconcile()` | promise. 업무 폴더를 현재 버전과 맞추고 커밋한다. Hub가 뜰 때 한 번 부른다. 죽은 git이 남긴 잠금은 30초가 지났으면 지우고 다시 한다. 그래도 커밋에 실패하면 업무 없는 `works.git_failed`를 남긴다. 거부되지 않는다 |
+| `stop()` | promise. 하던 영구 삭제와 커밋이 끝나면 풀린다. git의 잠금이 오래되기를 기다리던 커밋은 바로 그만두고 `works.git_failed`를 남긴다. 도는 `purgeExpired`는 다음 업무로 넘어가지 않는다. 거부되지 않는다 |
 | `settled()` | promise. 뒤에서 하던 `works/` 복사와 커밋이, 기다리는 동안 더해진 것까지 끝나면 풀린다. 거부되지 않는다 |
 | `versionDir(workId, version)` | 버전 폴더의 절대 경로 |
 | `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)`, `pathOf(sha256)` |

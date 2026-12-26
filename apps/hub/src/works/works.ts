@@ -191,7 +191,7 @@ export class Works {
   private tail: Promise<void> = Promise.resolve()
   /** 아직 커밋을 시작하지 않은 저장 */
   private unsaved: { workId?: string; message: string }[] = []
-  private stopped = false
+  private readonly stopping = new AbortController()
   private readonly purging = new Map<string, Promise<{ remaining: Remaining[] }>>()
 
   constructor(
@@ -464,9 +464,9 @@ export class Works {
     return this.settled()
   }
 
-  /** 하던 영구 삭제와 커밋이 끝날 때까지 기다린다. purgeExpired는 다음 업무로 넘어가지 않는다. 거부되지 않는다. */
+  /** 하던 영구 삭제와 커밋이 끝날 때까지 기다린다. git의 잠금이 오래되기를 기다리던 커밋은 그만둔다. purgeExpired는 다음 업무로 넘어가지 않는다. 거부되지 않는다. */
   async stop(): Promise<void> {
-    this.stopped = true
+    this.stopping.abort()
     await Promise.allSettled(this.purging.values())
     await this.settled()
   }
@@ -488,7 +488,7 @@ export class Works {
     const ids = db.prepare(`SELECT id FROM works WHERE ${due} ORDER BY trashed_at, id`).pluck().all(clock.now() - TRASH_MS) as string[]
     const errors: unknown[] = []
     for (const id of ids) {
-      if (this.stopped) break
+      if (this.stopping.signal.aborted) break
       // 앞 업무를 지우는 사이에 복원했거나 다시 버렸을 수 있다.
       if (!db.prepare(`SELECT 1 FROM works WHERE id = ? AND ${due}`).get(id, clock.now() - TRASH_MS)) continue
       try {
@@ -683,7 +683,7 @@ export class Works {
       assertLease(this.ctx)
       const failed = this.copyCurrent()
       try {
-        await this.commitStep(this.dirs.works, saved.map((s) => s.message).join('\n'), failed)
+        await this.commitStep(this.dirs.works, saved.map((s) => s.message).join('\n'), failed, this.stopping.signal)
       } catch (error) {
         writeTx(this.ctx, () => {
           for (const workId of new Set(saved.map((s) => s.workId))) this.event('works.git_failed', workId, { message: String(error) })
