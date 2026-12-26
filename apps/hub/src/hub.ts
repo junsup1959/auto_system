@@ -40,6 +40,8 @@ export interface HubOptions {
   /** 뜨기 전에 취소하면 그 이유로 거부한다. */
   signal?: AbortSignal
   log?: ServerDeps['log']
+  /** 토큰이 든 폴더를 다른 계정이 읽지 못하게 한다. 실패하면 기록만 남기고 뜬다. */
+  protect?(dir: string): Promise<void>
   /** 시험만 줄인다. */
   leaseMs?: number
 }
@@ -121,6 +123,7 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   const app = buildServer({
     ctx, auth, tokens, works, engine, artifacts, settings, kick, hooks, usage, permissions, log: opts.log, lost: () => lost,
     session: channel && sessionUpgrade(channel, tokens), sessionState: channel && ((workId) => channel.detail(workId)),
+    seats: channel && (() => channel.seats()),
     async ready() {
       // DB도 읽어 본다.
       assertLease(ctx)
@@ -137,6 +140,11 @@ async function assemble(opts: HubOptions, settings: Settings, ctx: Ctx, leaseMs:
   if (opts.log) ctx.log = log
 
   try {
+    try {
+      await opts.protect?.(paths.run)
+    } catch (error) {
+      log('업무 토큰 폴더(.run)의 권한을 바꾸지 못했습니다. 이 PC의 다른 계정이 토큰을 읽을 수 있습니다', error)
+    }
     // 앞의 Hub가 토큰을 바꾸다 꺼졌을 수 있다. 세션이 붙기 전에 맞춘다.
     tokens.ensureAll()
     channel?.listening()

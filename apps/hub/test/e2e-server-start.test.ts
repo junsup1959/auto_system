@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
@@ -89,6 +90,8 @@ test.concurrent('Runner 없이도 떠서 무엇이 문제인지 알린다', usin
   expect(await internal(port, 'health')).toMatchObject({ status: 200, body: { ok: true } })
   expect(await internal(port, 'ready')).toMatchObject({ status: 503, body: { problems: [{ path: 'runner', message: expect.stringContaining('Runner') }] } })
   expect(hub.stderr).toBe('')
+  // 이 계정, SYSTEM, Administrators
+  expect(execFileSync('icacls.exe', [hubPaths(env.root).run], { encoding: 'latin1' }).match(/\(OI\)\(CI\)\(F\)/g)).toHaveLength(3)
 }))
 
 test.concurrent('소켓으로 온 Expect와 두 번 적은 Host도 같은 검사를 거친다', using(async (env) => {

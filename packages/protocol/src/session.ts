@@ -3,6 +3,8 @@
 import { z } from 'zod'
 
 export const SESSION_PROTOCOL = 1
+/** 설정에 hub.port가 없을 때의 포트. Hub와 시작 스크립트가 같은 값을 쓴다. */
+export const DEFAULT_HUB_PORT = 47801
 /** hook이 어느 창(HUB_WINDOW_ID)에서 왔는지 알리는 헤더 */
 export const WINDOW_HEADER = 'x-hub-window'
 
@@ -105,6 +107,26 @@ export const hookInputSchema = z.object({
   reason: z.string().optional(),
 })
 
+/** GET /hooks/launch의 답. 세션을 여는 스크립트가 쓴다. */
+export const launchSchema = z.object({
+  /** 세션의 작업 폴더. 아직 없을 수 있다. */
+  workspace: z.string().min(1),
+  /** 이어서 열 세션. 연 적이 없으면 null */
+  sessionId: z.string().nullable(),
+  model: z.string().min(1),
+  maxSubagents: z.int().positive(),
+  /** 업무의 상태(active, paused) */
+  state: z.string(),
+  /** 지금 버전에 agent 단계가 있다. */
+  agent: z.boolean(),
+  /** 이 세션까지 넣어 더 열 수 있는 수 */
+  free: z.int(),
+})
+/** GET /hooks/launch의 409. open은 이미 열려 있는 것, limit은 maxOpenSessions를 채운 것이다. */
+export const launchRefusalSchema = z.object({ error: z.string(), reason: z.enum(['open', 'limit']) })
+
+export type Launch = z.infer<typeof launchSchema>
+export type LaunchRefusal = z.infer<typeof launchRefusalSchema>
 export type BridgeMessage = z.infer<typeof bridgeMessageSchema>
 export type HubMessage = z.infer<typeof hubMessageSchema>
 export type ToolName = keyof typeof TOOL_INPUTS

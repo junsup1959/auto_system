@@ -14,8 +14,8 @@ import { hubPaths } from '../src/config.ts'
 import type { ChannelTransport } from '../src/session/channel.ts'
 import { type Hub, setupHub } from './fakes.ts'
 import { until } from './processes.ts'
-import { makeRoot } from './server-client.ts'
-import { bootSessions, Bridge, bridges, type Message } from './session-client.ts'
+import { call, makeRoot } from './server-client.ts'
+import { bootSessions, Bridge, bridges, type Message, tokenOf } from './session-client.ts'
 
 const ACK_SEC = 120
 const PING_MS = 10_000
@@ -755,6 +755,52 @@ describe('Hub를 켠 직후의 자리', () => {
     const other = await connect()
     other.hello('i2', 's9')
     expect(await other.closed()).toBe(SESSION_CLOSE.taken)
+  })
+})
+
+describe('세션을 열기 전에 묻는 것(/hooks/launch)', () => {
+  const ask = (workId = 'w', secret = tokenOf(h, workId, 'hook')) =>
+    call(port, 'GET', '/hooks/launch', { host: `127.0.0.1:${port}`, authorization: `Bearer ${secret}` })
+
+  test('연 적이 없으면 sessionId가 없고, 열었다 닫았으면 마지막 세션의 id를 준다', async () => {
+    const first = { workspace: join(h.dirs.workspaces, 'w'), sessionId: null, model: 'opus', maxSubagents: 2, state: 'active', agent: true, free: 6 }
+    expect(await ask()).toMatchObject({ status: 200, body: first })
+    const bridge = await ready()
+    channel.sessionStarted('w', 's2')
+    await leave(bridge)
+    expect((await ask()).body).toEqual({ ...first, sessionId: 's2' })
+    h.works.setStatus('w', 'paused')
+    expect((await ask()).body).toMatchObject({ state: 'paused' })
+  })
+
+  test('hook 토큰만 받는다', async () => {
+    expect((await ask('w', token('w', 'bridge'))).status).toBe(401)
+    expect((await ask('w', 'x')).status).toBe(401)
+  })
+
+  test('이미 열려 있으면 확인 전이거나 /clear 중이어도 409다', async () => {
+    await joined()
+    expect(await ask()).toMatchObject({ status: 409, body: { reason: 'open', error: expect.stringContaining('w') } })
+    channel.sessionEnded('w', 's1')
+    expect((await ask()).status).toBe(409)
+  })
+
+  test('Hub를 켠 직후에는 앞의 창이 돌아올 자리도 열린 것으로 본다', async () => {
+    await ready()
+    await reboot()
+    channel.listening()
+    expect((await ask()).body).toMatchObject({ reason: 'open' })
+    h.clock.advance(10_000)
+    expect((await ask()).status).toBe(200)
+  })
+
+  test('maxOpenSessions를 채우면 다른 업무는 409다', async () => {
+    for (let i = 1; i <= 6; i++) h.register(work(`w${i}`))
+    for (let i = 1; i <= 5; i++) await joined(`i${i}`, `s${i}`, `w${i}`)
+    expect((await ask()).body).toMatchObject({ free: 1 })
+    await joined('i6', 's6', 'w6')
+    expect(await ask()).toMatchObject({ status: 409, body: { reason: 'limit', error: expect.stringContaining('maxOpenSessions') } })
+    expect((await ask('w6')).body).toMatchObject({ reason: 'open' })
   })
 })
 

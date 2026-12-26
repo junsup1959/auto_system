@@ -3,6 +3,7 @@
 import { resolve } from 'node:path'
 import { Refused } from './errors.ts'
 import { type RunningHub, startHub } from './hub.ts'
+import { protectFolder } from './session/protect.ts'
 
 /** 닫는 시간의 상한. 갱신을 멈춘 lease(15초 중 10초 이상 남음)가 끝나 새 Hub가 뜨기 전에 끝낸다. */
 const CLOSE_LIMIT_MS = 10_000
@@ -47,6 +48,7 @@ async function main(root: string): Promise<void> {
       root,
       signal: cancel.signal,
       log: process.stdout,
+      protect: protectFolder,
       onWaiting: () => void process.stdout.write('다른 Hub가 이 운영 폴더를 쓰고 있어 끝날 때까지 기다립니다\n'),
       onLost: (error) => end(1, `Hub를 끝냅니다. ${(error as Error).message}`),
     })

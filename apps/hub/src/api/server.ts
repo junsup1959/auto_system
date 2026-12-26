@@ -55,6 +55,8 @@ export interface ServerDeps {
   usage?: Usage | undefined
   /** 업무 세션의 지금 상태. 없으면 모두 offline이다. */
   sessionState?: ((workId: string) => SessionState) | undefined
+  /** 새 창을 열 수 없는 업무들. hooks와 함께 있다. */
+  seats?: (() => ReadonlySet<string>) | undefined
   permissions: Permissions
   /** 상태를 바꾼 뒤 부른다. 엔진이 바로 다음 일을 한다. */
   kick(): void

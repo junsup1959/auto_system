@@ -1,7 +1,7 @@
 // 운영 폴더(16.2)의 경로와 설정. 작업 공간은 운영 폴더 밖이라(8장) 설정에만 있다.
 import { readFileSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { absolutePath, jobDir, parseYaml } from '@hub/protocol'
+import { absolutePath, DEFAULT_HUB_PORT, jobDir, parseYaml } from '@hub/protocol'
 import { z } from 'zod'
 import { contains } from './artifacts/store.ts'
 import type { Limits } from './engine/engine.ts'
@@ -20,7 +20,7 @@ export interface Settings {
 const isWebOrigin = (text: string): boolean => /^https?:/.test(text) && URL.canParse(text) && new URL(text).origin === text
 
 const settingsSchema: z.ZodType<Settings> = z.strictObject({
-  hub: z.strictObject({ port: z.int().min(0).max(65535).default(47801) }).prefault({}),
+  hub: z.strictObject({ port: z.int().min(0).max(65535).default(DEFAULT_HUB_PORT) }).prefault({}),
   web: z.strictObject({
     origins: z
       .array(z.string().refine(isWebOrigin, '주소는 https://이름:포트 모양이어야 합니다. 소문자로 적고 끝의 /, 경로, 기본 포트(443, 80)는 뺍니다'))

@@ -1,5 +1,6 @@
 // 업무 세션이 부르는 경로. 연결 요청(/session)은 WebSocket으로 바꿔 ChannelTransport에, hook(/hooks)은 SessionHooks에 넘긴다. 토큰은 표에서 확인했다.
-import { WINDOW_HEADER } from '@hub/protocol'
+import { resolve } from 'node:path'
+import { hasAgentStep, type Launch, type LaunchRefusal, WINDOW_HEADER } from '@hub/protocol'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { type ServerOptions, WebSocketServer } from 'ws'
 import { type Ctx, LeaseLostError } from '../db/lease.ts'
@@ -37,8 +38,13 @@ const windowOf = ({ headers }: FastifyRequest): string | undefined => {
   return typeof id === 'string' ? id : undefined
 }
 
-export function hookRoutes(app: FastifyInstance, { hooks, usage, tokens }: ServerDeps): void {
-  if (!hooks || !usage) return
+export function hookRoutes(app: FastifyInstance, deps: ServerDeps): void {
+  const { hooks, usage, tokens, seats } = deps
+  if (!hooks || !usage || !seats) return
+  app.get('/hooks/launch', async (request, reply) => {
+    const answer = launch(deps, seats(), request.work!)
+    return reply.code('error' in answer ? 409 : 200).send(answer)
+  })
   /**
    * 보내는 쪽은 400과 413이면 그 묶음을 버리고 503이면 다시 보낸다(OTLP). 버려지는 것은 빠졌다고 남긴다.
    * 저장하다 난 오류는 잠깐일 수 있어 503으로 답한다. 다시 와도 한 번만 센다.
@@ -78,6 +84,26 @@ export function hookRoutes(app: FastifyInstance, { hooks, usage, tokens }: Serve
       return reply.code(200).send(hooks.handle(work, request.params.event, request.body, windowOf(request)))
     })
   })
+}
+
+/** 세션을 여는 데 필요한 것. 이미 열려 있거나 더 열 수 없으면 이유다. */
+function launch({ ctx, settings }: ServerDeps, seats: ReadonlySet<string>, workId: string): Launch | LaunchRefusal {
+  const { limits, sessions, workspaceRoot } = settings
+  if (seats.has(workId)) return { error: `이 업무의 세션이 이미 열려 있습니다: ${workId}. Hub를 방금 다시 켰으면 10초 뒤에 다시 하세요`, reason: 'open' }
+  const free = limits.maxOpenSessions - seats.size
+  if (free <= 0) {
+    return { error: `열린 세션이 ${seats.size}개라 더 열 수 없습니다. 다른 세션을 닫거나 설정의 limits.maxOpenSessions를 늘리세요`, reason: 'limit' }
+  }
+  const work = ctx.db
+    .prepare(
+      `SELECT w.status, v.definition, s.session_id AS sessionId FROM works w
+       JOIN work_versions v ON v.work_id = w.id AND v.version = w.current_version LEFT JOIN sessions s ON s.work_id = w.id WHERE w.id = ?`,
+    )
+    .get(workId) as { status: string; definition: string; sessionId: string | null }
+  return {
+    workspace: resolve(workspaceRoot, workId), sessionId: work.sessionId, model: sessions.model, maxSubagents: limits.maxSubagentsPerWork,
+    state: work.status, agent: hasAgentStep(work.definition), free,
+  }
 }
 
 /** 커밋할 때마다 토큰을 다시 보고, 서버를 닫을 때 세션의 연결도 닫는다. buildServer 뒤에 부른다. */

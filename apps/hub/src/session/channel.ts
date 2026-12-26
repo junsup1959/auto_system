@@ -172,6 +172,13 @@ export class ChannelTransport implements SessionTransport {
     return conn.session.state
   }
 
+  /** 새 창이 붙을 수 없는 업무. 창이 열려 있거나, Hub를 켠 직후라 앞의 창이 돌아올 자리를 남겨 둔 것이다. hello의 거절과 같은 기준이다. */
+  seats(): Set<string> {
+    const reserved = this.ctx.clock.now() < this.reservedUntil ? [...this.reserved.keys()] : []
+    const open = [...this.links].filter(([, { ws }]) => ws.readyState === WebSocket.OPEN).map(([workId]) => workId)
+    return new Set([...open, ...reserved])
+  }
+
   /** 상태와 관계없이 열려 있는 연결의 수 */
   openCount(): number {
     return this.conns.size

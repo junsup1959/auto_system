@@ -114,7 +114,7 @@ export async function bootSessions(h: Hub, opts: { errors: string[]; sendMs?: nu
     },
     kick, ready: async () => ({ problems: [] }), session: sessionUpgrade(channel, h.tokens),
     hooks: new SessionHooks({ ctx: h.ctx, engine, channel, permissions, records, kick, log }),
-    usage: new Usage({ ctx: h.ctx, log }), sessionState: (workId) => channel.detail(workId),
+    usage: new Usage({ ctx: h.ctx, log }), sessionState: (workId) => channel.detail(workId), seats: () => channel.seats(),
   })
   serveSessions(app, h.ctx, channel)
   await app.listen({ host: '127.0.0.1', port: 0 })
