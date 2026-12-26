@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs'
 import { lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
 import type { WorkDefinition } from '@hub/protocol'
 import { contains, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
@@ -23,6 +24,16 @@ class InputError extends Error {}
 class Stopped extends Error {}
 /** 더 복사해도 되는지 확인하고, 안 되면 던진다. */
 type Guard = () => void
+
+/** 잠긴 폴더의 이름을 다시 바꿔 보는 횟수와 간격(ms). 모두 0.5초다. */
+const RENAME_RETRIES = 10
+const RENAME_RETRY_MS = 50
+
+/** Windows에서는 백신이나 색인 프로그램이 폴더 안의 파일을 하나라도 열고 있으면 폴더의 이름을 바꿀 수 없다. */
+function isLockedRename(error: unknown): boolean {
+  const { code, syscall } = error as NodeJS.ErrnoException
+  return syscall === 'rename' && ['EPERM', 'EACCES', 'EBUSY'].includes(code ?? '')
+}
 
 async function reading<T>(path: string, work: Promise<T>): Promise<T> {
   try {
@@ -178,8 +189,7 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition, s
     if (existsSync(templates)) await copyTree(await listTree(templates, guard), join(temp, 'templates'), guard)
     else await mkdir(join(temp, 'templates'))
 
-    guard()
-    writeTx(ctx, () => {
+    const save = () => writeTx(ctx, () => {
       if (!waiting()) return
       mkdirSync(parent, { recursive: true })
       rmSync(final, { recursive: true, force: true })
@@ -190,6 +200,17 @@ export async function prepareRun(deps: Deps, run: RunRow, def: WorkDefinition, s
       appendEvent(ctx.db, { type: 'runs.prepared', workId: run.work_id, runId: run.id, payload: { inputs } }, ctx.clock.now())
       start()
     })
+    for (let left = RENAME_RETRIES; ; left--) {
+      guard()
+      try {
+        save()
+        break
+      } catch (error) {
+        // 모두 다시 복사하지 않게 잠깐 기다린다. 이름을 바꾸지 못한 트랜잭션은 되돌려져 아무것도 저장하지 않았다.
+        if (left === 0 || !isLockedRename(error)) throw error
+      }
+      await setTimeout(RENAME_RETRY_MS)
+    }
   } catch (error) {
     if (error instanceof Stopped || stop.aborted) return
     if (!(error instanceof InputError)) {

@@ -1,7 +1,7 @@
 # 프로세스 정의서
 
 최종 수정일: 2026-12-27
-변경 요약: 세션이 새로 열리거나 한도, 확인으로 멈춘 뒤 agent 단계를 이어 가는 방법을 더했다. 취소를 세션에 알리고, 멈춘 뒤에 온 늦은 보고를 받고, 보고 없이 끝난 턴을 되묻고, 세션의 질문과 답을 처리한다. 이 요청을 보낼 실제 세션 연결(hook, bridge)은 아직 없다.
+변경 요약: 세션이 새로 열리거나 한도, 확인으로 멈춘 뒤 agent 단계를 이어 가는 방법을 더했다. 취소를 세션에 알리고, 멈춘 뒤에 온 늦은 보고를 받고, 보고 없이 끝난 턴을 되묻고, 세션의 질문과 답을 처리한다. 이 요청을 보낼 실제 세션 연결(hook, bridge)은 아직 없다. 다른 프로그램이 잠깐 연 실행 폴더는 다시 복사하지 않고 이름 바꾸기만 다시 한다.
 
 지금 구현된 것은 `apps/hub`의 lease, 상태 전이 함수, 업무 관리, 그리고 `script`, `check`, `agent`, `approval`, `action`(`file.publish`만) 단계를 진행하는 실행 엔진과 이를 띄우는 Hub 프로세스다. 다른 `action`, 실제 세션과의 연결, 배포 절차는 아직 없다. `apps/runner`에는 작업을 실행하고, Runner가 죽었을 때 남은 작업을 되찾는 Runner 프로세스가 있다. Hub와 Runner를 자동으로 띄우고 감시하는 프로세스는 아직 없다.
 
@@ -227,7 +227,7 @@
 
 1. `startRun`이 활성 업무의 현재 버전으로 `queued` 실행과 모든 단계의 `pending` 행을 만들고 `runs.created`를 남긴다. 그 뒤 업무를 고쳐도 이 버전의 정의와 스크립트를 쓴다.
 2. 입력 폴더마다 복사할 목록을 모두 만든 뒤, `runs/.tmp-<runId>-<lease 번호>/`에 `in/<입력 id>/`, `out/`, `templates/`를 만들고 입력과 버전 폴더의 양식을 복사한다. 입력 폴더 안의 링크와 junction은 복사하지 않는다. 사용자가 적은 입력 폴더 자체는 링크여도 읽는다.
-3. 한 트랜잭션에서 실행이 아직 `queued`이고 업무가 활성인지 확인하고, 임시 폴더를 `runs/<runId>/`로 바꾸고, `runs.prepared`(입력 파일마다 경로, 크기, sha256, 그리고 건너뛴 링크)를 남기고, `running`으로 바꾼다.
+3. 한 트랜잭션에서 실행이 아직 `queued`이고 업무가 활성인지 확인하고, 임시 폴더를 `runs/<runId>/`로 바꾸고, `runs.prepared`(입력 파일마다 경로, 크기, sha256, 그리고 건너뛴 링크)를 남기고, `running`으로 바꾼다. 백신 같은 다른 프로그램이 임시 폴더의 파일을 열고 있어 이름을 바꾸지 못하면(`EPERM`, `EACCES`, `EBUSY`) 트랜잭션을 되돌리고 50 ms 뒤에 다시 한다. 10번까지 하며, 그때마다 멈추라고 했는지와 lease, 실행과 업무의 상태를 다시 확인한다. 그래도 안 되면 `tick`의 오류이고, 실행은 상태를 바꾸지 않고 남아 다음 `tick`이 처음부터 다시 복사한다.
 
 2, 3은 입력이 있으면 뒤에서 한다. 그동안 다른 업무는 계속 진행하고, 같은 업무의 다음 실행은 기다린다. 같은 실행의 복사는 한 번에 하나다. 업무를 합쳐 한 번에 2건까지 복사하고 나머지는 실행을 만든 순서대로 기다린다. Node의 파일 작업이 쓰는 스레드 4개를 로그인 계산, 파일 저장, 영구 삭제와 나눠 쓰기 때문이다. 부작용으로, 돌아오지 않는 읽기 2건이 자리를 차지하면 다른 입력 복사는 Hub를 다시 켤 때까지 시작하지 않는다. 입력이 없는 업무는 계속 진행한다. 입력이 없으면 버전 폴더의 양식만 복사하므로 기다린다.
 
@@ -558,6 +558,7 @@ Runner는 항상 사용자가 로그인한 Windows 세션에서 띄워야 한다
 | better-sqlite3의 `db.transaction(fn).immediate()` 사용, `transition` 안쪽은 `db.transaction(fn)`(savepoint) | 예외가 나면 자동으로 되돌린다. 안쪽 savepoint는 호출한 쪽이 오류를 잡아도 이벤트 없는 상태 변경이 남지 않게 한다 | https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md#transactionfunction---function | 함수가 정상 종료하면 커밋하고 예외면 되돌린다. 트랜잭션 안에서 부르면 savepoint가 되며, async 함수에는 쓸 수 없다. |
 | 입력 폴더의 항목 종류를 `lstat`으로 확인 (`apps/hub/src/engine/prepare.ts`) | 링크나 junction을 따라가 등록하지 않은 폴더의 파일을 복사하지 않는다. 되돌리려면 `listTree`의 `isSymbolicLink` 줄을 지운다. 부작용은 링크로 넣은 자료가 빠지는 것이며 `runs.prepared`의 `skipped`에 남는다 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fslstatpath-options-callback | 심볼릭 링크면 가리키는 파일이 아니라 링크 자체의 정보를 준다. junction은 공식 문서에 없음. 직접 시험: Windows 11, Node 24에서 junction도 링크로 나온다(`apps/hub/test/engine-jobs.test.ts`) |
 | 임시 폴더 안의 폴더는 `mkdir`에 `recursive`를 주지 않고 만듦 (`apps/hub/src/engine/prepare.ts`) | 복사하는 사이에 영구 삭제나 취소가 지운 폴더를 다시 만들지 않고 오류로 끝난다. 되돌리려면 `copyTree`의 `mkdir`에 `recursive: true`를 준다. 확인 날짜 2026-12-26 | https://nodejs.org/docs/latest-v24.x/api/fs.html#fspromisesmkdirpath-options | `recursive`는 상위 폴더도 만들지를 정하며 기본값은 `false`다. |
+| 실행 폴더의 이름 바꾸기만 `EPERM`, `EACCES`, `EBUSY`일 때 50 ms 간격으로 10번 다시 함 (`RENAME_RETRIES`, `RENAME_RETRY_MS`, `apps/hub/src/engine/prepare.ts`, 횟수와 간격은 자체 결정) | 새로 쓴 파일을 백신 등이 잠깐 열면 큰 입력을 처음부터 다시 복사해야 한다. 기다리는 동안 트랜잭션을 잡지 않는다. 부작용은 계속 잠겨 있을 때 오류를 0.5초 늦게 아는 것이다. 되돌리려면 `prepareRun`의 되풀이를 지우고 `save()`를 한 번만 부른다. 확인 날짜 2026-12-27 | https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information#remarks | 폴더나 그 하위 폴더에 열린 핸들이 있는 파일이 있으면 폴더의 이름을 바꿀 수 없다. Node의 오류 코드는 이 문서에 없음. 직접 시험(Windows 11, Node 26): 다른 프로세스가 공유를 모두 허용하고 파일 하나를 열어도 `EPERM`이고, 닫으면 바로 된다 |
 | 휴지통 보관 30일 (`TRASH_MS`, `apps/hub/src/works/works.ts`) | ARCHITECTURE.md 5장의 기본값이다. 잘못 지운 업무를 되찾을 시간을 두면서 파일이 계속 쌓이지 않게 한다. 되돌릴 수 없는 삭제이므로 줄일 때 주의한다 | 공식 문서에 없음 | 자체 결정한 값이다 |
 
 아래는 Runner가 다시 떴을 때의 설정(`apps/runner/src/recovery.ts`, `processes.ts`)이다. 작업 폴더의 `job.json`과 `runner/runner.log`만 고치고 레지스트리, 작업 스케줄러, 권한은 바꾸지 않는다. 되돌리려면 해당 코드를 지운다. 그러면 결과 없는 작업이 모두 바로 `unknown`이 된다. 확인 날짜는 2026-12-26이다.
