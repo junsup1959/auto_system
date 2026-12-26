@@ -1,0 +1,22 @@
+# 시험용 견본 업무(짧은 문서). node scripts/dev-api.mjs <시험용 운영 폴더> register scripts/dev-works/doc-note
+# {{ }}로 적은 경로는 register가 채운다.
+id: doc-note
+name: 회의 정리 (견본)
+project: dev
+type: document
+lifetime: recurring
+dataPolicy: external_ok
+triggers: []
+inputs:
+  - { id: materials, kind: folder, path: "{{업무 폴더}}/자료", mode: read }
+steps:
+  - id: draft
+    kind: agent
+    output: note.md
+    goal: >-
+      입력 폴더 materials의 텍스트 파일 3개를 읽고 한 쪽짜리 회의 정리를 쓴다.
+  - { id: verify, kind: check, needs: [draft], run: 검사.mjs, timeoutSec: 60 }
+  - { id: confirm, kind: approval, needs: [verify], show: [note.md, verify], onReject: { retryStep: draft } }
+  - { id: publish, kind: action, needs: [confirm], action: file.publish, artifact: note.md, target: results }
+targets:
+  results: { kind: folder, path: "{{저장 폴더}}" }
