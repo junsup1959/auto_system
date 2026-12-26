@@ -1,6 +1,6 @@
 // Hub의 HTTP 서버. 경로를 부르기 전의 검사와 오류의 답을 한곳에서 한다.
 import { randomUUID } from 'node:crypto'
-import { STATUS_CODES } from 'node:http'
+import { type IncomingMessage, type ServerResponse, STATUS_CODES } from 'node:http'
 import type { Problem } from '@hub/protocol'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 import { z } from 'zod'
@@ -49,6 +49,8 @@ const BODY_LIMIT = 1024 * 1024
 /** 요청 하나를 다 받는 시간. Fastify의 기본값은 제한이 없는 것이다. */
 const REQUEST_TIMEOUT_MS = 60_000
 const MAX_PROBLEMS = 20
+/** Node가 checkContinue를 부를 때 쓰는 식과 같다. */
+const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i
 const HEADERS = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' }
 
 /** 요청의 형식이 틀렸다. */
@@ -122,6 +124,8 @@ function admit(request: FastifyRequest, reply: FastifyReply, deps: ServerDeps): 
     request.session = verdict.session
     return true
   }
+  // 보내지 않은 본문이 다음 요청으로 읽히지 않게 닫는다.
+  if (request.raw.headers.expect !== undefined) reply.header('connection', 'close')
   reply.code(verdict.status).send({ error: verdict.error })
   return false
 }
@@ -170,8 +174,17 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   app.removeContentTypeParser('text/plain')
   app.decorateRequest('session', undefined)
 
+  // Node는 Expect가 있는 요청에 표를 거치지 않고 스스로 답한다(100 Continue, 417). 보통 요청처럼 받는다.
+  const asRequest = (req: IncomingMessage, res: ServerResponse) => void app.server.emit('request', req, res)
+  app.server.on('checkContinue', asRequest)
+  app.server.on('checkExpectation', asRequest)
+
   app.addHook('onRequest', async (request, reply) => {
     if (!admit(request, reply, deps)) return reply
+    const { expect } = request.headers
+    if (expect === undefined || request.raw.httpVersion !== '1.1') return
+    if (CONTINUE.test(expect)) reply.raw.writeContinue()
+    else return reply.header('connection', 'close').code(417).send({ error: '받지 않는 Expect입니다' } satisfies ErrorBody)
   })
   app.setErrorHandler(answerError)
   app.setNotFoundHandler((_request, reply) => reply.code(404).send({ error: '없는 주소입니다' }))

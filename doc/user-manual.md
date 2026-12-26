@@ -54,7 +54,7 @@ Copy-Item config/settings.yaml "C:/hub-test/config/"
 | 키 | 고칠 때 |
 |---|---|
 | `web.origins` | 브라우저로 여는 주소가 바뀔 때. `https://203.0.113.7:8443`처럼 적는다. 소문자로 적고 끝의 `/`, 경로, 기본 포트(443, 80)는 뺀다 |
-| `hub.port` | 다른 프로그램이 47801을 쓸 때 |
+| `hub.port` | 다른 프로그램이 47801을 쓸 때. 브라우저가 Caddy 없이 Hub를 바로 열면 `web.origins`의 포트도 같이 바꾼다. 안 바꾸면 모든 요청이 403이다 |
 | `workspaceRoot` | 업무가 일하는 폴더를 다른 드라이브에 둘 때. 운영 폴더와 겹치면 안 된다 |
 | `limits` | 동시에 Claude를 쓰는 업무 수(`maxActiveSessions`), 지시를 받았다는 답을 기다리는 초(`ackTimeoutSec`) |
 

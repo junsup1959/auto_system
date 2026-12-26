@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { connect } from 'node:net'
 import { PassThrough } from 'node:stream'
 import type { InjectOptions } from 'fastify'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
@@ -86,6 +87,9 @@ describe('경로마다의 표 (checkRequest)', () => {
     ['로그인: 내부 주소', 'POST', '/api/auth/login', { host: LOCAL, origin: ORIGIN }, 403],
     ['로그인: Host 없음', 'POST', '/api/auth/login', { origin: ORIGIN }, 403],
     ['로그인: Host 두 개', 'POST', '/api/auth/login', { host: [HOST, HOST], origin: ORIGIN }, 403],
+    ['로그인: Host와 다른 웹 주소의 Origin', 'POST', '/api/auth/login', { host: HOST, origin: 'http://localhost:47801' }, 403],
+    ['로그인: Origin과 다른 웹 주소의 Host', 'POST', '/api/auth/login', { host: 'localhost:47801', origin: ORIGIN }, 403],
+    ['API 읽기: Host와 다른 웹 주소의 Origin', 'GET', '/api/me', { ...signedIn, origin: 'http://localhost:47801' }, 403],
     ['로그인: Origin 없음', 'POST', '/api/auth/login', { host: HOST }, 403],
     ['로그인: Origin null', 'POST', '/api/auth/login', { host: HOST, origin: 'null' }, 403],
     ['로그인: 다른 Origin', 'POST', '/api/auth/login', { host: HOST, origin: evil }, 403],
@@ -133,6 +137,11 @@ describe('경로마다의 표 (checkRequest)', () => {
     ['내부: Origin null', 'GET', '/internal/health', { host: LOCAL, origin: 'null' }, 403],
     ['내부: 빈 Origin', 'GET', '/internal/health', { host: LOCAL, origin: '' }, 403],
     ['내부: API로 돌아감', 'GET', '/internal/../api/me', web, 403],
+    ['내부: X-Forwarded-For', 'GET', '/internal/health', { host: LOCAL, 'x-forwarded-for': '203.0.113.9' }, 403],
+    ['내부: X-Forwarded-Proto', 'GET', '/internal/health', { host: LOCAL, 'X-Forwarded-Proto': 'https' }, 403],
+    ['내부: 빈 X-Forwarded-Host', 'GET', '/internal/ready', { host: LOCAL, 'x-forwarded-host': '' }, 403],
+    ['내부: Forwarded', 'GET', '/internal/health', { host: LOCAL, forwarded: 'for=203.0.113.9' }, 403],
+    ['내부: Sec-Fetch-Site', 'GET', '/internal/health', { host: LOCAL, 'sec-fetch-site': 'same-origin' }, 403],
 
     ['나머지', 'GET', '/', web, 404],
     ['나머지: 로그인해도', 'GET', '/internal', signedIn, 404],
@@ -367,5 +376,61 @@ describe('서버', () => {
     expect(top).toMatch(/cache-control: no-store/i)
     expect(JSON.parse(body)).toEqual({ error: expect.any(String) })
     expect(log).not.toContain('rawPacket')
+  })
+})
+
+describe('Expect가 있는 요청', () => {
+  let port: number
+
+  beforeEach(async () => {
+    await app.listen({ host: '127.0.0.1', port: 0 })
+    port = (app.server.address() as { port: number }).port
+  })
+
+  const body = JSON.stringify(credentials)
+  const request = (origin: string, expectation: string) => [
+    'POST /api/auth/login HTTP/1.1', `Host: ${HOST}`, `Origin: ${origin}`, `Expect: ${expectation}`,
+    'Content-Type: application/json', `Content-Length: ${Buffer.byteLength(body)}`, 'Connection: close', '', '',
+  ].join('\r\n')
+
+  /** 머리만 보내고, 100 Continue를 받으면 본문을 보낸다. 서버가 닫을 때까지 받은 것을 돌려준다. */
+  const exchange = (head: string) =>
+    new Promise<string>((resolve, reject) => {
+      let received = ''
+      let sent = false
+      const socket = connect(port, '127.0.0.1', () => socket.write(head))
+      socket.setEncoding('utf8')
+      socket.on('data', (chunk) => {
+        received += chunk
+        if (sent || !received.startsWith('HTTP/1.1 100')) return
+        sent = true
+        socket.write(body)
+      })
+      socket.on('end', () => resolve(received))
+      socket.on('error', reject)
+    })
+
+  const answer = (received: string) => {
+    const [top, payload] = received.split('\r\n\r\n') as [string, string]
+    expect(top).toMatch(/x-content-type-options: nosniff/i)
+    expect(top).toMatch(/cache-control: no-store/i)
+    expect(top).toMatch(/connection: close/i)
+    return [Number(top.split(' ')[1]), JSON.parse(payload)]
+  }
+
+  test('표를 통과하기 전에는 100 Continue를 보내지 않는다', async () => {
+    const received = await exchange(request('https://evil.example', '100-continue'))
+    expect(answer(received)).toEqual([403, { error: '받지 않는 Origin입니다' }])
+  })
+
+  test('표를 통과하면 100 Continue를 보내고 본문을 읽는다', async () => {
+    vi.spyOn(auth, 'login').mockResolvedValue({ ok: false, reason: 'invalid' })
+    const received = await exchange(request(ORIGIN, '100-continue'))
+    expect(received).toMatch(/^HTTP\/1\.1 100 Continue\r\n\r\nHTTP\/1\.1 401 /)
+  })
+
+  test('모르는 Expect는 표를 거친 뒤 같은 모양의 417이다', async () => {
+    expect(answer(await exchange(request(ORIGIN, 'something')))).toEqual([417, { error: expect.any(String) }])
+    expect(answer(await exchange(request('https://evil.example', 'something')))[0]).toBe(403)
   })
 })

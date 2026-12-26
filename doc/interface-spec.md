@@ -95,10 +95,11 @@
 |---|---|---|---|
 | `POST /api/auth/login` | 웹 주소 | 필수 | 없음 |
 | 그 밖의 `/api`, `/api/*`, `/ws` | 웹 주소 | `GET`, `HEAD`가 아닌 요청과 `/ws`는 필수. 읽기는 있으면 확인 | 필수 |
-| `/internal/*` | `127.0.0.1:<요청이 들어온 포트>` | 있으면 거절 | 없음 |
+| `/internal/*` | `127.0.0.1:<요청이 들어온 포트>` | 있으면 거절. `X-Forwarded-*`, `Forwarded`, `Sec-Fetch-Site` 헤더가 있어도 거절(403) | 없음 |
 | 나머지 | | | 모두 404 |
 
-- 웹 주소는 설정의 `web.origins`다. Origin은 그 값과 글자 그대로 같아야 하고, Host는 그 값의 이름과 포트여야 한다(대소문자는 구분하지 않는다).
+- 웹 주소는 설정의 `web.origins`다. Origin은 그 값과 글자 그대로 같아야 하고, Host는 그 값의 이름과 포트여야 한다(대소문자는 구분하지 않는다). Host와 Origin은 **같은** 웹 주소의 것이어야 한다. 한 주소의 화면이 다른 주소로 부르면 403이다.
+- `Expect` 헤더가 있는 요청도 같은 표를 먼저 거친다. `100-continue`는 표를 통과한 뒤에만 `100 Continue`를 보내고, 다른 값은 417이다. 거절한 연결은 닫는다.
 - Host나 Origin이 두 번 오면 거절한다. 읽기에서도 `Origin: null`은 거절한다.
 - 경로는 적힌 글자 그대로 본다. `/%61pi/me`, `//api/me`, `/API/me`, 주소 전체를 적은 요청은 "나머지"다. 표에 없는 경로는 코드에 등록돼 있어도 404다.
 - 로그인하지 않으면 있는 `/api/` 경로와 없는 경로, 읽을 수 없는 경로(`/api/%zz`)의 답이 모두 같다(401).
@@ -125,6 +126,7 @@
 | 404 | 없는 주소나 대상(`NotFound`) |
 | 408, 431 | 요청을 60초 안에 다 보내지 않음, 헤더가 너무 큼 |
 | 409 | 지금 할 수 없음(`Refused`), 다른 곳에서 먼저 저장함(`VersionConflict`), 이 버전이 다룰 수 없는 단계(`UnsupportedStep`). 이유를 그대로 보여 준다 |
+| 417 | 모르는 `Expect` 값 |
 | 413, 415 | 본문이 1 MiB를 넘음, `application/json`이 아님 |
 | 429 | 로그인 시도가 많음. `Retry-After`(초) |
 | 500 | 내부 오류. 요청 번호만 알려 주고 자세한 내용은 로그에 그 번호(`reqId`)와 함께 남긴다 |
@@ -530,6 +532,8 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `requestTimeout: 60000` (값은 자체 결정) | 끝나지 않는 요청이 연결을 붙잡지 않게 한다. Fastify의 기본값은 제한이 없는 것이다. 부작용은 60초 안에 다 보내지 못하는 느린 요청이 끊기는 것이다 | https://fastify.dev/docs/latest/Reference/Server/#requesttimeout | 요청 전체를 받는 시간이고 기본값 0은 제한 없음이다. 앞에 프록시가 없으면 0이 아닌 값을 권한다. |
 | `http.requireHostHeader: false` | Host가 없는 요청도 표가 403으로 거절해 답의 모양과 헤더가 같다. 켜 두면 Node가 본문 없는 400을 보낸다. 받아들이는 요청이 늘지는 않는다 | https://nodejs.org/docs/latest-v24.x/api/http.html#httpcreateserveroptions-requestlistener | 기본값 `true`는 Host가 없는 HTTP/1.1 요청에 400으로 답하게 한다. |
 | Host와 Origin을 `rawHeaders`에서 셈 | 두 번 온 Host를 알아낸다. 앞의 프로그램과 Hub가 서로 다른 값을 보면 검사를 피할 수 있다 | https://nodejs.org/docs/latest-v24.x/api/http.html#messageheaders , https://nodejs.org/docs/latest-v24.x/api/http.html#messagerawheaders | `headers`에서는 두 번째 `host`를 버리고, `rawHeaders`에는 받은 그대로 합치지 않고 남긴다. |
+| `app.server`의 `checkContinue`, `checkExpectation`을 보통 요청으로 넘김 | 처리하지 않으면 Node가 표를 거치지 않고 `100 Continue`나 본문 없는 417을 보낸다. 로그인하지 않은 쪽이 본문을 보내게 된다. 받아들이는 요청이 늘지는 않는다 | https://nodejs.org/docs/latest-v24.x/api/http.html#event-checkcontinue , https://nodejs.org/docs/latest-v24.x/api/http.html#event-checkexpectation | 듣는 함수가 없으면 Node가 스스로 `100 Continue`나 417을 보낸다. 함수가 있으면 `request` 이벤트는 나오지 않으며, 계속 받으려면 `writeContinue()`를 부른다. |
+| `/internal/*`에서 `X-Forwarded-*`, `Forwarded`, `Sec-Fetch-Site`가 있으면 거절 (자체 결정) | Caddy가 `/internal`을 잘못 넘겨도 밖에서 열리지 않고, 브라우저의 화면도 부르지 못한다. Caddy는 Host를 그대로 넘기므로 Host 검사만으로는 구분할 수 없다. 부작용은 이 헤더를 붙이는 도구로는 상태를 확인할 수 없는 것이다 | https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults , https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Forwarded , https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Sec-Fetch-Site | Caddy는 넘기는 요청에 `X-Forwarded-For`, `-Proto`, `-Host`를 붙인다. `Forwarded`는 중간 프록시가 원래 요청 정보를 적는 헤더다. `Sec-Fetch-Site`는 브라우저가 붙이며 화면의 스크립트가 바꿀 수 없다. |
 | `frameworkErrors`와 `clientErrorHandler` | 읽을 수 없는 주소와 HTTP도 같은 표를 거치고 같은 모양으로 답한다. 없으면 Fastify가 받은 주소를 답에 옮긴다. HTTP 오류에는 받은 내용이 붙어 있어 기록하지 않는다 | https://fastify.dev/docs/latest/Reference/Server/#frameworkerrors , https://nodejs.org/docs/latest-v24.x/api/http.html#event-clienterror | 라우터의 오류를 처리하는 함수를 바꿀 수 있다. `clientError`의 오류 객체에는 받은 요청이 `rawPacket`으로 들어 있다. |
 | 로그의 `req`, `res`, `err` 직렬화를 바꿈 | 기본값은 질의가 든 주소를 남긴다. 오류에 붙은 값에도 요청의 내용이 있을 수 있어 `stack`만 남긴다. 부작용은 로그만으로 보낸 내용을 알 수 없는 것이다 | https://fastify.dev/docs/latest/Reference/Logging/ | 기록은 기본으로 꺼져 있다. `serializers`로 남길 내용을 바꿀 수 있고, 헤더를 남기면 인증 정보가 드러날 수 있다고 경고한다. |
 | `X-Forwarded-For`는 `127.0.0.1`에서 온 것의 마지막 값만 쓰고 Fastify의 `trustProxy`는 켜지 않음 | 로그인 시도를 실제 IP로 센다. Caddy를 거치지 않은 요청이 IP를 꾸며 제한을 피하지 못한다. 부작용은 이 PC의 프로그램은 꾸밀 수 있는 것이다 | https://caddyserver.com/docs/caddyfile/directives/reverse_proxy | 기본으로 클라이언트가 보낸 `X-Forwarded-For`는 무시하고 새로 적으며, HTTP로 넘길 때 `Host`는 그대로 넘긴다. |

@@ -40,6 +40,9 @@ export function originAllowed(req: RequestHead, origins: string[], required: boo
   return origin !== undefined && origins.includes(origin)
 }
 
+/** 앞의 프로그램(Caddy)이나 브라우저를 거쳐야 붙는 헤더 */
+const RELAYED = /^(x-forwarded-.*|forwarded|sec-fetch-site)$/i
+
 /** 쿠키로 로그인을 확인한다. */
 export function sessionOf(req: RequestHead, auth: Auth): Session | undefined {
   const pairs = headerValues(req, 'cookie').flatMap((line) => line.split(';')).map((pair) => pair.trim())
@@ -68,14 +71,17 @@ export function checkRequest(req: RequestHead, { settings, auth }: { settings: S
   if (path.startsWith('/internal/')) {
     // 시험의 inject에는 연결이 없어 설정의 포트를 쓴다.
     if (!hostAllowed(req, [`127.0.0.1:${req.socket.localPort ?? settings.hub.port}`])) return badHost()
+    // Caddy가 잘못 넘겨도 열리지 않는다. Host는 그대로 넘기므로 Host만으로는 알 수 없다.
+    if (req.rawHeaders.some((name, i) => i % 2 === 0 && RELAYED.test(name))) return refuse(403, '이 PC에서 직접 부른 요청만 받습니다')
     // 브라우저가 부르는 주소가 아니다.
     return originAllowed(req, [], false) ? { ok: true } : badOrigin()
   }
   const socket = path === '/ws'
   if (!socket && path !== '/api' && !path.startsWith('/api/')) return refuse(404, '없는 주소입니다')
 
-  const { origins } = settings.web
-  if (!hostAllowed(req, origins.map((origin) => new URL(origin).host))) return badHost()
+  // Host와 Origin은 같은 웹 주소의 것이어야 한다. 한 주소의 화면이 다른 주소로 부르는 것은 받지 않는다.
+  const origins = settings.web.origins.filter((origin) => hostAllowed(req, [new URL(origin).host]))
+  if (origins.length === 0) return badHost()
   const isLogin = method === 'POST' && path === '/api/auth/login'
   const reads = method === 'GET' || method === 'HEAD'
   if (!originAllowed(req, origins, socket || !reads)) return badOrigin()
