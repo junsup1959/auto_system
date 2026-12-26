@@ -706,16 +706,66 @@ describe('세션의 시작과 끝', () => {
     expect(channel.detail('w')).toBe('connected')
   })
 
-  test('끝났다고 알린 세션이 계속 답하면 다시 연결된 것으로 본다', async () => {
+  /** 10초 확인을 한 번 돌리고, Hub가 그 pong을 처리할 때까지 기다린다. 요청은 보내지 않는다. */
+  async function answered(): Promise<void> {
+    const ponged = vi.spyOn(channel as unknown as { ponged(): void }, 'ponged')
+    ping()
+    await until('pong', () => ponged.mock.calls.length > 0, 5000)
+    ponged.mockRestore()
+  }
+
+  test.each<[string, (bridge: Bridge) => Promise<Bridge>]>([
+    ['SessionStart', async (bridge) => {
+      channel.sessionStarted('w', 's2', 'clear')
+      return bridge
+    }],
+    ['새 bridge', async (bridge) => {
+      await leave(bridge)
+      return ready('i2', 's2')
+    }],
+  ])('SessionEnd 뒤에는 ping에 답해도 지시를 보내지 않고, %s 뒤에 보낸다', async (_name, back) => {
     const bridge = await ready()
     channel.sessionEnded('w', 's1')
+    await answered()
     expect(channel.detail('w')).toBe('offline')
+    await startRun()
+    h.clock.advance(4_999)
+    await answered()
+    await engine.tick()
+    expect([channel.detail('w'), h.run(), bridge.kinds()]).toEqual(['offline', 'waiting_session', ['probe']])
+    const next = await back(bridge)
+    await next.message('instruction')
+    expect(h.db.prepare("SELECT session_key FROM messages WHERE kind = 'instruction'").pluck().all()).toEqual([channel.sessionKey('w')])
+    expect(next.kinds()).toEqual(['probe', 'instruction'])
+  })
+
+  test('SessionEnd 뒤 5초가 지나 보낸 ping에 답하거나 요청을 보내면 다시 연결된 것으로 본다', async () => {
+    const bridge = await ready()
+    channel.sessionEnded('w', 's1')
     await expect(channel.send('w', { messageId: 'x', kind: 'note', body: 'b' })).rejects.toThrow()
-    // 다음 10초를 기다리지 않고 바로 묻는다.
+    h.clock.advance(5_000)
+    await answered()
     await until('다시 연결', () => channel.detail('w') === 'connected', 5000)
     channel.sessionEnded('w', 's1')
     await bridge.call('ack', { message_id: '없음' })
     expect(channel.detail('w')).toBe('connected')
+  })
+
+  test('SessionEnd 앞에 보낸 ping의 답은 5초 뒤에 와도 세지 않는다', async () => {
+    const bridge = await ready('i1', 's1', 'w', { autoPong: false })
+    const pings: Buffer[] = []
+    bridge.ws.on('ping', (data) => pings.push(data))
+    ping()
+    channel.sessionEnded('w', 's1')
+    h.clock.advance(5_000)
+    ping()
+    await until('ping 두 번', () => pings.length === 2, 5000)
+    const ponged = vi.spyOn(channel as unknown as { ponged(): void }, 'ponged')
+    bridge.ws.pong(pings[0])
+    await until('늦은 pong', () => ponged.mock.calls.length === 1, 5000)
+    expect(channel.detail('w')).toBe('offline')
+    bridge.ws.pong(pings[1])
+    await until('다시 연결', () => channel.detail('w') === 'connected', 5000)
   })
 
   test('새로 연 세션의 시작은 hello보다 먼저 와도 앞 bridge의 세션을 바꾸지 않고, hello가 바꾼다', async () => {

@@ -17,6 +17,11 @@ import { transition } from '../engine/transition.ts'
 /** 살아 있는지 확인하는 간격. 두 번 답이 없으면 끊으므로 멈춘 세션은 20~30초 뒤에 자리를 내놓는다. */
 const PING_MS = 10_000
 const MAX_MISSED = 2
+/**
+ * SessionEnd 뒤 이만큼은 ping에 답해도 끝난 것으로 본다. /clear와 /exit를 하는 동안 bridge는 살아 있어 바로 답하지만,
+ * 그때 보낸 지시는 어느 세션도 보지 못한다. (자체 결정)
+ */
+const ENDED_MS = 5000
 /** SessionTransport의 5초보다 짧게 둔다. */
 const SEND_MS = 4000
 /** 채널 미등록인 동안 확인 메시지를 다시 보내는 간격. 확인을 받은 턴이 끊겼거나 창의 물음에 뒤늦게 답했을 수 있다. (자체 결정) */
@@ -58,8 +63,8 @@ interface Conn {
     state: Exclude<SessionState, 'offline'>
     /** ack를 기다리는 확인 메시지. sentAt은 마지막으로 보낸 때다. */
     probe?: { id: string; sentAt: number }
-    /** SessionEnd가 왔다. 곧 끊기거나 새 세션이 시작된다. */
-    ended?: boolean
+    /** SessionEnd가 온 시각. 곧 끊기거나 새 세션이 시작된다. mark는 ENDED_MS 뒤에 보낸 ping의 내용이고, pong이 그대로 돌려준다. */
+    ended?: { at: number; mark?: string } | undefined
   }
 }
 
@@ -159,7 +164,7 @@ export class ChannelTransport implements SessionTransport {
     const conn: Conn = { workId, ws: socket, allowed, open: true, missed: 0, waited: 0 }
     this.conns.add(conn)
     socket.on('message', (data, isBinary) => this.guard(conn, () => this.receive(conn, isBinary ? undefined : String(data))))
-    socket.on('pong', () => this.guard(conn, () => this.ponged(conn)))
+    socket.on('pong', (data) => this.guard(conn, () => this.ponged(conn, String(data))))
     socket.on('close', () => this.drop(conn))
   }
 
@@ -225,21 +230,25 @@ export class ChannelTransport implements SessionTransport {
         if (conn.missed >= MAX_MISSED) return this.drop(conn, 'cut')
         if (!conn.session && ++conn.waited >= MAX_MISSED) return this.drop(conn, SESSION_CLOSE.noHello)
         conn.missed++
-        conn.ws.ping()
+        const ended = conn.session?.ended
+        const now = this.ctx.clock.now()
+        if (ended && now - ended.at >= ENDED_MS) ended.mark ??= `ended ${now}`
+        conn.ws.ping(ended?.mark)
         this.checkProbe(conn)
       })
     }
   }
 
-  private ponged(conn: Conn): void {
+  private ponged(conn: Conn, data: string): void {
     conn.missed = 0
-    this.alive(conn)
+    const mark = conn.session?.ended?.mark
+    if (mark !== undefined && data === mark) this.alive(conn)
   }
 
   /** SessionEnd 뒤에도 답한다. 끝난 것은 같은 id를 쓴 다른 창이거나, 새 세션의 시작을 놓친 것이다. */
   private alive(conn: Conn): void {
     if (!conn.session?.ended) return
-    conn.session.ended = false
+    conn.session.ended = undefined
     this.settle(conn.workId)
   }
 
@@ -443,19 +452,17 @@ export class ChannelTransport implements SessionTransport {
     if (!conn?.session) return
     const changed = conn.session.sessionId !== sessionId
     conn.session.sessionId = sessionId
-    conn.session.ended = false
+    conn.session.ended = undefined
     // 앞 세션이 받은 확인은 새 세션의 대화에 없다.
     if (changed) this.repeatProbe(conn)
     this.settle(workId)
   }
 
-  /** 지금 세션의 끝이면 연결이 끊기거나 새 세션이 시작될 때까지 보내지 않는다. */
+  /** 지금 세션의 끝이면 새 세션이 시작되거나, 이 세션이 요청이나 ENDED_MS 뒤의 pong으로 살아 있음을 보일 때까지 보내지 않는다. */
   sessionEnded(workId: string, sessionId: string): void {
     const conn = this.links.get(workId)
     if (conn?.session?.sessionId !== sessionId) return
-    conn.session.ended = true
-    // 같은 id를 쓴 다른 창의 끝이면 곧 답이 와서 풀린다.
-    conn.ws.ping()
+    conn.session.ended = { at: this.ctx.clock.now() }
     this.settle(workId)
   }
 
