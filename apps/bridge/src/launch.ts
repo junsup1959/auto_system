@@ -31,6 +31,8 @@ const DENIED_TOOLS = [
   'mcp__claude-artifacts__*', 'mcp__claude-in-chrome__*', 'mcp__plugin_claude-platform_docs__*',
   // MCP 도구를 모두 물려받는 내장 서브에이전트. bridge 도구는 서브에이전트에 주지 않는다(4장).
   'Agent(general-purpose)', 'Agent(claude)', 'Agent(Explore)', 'Agent(Plan)', 'Agent(fork)',
+  // 업무와 상관없이 토큰만 쓰는 내장 서브에이전트. web-fetch는 남긴다. 세션에 WebFetch가 없을 때 대신 웹을 읽고, bridge 도구는 받지 않는다.
+  'Agent(claude-code-guide)', 'Agent(statusline-setup)',
   'Bash(git push *)',
 ]
 
@@ -105,6 +107,8 @@ export function buildLaunch(input: LaunchInput): { args: string[]; settings: Set
     disableClaudeAiConnectors: true,
     disableBundledSkills: true,
     enableArtifact: false,
+    // 도구를 거부해도 내장 플러그인의 안내문은 문맥에 들어온다. 다른 플러그인의 설정과는 키마다 합쳐진다.
+    enabledPlugins: { 'claude-platform@builtin': false },
     env: {
       CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: String(maxSubagents),
       CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1',

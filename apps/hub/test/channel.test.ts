@@ -480,7 +480,10 @@ describe('도구 호출', () => {
     for (const [tool, args] of [
       ['ack', { message_id: instruction.meta.message_id }], ['request_decision', question],
     ] as const) {
-      expect(await bridge.call(tool, args, tool)).toMatchObject({ ok: true })
+      const first = await bridge.call(tool, args, tool)
+      expect(first).toMatchObject({ ok: true })
+      // 터미널에 쓴 답은 Hub에 오지 않으므로, 어디서 답하는지 세션이 알아야 한다.
+      if (tool === 'request_decision') expect(first.text).toContain('Hub(웹)')
       const before = h.db.prepare('SELECT state FROM messages UNION ALL SELECT state FROM approvals').all()
       await restart()
       expect(await bridge.call(tool, args, tool)).toMatchObject({ ok: true })

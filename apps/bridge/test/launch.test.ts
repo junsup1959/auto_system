@@ -53,6 +53,7 @@ test('설정', () => {
   const { settings } = buildLaunch(INPUT)
   expect(settings).toMatchObject({
     crossSessionInbound: 'refuse', disableClaudeAiConnectors: true, disableBundledSkills: true, enableArtifact: false,
+    enabledPlugins: { 'claude-platform@builtin': false },
     env: {
       CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: '3', CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: '1', CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: '0',
       CLAUDE_CODE_FORK_SUBAGENT: '0',
@@ -67,7 +68,10 @@ test('설정', () => {
     'SavePlugin', 'PushNotification', 'CronCreate', 'CronDelete', 'CronList', 'Workflow',
     'mcp__claude-artifacts__*', 'mcp__claude-in-chrome__*', 'mcp__plugin_claude-platform_docs__*',
     'Agent(general-purpose)', 'Agent(claude)', 'Agent(Explore)', 'Agent(Plan)', 'Agent(fork)',
+    'Agent(claude-code-guide)', 'Agent(statusline-setup)',
   ]))
+  // 세션에는 WebFetch가 없어 웹 페이지를 이 내장 서브에이전트로 읽는다.
+  expect(deny).not.toContain('Agent(web-fetch)')
   expect(new Set(deny).size).toBe(deny.length)
   // 링크로 적은 운영 폴더는 실제 위치도 막는다.
   const linked = buildLaunch({ ...INPUT, realRoot: 'D:\\real', realClaudeDir: 'E:\\w\\.claude' }).settings.permissions.deny

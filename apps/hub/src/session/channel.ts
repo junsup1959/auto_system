@@ -41,7 +41,7 @@ const PROBE = '이 세션이 채널의 메시지를 받는지 Hub가 확인하�
 const DONE: Record<ToolName, string> = {
   ack: '수신을 확인했습니다',
   reply: '답을 사용자에게 남겼습니다. 단계의 완료 보고나 승인 요청으로 세지 않습니다',
-  request_decision: '질문을 등록했습니다. 답은 채널로 옵니다. 답이 올 때까지 이 단계를 더 하지 마세요',
+  request_decision: '질문을 등록했습니다. 사용자는 Hub(웹)에서 답하고, 그 답이 채널로 옵니다. 터미널에 답하라고 하지 마세요. 답이 올 때까지 이 단계를 더 하지 마세요',
   complete_step: '완료 보고를 받았습니다',
   fail_step: '실패 보고를 받았습니다',
 }
