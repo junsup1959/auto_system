@@ -2,6 +2,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { isIPv6 } from 'node:net'
 import { setImmediate } from 'node:timers/promises'
+import { MAX_NAME, MAX_PASSWORD } from '@hub/protocol'
 import { appendEvent } from '../db/events.ts'
 import { type Ctx, writeTx } from '../db/lease.ts'
 import { NotFound, Refused } from '../errors.ts'
@@ -9,9 +10,8 @@ import { DUMMY_HASH, hashPassword, verifyPassword } from './password.ts'
 import { base32Decode, matchTotp } from './totp.ts'
 
 export const MIN_PASSWORD = 12
-/** 로그인 요청이 받는 길이. 더 긴 것을 저장하면 로그인할 수 없다. */
-export const MAX_PASSWORD = 1024
-export const MAX_NAME = 100
+// 로그인 요청의 규격이 받는 길이와 같다. 더 긴 것을 저장하면 로그인할 수 없다.
+export { MAX_NAME, MAX_PASSWORD }
 const SESSION_MS = 14 * 24 * 3600_000
 /** 실패를 세는 시간 */
 const WINDOW_MS = 15 * 60_000

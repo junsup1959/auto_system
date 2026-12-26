@@ -1,7 +1,7 @@
 # 인터페이스 다이어그램
 
 최종 수정일: 2026-12-26
-변경 요약: HTTP 서버의 경계(`api/`), 설정 파일, 로그인 모듈(`auth/`), 사용자 만들기 명령, `config.ts`를 더했다.
+변경 요약: API 경로(`api/works.ts`, `runs.ts`)와 그 규격(`api.ts`)을 더했다. 앞서 HTTP 서버의 경계, 설정 파일, 로그인 모듈을 더했다.
 
 실행할 수 있는 것은 Runner 프로세스와 사용자 만들기 명령뿐이고 Hub 쪽은 아직 라이브러리다(시험용 Hub 프로세스는 아래 "실제 프로세스로 하는 시험"). 그림에서 점선 상자와 "아직 없음"은 구현하지 않은 경계다. 함수와 값의 형식은 [interface-spec.md](interface-spec.md), 상태와 규칙은 [process-spec.md](process-spec.md)에 있다.
 
@@ -18,6 +18,7 @@ flowchart TB
     states["states.ts<br/>상태 이름"]
     ports["ports.ts<br/>JobRunner, SessionTransport, Clock"]
     wire["runner.ts<br/>IPC 규격, pipe 이름, 토큰 위치"]
+    apiSchema["api.ts<br/>HTTP API의 본문과 응답 규격"]
   end
 
   subgraph hub["apps/hub (@hub/hub)"]
@@ -39,6 +40,7 @@ flowchart TB
     auth["auth/auth.ts, password.ts, totp.ts<br/>로그인, 세션, 시도 제한"]
     config["config.ts<br/>설정, 운영 폴더의 경로"]
     api["api/server.ts, boundary.ts<br/>Host, Origin, 로그인 확인, 오류 응답<br/>로그인, 상태 확인 주소"]
+    routes["api/works.ts, runs.ts, parse.ts<br/>API 경로, 본문 검증"]
   end
 
   subgraph runnerPkg["apps/runner (@hub/runner): Runner 프로세스"]
@@ -72,6 +74,9 @@ flowchart TB
   host -.-> api
   host -.-> auth & config
   api --> auth & db & errors & works & handler
+  api --> routes
+  routes --> engine & works & transition & store & errors & apiSchema
+  api & auth --> apiSchema
   createUser --> auth & config & db
   auth --> db & errors
   config --> wire & definition & store & errors

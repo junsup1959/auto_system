@@ -5,8 +5,8 @@ import { dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import {
-  activationProblems, isInsidePath, jobIdSchema, parseDefinition, type Problem, usesGitWorkspace, type WorkDefinition,
-  type WorkStatus,
+  activationProblems, isInsidePath, jobIdSchema, MAX_ID, parseDefinition, type Problem, type Project, renameDefinition,
+  usesGitWorkspace, type Validation, waitsFor, type Work, type WorkDefinition, type WorkStatus,
 } from '@hub/protocol'
 import { type ArtifactStore, resolveInside } from '../artifacts/store.ts'
 import { appendEvent } from '../db/events.ts'
@@ -85,6 +85,7 @@ function check(yaml: string, files: WorkFiles): Content {
     if (!content.isWellFormed()) problems.push({ path: `files.${key}`, message: 'UTF-8로 저장할 수 없는 글자가 있습니다' })
     normalized[path] = content
   }
+  if (parsed.value.id.length > MAX_ID) problems.push({ path: 'id', message: `업무 ID는 ${MAX_ID}자까지입니다` })
   if (!isInsidePath(parsed.value.id)) problems.push({ path: 'id', message: '폴더 이름으로 쓸 수 없는 ID입니다' })
   if (problems.length > 0) throw new InvalidDefinition(problems)
   return { def: parsed.value, yaml, files: normalized }
@@ -153,6 +154,15 @@ function assertNotLink(path: string): void {
 
 type Commit = typeof commitAll
 
+/** 영구 삭제하지 않은 업무의 요약 */
+const SUMMARY = `SELECT id, project_id AS projectId, type, lifetime, name, status, priority, current_version AS version,
+  restart_required AS restartRequired, automation_level AS automationLevel, data_policy AS dataPolicy, trashed_at AS trashedAt
+  FROM works WHERE purged_at IS NULL`
+const toWork = (row: Omit<Work, 'restartRequired'> & { restartRequired: number }): Work => ({
+  ...row,
+  restartRequired: row.restartRequired !== 0,
+})
+
 /** 영구 삭제에서 지우지 못한 것. 파일을 막고 있는 것이 풀리면 purgeExpired가 마저 지운다. */
 export interface Remaining {
   path: string
@@ -194,6 +204,108 @@ export class Works {
     }
     this.artifacts = artifacts
     this.commitStep = commit
+  }
+
+  projects(): Project[] {
+    return this.ctx.db.prepare('SELECT id, name FROM projects ORDER BY id').all() as Project[]
+  }
+
+  createProject({ id, name }: Project): void {
+    writeTx(this.ctx, () => {
+      if (this.ctx.db.prepare('SELECT 1 FROM projects WHERE id = ?').get(id)) throw new Refused(`이미 있는 프로젝트입니다: ${id}`)
+      this.ctx.db.prepare('INSERT INTO projects (id, name) VALUES (?, ?)').run(id, name)
+      appendEvent(this.ctx.db, { type: 'projects.created', payload: { id } }, this.ctx.clock.now())
+    })
+  }
+
+  /** 정의가 등록하지 않은 프로젝트를 가리키면 그 문제. API가 오타로 프로젝트가 늘지 않게 하는 데 쓴다. */
+  unregisteredProject(yaml: string): Problem[] {
+    const parsed = parseDefinition(yaml)
+    if (!parsed.ok || this.ctx.db.prepare('SELECT 1 FROM projects WHERE id = ?').get(parsed.value.project)) return []
+    return [{ path: 'project', message: '등록되지 않은 프로젝트입니다' }]
+  }
+
+  /** 휴지통의 것을 포함한 업무 목록 */
+  list(): Work[] {
+    return (this.ctx.db.prepare(`${SUMMARY} ORDER BY priority DESC, id`).all() as Parameters<typeof toWork>[0][]).map(toWork)
+  }
+
+  /** 없거나 영구 삭제했으면 NotFound */
+  summary(workId: string): Work {
+    this.work(workId)
+    return toWork(this.ctx.db.prepare(`${SUMMARY} AND id = ?`).get(workId) as Parameters<typeof toWork>[0])
+  }
+
+  /** 새 버전부터 */
+  versions(workId: string): { version: number; current: boolean }[] {
+    const { current_version } = this.work(workId)
+    const all = this.ctx.db.prepare('SELECT version FROM work_versions WHERE work_id = ? ORDER BY version DESC').pluck().all(workId)
+    return (all as number[]).map((version) => ({ version, current: version === current_version }))
+  }
+
+  /** 영구 삭제한 업무의 id면 NotFound. 아직 없는 id는 괜찮다. */
+  assertNotPurged(workId: string): void {
+    if (this.row(workId)) this.work(workId)
+  }
+
+  /** 정의의 id가 workId와 다르면 그 문제 */
+  definitionIdProblem(yaml: string, workId: string): Problem[] {
+    const parsed = parseDefinition(yaml)
+    return !parsed.ok || parsed.value.id === workId ? [] : [{ path: 'id', message: '업무 ID는 바꿀 수 없습니다' }]
+  }
+
+  /** 저장한 그대로의 정의와 파일. 이 버전이 해석하지 못하는 정의도 읽는다. 그래야 고칠 수 있다. */
+  read(workId: string, version: number): { yaml: string; files: WorkFiles } {
+    this.work(workId)
+    const hash = this.ctx.db
+      .prepare('SELECT files_hash FROM work_versions WHERE work_id = ? AND version = ?')
+      .pluck()
+      .get(workId, version)
+    if (hash === undefined) throw new NotFound(`없는 버전입니다: ${workId} ${version}`)
+    const stored = readFolder(this.versionDir(workId, version))
+    if (hashContent(stored) !== hash) throw new Refused(`버전 폴더의 내용이 바뀌었습니다: ${workId} ${version}`)
+    return stored
+  }
+
+  /** 저장하지 않고 검사한다. problems는 저장할 수 없는 것, activation은 저장은 되지만 실행할 수 없는 것이다. */
+  validate(yaml: string, files: WorkFiles): Validation {
+    try {
+      return { problems: [], activation: runProblems(check(yaml, files)) }
+    } catch (error) {
+      if (!(error instanceof InvalidDefinition)) throw error
+      return { problems: error.problems, activation: [] }
+    }
+  }
+
+  /** 현재 버전을 id와 이름만 바꾼 내용 */
+  copyOf(workId: string, id: string, name: string): { yaml: string; files: WorkFiles } {
+    const { yaml, files } = this.read(workId, this.work(workId).current_version)
+    return { yaml: renameDefinition(yaml, id, name), files }
+  }
+
+  setPriority(workId: string, priority: number): void {
+    writeTx(this.ctx, () => {
+      this.work(workId)
+      this.ctx.db.prepare('UPDATE works SET priority = ? WHERE id = ?').run(priority, workId)
+      this.event('works.priority', workId, { priority })
+    })
+  }
+
+  /** 이 업무가 끝나기를 기다리는(work_done) 업무. 휴지통의 것은 뺀다. */
+  waitingFor(workId: string): { id: string; name: string }[] {
+    const others = this.ctx.db
+      .prepare(
+        `SELECT w.id, w.name, v.definition FROM works w JOIN work_versions v ON v.work_id = w.id AND v.version = w.current_version
+         WHERE w.purged_at IS NULL AND w.status <> 'trashed' AND w.id <> ? ORDER BY w.id`,
+      )
+      .all(workId) as { id: string; name: string; definition: string }[]
+    return others.filter((w) => waitsFor(w.definition, workId)).map(({ id, name }) => ({ id, name }))
+  }
+
+  /** 일시정지한 업무를 다시 켠다. */
+  resume(workId: string): void {
+    if (this.work(workId).status !== 'paused') throw new Refused(`일시정지한 업무가 아닙니다: ${workId}`)
+    this.setStatus(workId, 'active')
   }
 
   create(yaml: string, files: WorkFiles): { workId: string; version: number } {
@@ -291,6 +403,10 @@ export class Works {
           .get(workId)
         if (open) throw new Refused(`진행 중인 실행이 있어 보관할 수 없습니다: ${workId}`)
       }
+      if (to === 'trashed') {
+        const waiting = this.waitingFor(workId).map((w) => w.id)
+        if (waiting.length > 0) throw new Refused(`이 업무를 기다리는 업무가 있어 삭제할 수 없습니다: ${waiting.join(', ')}`)
+      }
       transition(this.ctx, 'work', workId, to)
       if (to === 'trashed') {
         db.prepare('UPDATE work_tokens SET revoked_at = ? WHERE work_id = ? AND revoked_at IS NULL').run(clock.now(), workId)
@@ -298,9 +414,11 @@ export class Works {
     })
   }
 
+  /** 휴지통의 업무는 지우기 전 상태로, 보관한 업무는 검사를 거쳐 활성으로 되돌린다. */
   restore(workId: string): void {
     const { status, trashed_from } = this.work(workId)
-    if (status !== 'trashed') throw new Refused(`휴지통에 있는 업무가 아닙니다: ${workId}`)
+    if (status === 'archived') return this.setStatus(workId, 'active')
+    if (status !== 'trashed') throw new Refused(`휴지통에 있거나 보관한 업무가 아닙니다: ${workId}`)
     writeTx(this.ctx, () => transition(this.ctx, 'work', workId, trashed_from!))
   }
 
@@ -462,13 +580,7 @@ export class Works {
 
   /** 저장한 뒤 바뀌지 않았는지 확인하고 읽는다. */
   private readVersion(workId: string, version: number): Content {
-    const hash = this.ctx.db
-      .prepare('SELECT files_hash FROM work_versions WHERE work_id = ? AND version = ?')
-      .pluck()
-      .get(workId, version)
-    if (hash === undefined) throw new NotFound(`없는 버전입니다: ${workId} ${version}`)
-    const stored = readFolder(this.versionDir(workId, version))
-    if (hashContent(stored) !== hash) throw new Refused(`버전 폴더의 내용이 바뀌었습니다: ${workId} ${version}`)
+    const stored = this.read(workId, version)
     return check(stored.yaml, stored.files)
   }
 

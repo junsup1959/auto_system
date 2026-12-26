@@ -180,7 +180,7 @@ function onCommit(db: Db, after: () => void): void {
       after()
       return result
     }
-    return { immediate }
+    return { immediate, deferred: tx.deferred }
   }) as unknown as Db['transaction']
 }
 

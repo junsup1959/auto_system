@@ -1,11 +1,10 @@
 // Hub의 HTTP 서버. 경로를 부르기 전의 검사와 오류의 답을 한곳에서 한다.
 import { randomUUID } from 'node:crypto'
 import { type IncomingMessage, type ServerResponse, STATUS_CODES } from 'node:http'
-import type { Problem } from '@hub/protocol'
+import { emptyBodySchema, loginBodySchema, type Me, type Problem } from '@hub/protocol'
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
-import { z } from 'zod'
 import type { ArtifactStore } from '../artifacts/store.ts'
-import { type Auth, MAX_NAME, MAX_PASSWORD, type Session } from '../auth/auth.ts'
+import type { Auth, Session } from '../auth/auth.ts'
 import type { Settings } from '../config.ts'
 import { type Ctx, LeaseLostError } from '../db/lease.ts'
 import type { Engine } from '../engine/engine.ts'
@@ -13,6 +12,9 @@ import { UnsupportedStep } from '../engine/steps/handler.ts'
 import { NotFound, Refused } from '../errors.ts'
 import { InvalidDefinition, VersionConflict, type Works } from '../works/works.ts'
 import { checkRequest, clientIp, sessionCookie } from './boundary.ts'
+import { BadRequest, parseBody } from './parse.ts'
+import { runRoutes } from './runs.ts'
+import { workRoutes } from './works.ts'
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -48,38 +50,9 @@ interface ErrorBody {
 const BODY_LIMIT = 1024 * 1024
 /** 요청 하나를 다 받는 시간. Fastify의 기본값은 제한이 없는 것이다. */
 const REQUEST_TIMEOUT_MS = 60_000
-const MAX_PROBLEMS = 20
 /** Node가 checkContinue를 부를 때 쓰는 식과 같다. */
 const CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i
 const HEADERS = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' }
-
-/** 요청의 형식이 틀렸다. */
-class BadRequest extends Error {
-  readonly problems: Problem[]
-
-  constructor(problems: Problem[]) {
-    super('요청 형식이 맞지 않습니다')
-    this.problems = problems
-  }
-}
-
-/** 받은 값과 모르는 키의 이름은 답에 옮기지 않는다. 비밀번호를 잘못 넣은 것일 수 있다. */
-function parseBody<T>(schema: z.ZodType<T>, body: unknown): T {
-  const parsed = schema.safeParse(body, { error: z.locales.ko().localeError })
-  if (parsed.success) return parsed.data
-  throw new BadRequest(parsed.error.issues.slice(0, MAX_PROBLEMS).map((issue) => ({
-    path: issue.path.join('.'),
-    message: issue.code === 'unrecognized_keys' ? '모르는 키가 있습니다' : issue.message,
-  })))
-}
-
-/** 이모지도 한 글자로 센다. Auth가 세는 방법과 같다. */
-const chars = (max: number) => z.string().min(1).refine((s) => [...s].length <= max, `${max}자까지 쓸 수 있습니다`)
-const loginSchema = z.strictObject({
-  name: chars(MAX_NAME),
-  password: chars(MAX_PASSWORD),
-  code: z.string().regex(/^[0-9]{6}$/, '숫자 6자리여야 합니다'),
-})
 
 /** 사용자가 고치거나 기다릴 수 있는 오류의 답. 나머지는 undefined이고 내부 오류다. */
 function explain(error: unknown): { status: number; body: ErrorBody } | undefined {
@@ -197,7 +170,7 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
   })
 
   app.post('/api/auth/login', async (request, reply) => {
-    const credentials = parseBody(loginSchema, request.body)
+    const credentials = parseBody(loginBodySchema, request.body)
     const result = await auth.login({ ...credentials, ip: clientIp(request.raw) })
     if (result.ok) {
       const maxAgeSec = Math.floor((result.expiresAt - ctx.clock.now()) / 1000)
@@ -206,5 +179,13 @@ export function buildServer(deps: ServerDeps): FastifyInstance {
     if (result.reason === 'invalid') return reply.code(401).send({ error: '이름, 비밀번호, 코드 중에 맞지 않는 것이 있습니다' })
     return reply.header('retry-after', result.retryAfterSec ?? 1).code(429).send({ error: '로그인 시도가 많습니다. 잠시 뒤 다시 하세요' })
   })
+  app.get('/api/me', async (request): Promise<Me> => ({ name: request.session!.name, expiresAt: request.session!.expiresAt }))
+  app.post('/api/auth/logout', async (request, reply) => {
+    parseBody(emptyBodySchema, request.body)
+    auth.logout(request.session!.sessionId)
+    return reply.header('set-cookie', sessionCookie('', 0)).code(204).send()
+  })
+  workRoutes(app, deps)
+  runRoutes(app, deps)
   return app
 }

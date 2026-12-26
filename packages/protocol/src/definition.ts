@@ -288,6 +288,25 @@ export function usesGitWorkspace(yamlText: string): boolean {
   }
 }
 
+/** 저장해 둔 정의가 workId가 끝나기를 기다리는가(work_done 트리거). 해석할 수 없으면 아니라고 본다. */
+export function waitsFor(yamlText: string, workId: string): boolean {
+  try {
+    const { triggers } = (YAML.parse(yamlText, { logLevel: 'error' }) ?? {}) as { triggers?: unknown }
+    return Array.isArray(triggers) && triggers.some((t) => t?.kind === 'work_done' && t.work === workId)
+  } catch {
+    return false
+  }
+}
+
+/** 복제할 정의의 id와 이름을 바꾼다. 주석은 남는다. 읽을 수 없으면 그대로 돌려줘 저장할 때 걸리게 한다. */
+export function renameDefinition(yamlText: string, id: string, name: string): string {
+  const doc = YAML.parseDocument(yamlText, { logLevel: 'error' })
+  if (doc.errors.length > 0 || !YAML.isMap(doc.contents)) return yamlText
+  doc.set('id', id)
+  doc.set('name', name)
+  return doc.toString({ lineWidth: 0 })
+}
+
 export function activationProblems(def: WorkDefinition): Problem[] {
   const problems: Problem[] = []
   const report = (path: string, feature: string) =>

@@ -1,0 +1,164 @@
+// Hub의 HTTP API가 받고 주는 모양. 화면(1-5)도 함께 쓰므로 zod와 타입만 가져온다.
+import { z } from 'zod'
+
+export const MAX_NAME = 100
+export const MAX_PASSWORD = 1024
+/** 업무와 프로젝트 id의 길이. 업무 id는 폴더 이름이고 주소의 한 조각이다. */
+export const MAX_ID = 100
+/** 실행에 함께 보내는 지시 */
+export const MAX_REQUEST = 10_000
+export const MAX_IDEMPOTENCY_KEY = 100
+
+/** 이모지도 한 글자로 센다. Auth가 세는 방법과 같다. */
+const chars = (max: number) => z.string().min(1).refine((s) => [...s].length <= max, `${max}자까지 쓸 수 있습니다`)
+const version = z.int().positive()
+const workFiles = z.record(z.string(), z.string())
+
+// 요청 본문. 모르는 키는 거절한다.
+
+/** 본문이 없는 요청. 빈 객체까지만 받는다. */
+export const emptyBodySchema = z.strictObject({}).optional()
+export const loginBodySchema = z.strictObject({
+  name: chars(MAX_NAME),
+  password: chars(MAX_PASSWORD),
+  code: z.string().regex(/^[0-9]{6}$/, '숫자 6자리여야 합니다'),
+})
+export const projectBodySchema = z.strictObject({
+  id: chars(MAX_ID).regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/, '영문, 숫자, _, -만 쓸 수 있습니다'),
+  name: chars(MAX_NAME),
+})
+export const createWorkBodySchema = z.strictObject({ yaml: z.string(), files: workFiles.default({}) })
+export const updateWorkBodySchema = z.strictObject({ baseVersion: version, yaml: z.string(), files: workFiles.default({}) })
+export const validateBodySchema = createWorkBodySchema
+export const priorityBodySchema = z.strictObject({ priority: z.int() })
+/** id의 규칙은 업무 정의의 것이다. 틀리면 저장할 때 알린다. */
+export const duplicateBodySchema = z.strictObject({ id: z.string().min(1), name: chars(MAX_NAME) })
+export const revertBodySchema = z.strictObject({ baseVersion: version })
+export const startRunBodySchema = z.strictObject({ request: chars(MAX_REQUEST).optional() })
+/** 판정한 사람(by)과 경로(via)는 Hub가 정한다. */
+export const decisionBodySchema = z.strictObject({
+  verdict: z.enum(['approve', 'changes', 'reject']),
+  reason: z.string().optional(),
+  artifactHash: z.string().min(1),
+})
+export const resolveBodySchema = z.strictObject({ outcome: z.enum(['succeeded', 'failed']) })
+
+// 응답. 상태 이름은 새 버전이 더 쓸 수 있어(16.4) 글자로 받는다.
+
+const problemSchema = z.object({ path: z.string(), message: z.string() })
+export const errorSchema = z.object({ error: z.string(), problems: z.array(problemSchema).optional() })
+export const meSchema = z.object({ name: z.string(), expiresAt: z.number() })
+export const projectSchema = z.object({ id: z.string(), name: z.string() })
+export const projectsSchema = z.object({ projects: z.array(projectSchema) })
+export const workSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  type: z.string(),
+  lifetime: z.string(),
+  name: z.string(),
+  status: z.string(),
+  priority: z.number(),
+  version,
+  restartRequired: z.boolean(),
+  automationLevel: z.string(),
+  dataPolicy: z.string(),
+  trashedAt: z.number().nullable(),
+})
+export const worksSchema = z.object({ works: z.array(workSchema) })
+export const workDetailSchema = z.object({ work: workSchema, yaml: z.string(), files: workFiles })
+export const savedSchema = z.object({ workId: z.string(), version })
+export const validationSchema = z.object({ problems: z.array(problemSchema), activation: z.array(problemSchema) })
+export const deleteImpactSchema = z.object({
+  openRuns: z.number(),
+  records: z.number(),
+  waiting: z.array(projectSchema),
+})
+export const purgeResultSchema = z.object({ remaining: z.array(z.object({ path: z.string(), reason: z.string() })) })
+export const versionsSchema = z.object({ versions: z.array(z.object({ version, current: z.boolean() })) })
+export const versionSchema = z.object({ version, yaml: z.string(), files: workFiles })
+export const startedSchema = z.object({ runId: z.string() })
+export const decisionResultSchema = z.object({ applied: z.boolean(), state: z.string() })
+
+export const runSchema = z.object({
+  id: z.string(),
+  workId: z.string(),
+  version,
+  status: z.string(),
+  trigger: z.string(),
+  createdAt: z.number(),
+  startedAt: z.number().nullable(),
+  endedAt: z.number().nullable(),
+})
+const approvalSchema = z.object({
+  id: z.string(),
+  workId: z.string(),
+  runId: z.string().nullable(),
+  stepId: z.string().nullable(),
+  kind: z.string(),
+  state: z.string(),
+  artifactHash: z.string().nullable(),
+  createdAt: z.number(),
+})
+export const snapshotSchema = z.object({
+  projects: z.array(projectSchema),
+  works: z.array(workSchema),
+  runs: z.array(runSchema),
+  approvals: z.array(approvalSchema),
+  /** true면 실행이나 승인이 더 있는데 새 것부터 잘라 보냈다. */
+  more: z.boolean(),
+  /** 여기까지의 이벤트가 반영돼 있다. */
+  seq: z.number(),
+})
+export const runDetailSchema = z.object({
+  run: runSchema.extend({ request: z.string().nullable() }),
+  steps: z.array(
+    z.object({
+      id: z.string(),
+      key: z.string(),
+      kind: z.string(),
+      status: z.string(),
+      attempt: z.number(),
+      result: z.unknown(),
+      feedback: z.string().nullable(),
+      startedAt: z.number().nullable(),
+      endedAt: z.number().nullable(),
+    }),
+  ),
+  jobs: z.array(
+    z.object({
+      id: z.string(),
+      state: z.string(),
+      exitCode: z.number().nullable(),
+      startedAt: z.number().nullable(),
+      endedAt: z.number().nullable(),
+    }),
+  ),
+  artifacts: z.array(z.object({ id: z.string(), stepId: z.string(), name: z.string(), sha256: z.string(), version: z.number() })),
+  approvals: z.array(
+    approvalSchema.extend({
+      reason: z.string().nullable(),
+      decidedBy: z.string().nullable(),
+      decidedAt: z.number().nullable(),
+      /** 보여 주고 판정받는 것. damaged가 있으면 그 사본을 보여 줄 수 없다. */
+      shown: z.array(z.object({ name: z.string(), sha256: z.string(), damaged: z.string().optional() })),
+    }),
+  ),
+  messages: z.array(
+    z.object({ id: z.string(), stepId: z.string().nullable(), direction: z.string(), state: z.string(), sentAt: z.number().nullable() }),
+  ),
+  /** 마지막 것들. 오래된 것부터다. */
+  events: z.array(z.object({ seq: z.number(), type: z.string(), payload: z.unknown(), createdAt: z.number() })),
+  moreEvents: z.boolean(),
+})
+
+export type ApiError = z.infer<typeof errorSchema>
+export type Me = z.infer<typeof meSchema>
+export type Project = z.infer<typeof projectSchema>
+export type Work = z.infer<typeof workSchema>
+export type WorkDetail = z.infer<typeof workDetailSchema>
+export type Saved = z.infer<typeof savedSchema>
+export type Validation = z.infer<typeof validationSchema>
+export type DeleteImpact = z.infer<typeof deleteImpactSchema>
+export type Run = z.infer<typeof runSchema>
+export type Snapshot = z.infer<typeof snapshotSchema>
+export type RunDetail = z.infer<typeof runDetailSchema>

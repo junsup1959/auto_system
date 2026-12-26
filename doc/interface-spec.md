@@ -1,9 +1,9 @@
 # 인터페이스 정의서
 
 최종 수정일: 2026-12-26
-변경 요약: HTTP 공통 규칙(Host, Origin, 로그인, 오류 응답)과 로그인, 내부 상태 확인 주소, 설정 파일 `settings.yaml`을 더했다. 로그인 함수 `Auth`와 사용자 만들기 명령, `hubPaths`, `releaseLease`도 이번 단계에서 더했다.
+변경 요약: 프로젝트, 업무, 실행, 승인, 산출물, snapshot의 HTTP API와 그 규격(`api.ts`), `Works`의 조회와 복제 함수를 더했다. 내부 주소와 Host, Origin, `Expect` 검사를 좁혔다. 앞서 HTTP 공통 규칙, 로그인, 설정 파일 `settings.yaml`, `Auth`, `hubPaths`, `releaseLease`를 더했다.
 
-지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. HTTP 서버를 만드는 `buildServer`는 있지만 이를 여는 프로세스는 없고, 주소는 로그인과 상태 확인뿐이다. 나머지 API, WebSocket, bridge 도구, hook은 아직 없다.
+지금 구현된 것은 `packages/protocol`(`@hub/protocol`)과 `apps/hub`(`@hub/hub`)의 DB 계층, 상태 전이 함수, 업무 관리, 실행 엔진(`script`, `check`, `agent`, `approval` 단계와 `action`의 `file.publish`), Runner에 요청하는 `RunnerClient`다. `apps/runner`(`@hub/runner`)에는 실행할 프로그램과 명령줄, 환경 변수를 만드는 함수, 작업을 실행하는 `Jobs`, 요청을 받는 Runner 프로세스(`main.ts`)가 있다. Hub 프로세스와 Runner를 자동으로 띄우는 프로세스는 아직 없다. `agent`의 지시와 보고는 함수만 있고 실제 세션과 잇는 구현은 없다. HTTP 서버를 만드는 `buildServer`와 그 API는 있지만 이를 여는 프로세스는 없다. 지시 보내기(`/api/works/:id/messages`), WebSocket, bridge 도구, hook은 아직 없다.
 
 ## 업무 정의 (work.yaml)
 
@@ -141,6 +141,51 @@
 | `POST /api/auth/login` | `{ name(1~100자), password(1~1024자), code(숫자 6자리) }` | 204와 `Set-Cookie: __Host-hub=<값>; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<남은 초>` | 형식이 틀리면 400(시도로 세지 않음), 정보가 틀리면 401, 막혔으면 429 |
 | `GET /internal/health` | | 200 `{ "ok": true }`. 프로세스가 요청에 답할 수 있다는 뜻이다 | |
 | `GET /internal/ready` | | 200 `{ "ok": true }` | `deps.ready()`가 문제를 알리면 503과 `problems`(`path`는 `runner` 같은 문제의 위치) |
+
+### API
+
+원본은 `apps/hub/src/api/works.ts`, `runs.ts`이고, 본문과 응답의 모양은 `packages/protocol/src/api.ts`의 zod 스키마다. 이 파일은 zod와 타입만 가져와 화면도 `@hub/protocol/api`로 쓸 수 있다. 응답의 상태 이름은 새 버전이 더 쓸 수 있어 글자로 정했다.
+
+- 모두 로그인이 필요하고, 위 "HTTP 공통 규칙"의 오류를 쓴다. 아래 "거절"은 그 요청에서 주로 나는 것이다.
+- 본문이 없는 `POST`는 본문을 생략하거나 `{}`를 보낸다. `application/json`이라고 하고 빈 본문을 보내면 400이다.
+- 영구 삭제한 업무와 그 아래의 것(실행, 단계, 산출물, 승인, 메시지, 버전)은 어느 주소에서 어느 id로 불러도 404이고, 목록에 나오지 않는다. `:id`, `:v`가 없는 것이어도 404다.
+- 상태를 바꾼 요청만 답하기 전에 `deps.kick()`을 부른다. 거절한 요청, `validate`, 로그인, 로그아웃, 반영되지 않은 승인 판정(`applied: false`)은 부르지 않는다.
+- 업무의 `id`와 프로젝트의 `id`는 100자까지다.
+- 저장해 둔 정의를 이 버전이 읽지 못해 실행 시작이나 승인 판정이 안 되면 400이 아니라 409와 이유다.
+
+| 요청 | 본문 | 성공 | 거절 |
+|---|---|---|---|
+| `GET /api/me` | | 200 `{ name, expiresAt }` | |
+| `POST /api/auth/logout` | 없음 | 204. 이 로그인만 끊고 `Set-Cookie`(`Max-Age=0`)로 쿠키를 지운다 | |
+| `GET /api/snapshot` | | 200 `{ projects, works, runs, approvals, more, seq }`. 한 읽기 트랜잭션에서 읽는다. `works`는 휴지통 포함. `runs`는 끝나지 않은 실행과 업무마다 마지막 실행, `approvals`는 대기 중인 것. 둘 다 새 것부터 500개까지이고 더 있으면 `more: true`. `seq`는 마지막 이벤트 번호 | |
+| `GET /api/projects` | | 200 `{ projects: [{ id, name }] }` | |
+| `POST /api/projects` | `{ id(영문, 숫자, `_`, `-`, 영문이나 숫자로 시작), name(1~100자) }` | 201, 본문 없음. 이벤트 `projects.created` | 이미 있으면 409 |
+| `GET /api/works` | | 200 `{ works }`. 우선순위 높은 것부터, 같으면 id 순 | |
+| `POST /api/works` | `{ yaml, files? }` | 201 `{ workId, version: 1 }`. 초안이다 | 정의가 틀리거나 등록되지 않은 `project`면 400, 쓴 적 있는 id면 409 |
+| `GET /api/works/:id` | | 200 `{ work, yaml, files }`(현재 버전) | 버전 폴더가 바뀌었으면 409 |
+| `PUT /api/works/:id/definition` | `{ baseVersion, yaml, files? }` | 200 `{ workId, version }` | 400(위와 같음), 다른 곳에서 먼저 저장했거나 보관, 휴지통이면 409 |
+| `POST /api/works/:id/validate` | `{ yaml, files? }` | 200 `{ problems, activation }`. 저장하지 않는다. `problems`는 저장할 수 없는 것(주소의 id와 다른 `id`, 등록되지 않은 `project` 포함), `activation`은 실행할 수 없는 것. 아직 없는 id도 받는다 | |
+| `PATCH /api/works/:id` | `{ priority(정수) }` | 204. 이벤트 `works.priority` | |
+| `POST /api/works/:id/duplicate` | `{ id, name }` | 201 `{ workId, version: 1 }`. 현재 버전의 정의에서 `id`, `name`만 바꾼 초안. 주석은 남는다 | `POST /api/works`와 같다 |
+| `POST /api/works/:id/activate` | 없음 | 204 | 검사에 걸리면 400과 `problems`, 할 수 없는 상태면 409 |
+| `POST /api/works/:id/pause` | 없음 | 204 | `active`가 아니면 409 |
+| `POST /api/works/:id/resume` | 없음 | 204 | `paused`가 아니면 409, 검사에 걸리면 400 |
+| `POST /api/works/:id/archive` | 없음 | 204 | 끝나지 않은 실행이 있으면 409 |
+| `POST /api/works/:id/restore` | 없음 | 204. 보관이면 검사를 거쳐 `active`, 휴지통이면 지우기 전 상태 | 그 밖의 상태면 409, 검사에 걸리면 400 |
+| `GET /api/works/:id/delete-impact` | | 200 `{ openRuns, records, waiting: [{ id, name }] }`. 끝나지 않은 실행 수, 영구 삭제해도 남는 외부 반영 기록 수, `work_done`으로 이 업무를 기다리는 업무 | |
+| `DELETE /api/works/:id` | 질의 `permanent`(`true`, `false`) | 204(휴지통) | 초안이나 보관이 아니거나 기다리는 업무가 있으면 409. 모르는 질의는 400 |
+| `DELETE /api/works/:id?permanent=true` | | 200 `{ remaining: [{ path, reason }] }` | 휴지통에 없거나 스크립트가 돌 수 있으면 409 |
+| `GET /api/works/:id/versions` | | 200 `{ versions: [{ version, current }] }`. 새 것부터 | |
+| `GET /api/works/:id/versions/:v` | | 200 `{ version, yaml, files }` | 버전 폴더가 바뀌었으면 409 |
+| `POST /api/works/:id/versions/:v/revert` | `{ baseVersion }` | 200 `{ workId, version }` | `PUT`과 같다 |
+| `POST /api/works/:id/runs` | `{ request?(1~10000자) }`와 헤더 `Idempotency-Key`(1~100자) | 201 `{ runId }`. 같은 키로 다시 보내면 실행은 하나이고 답이 같다 | 키가 없으면 400. `active`가 아니거나 키를 다른 업무나 요청에 썼으면 409 |
+| `GET /api/runs/:id` | | 200 `{ run, steps, jobs, artifacts, approvals, messages, events, moreEvents }`. 이벤트는 마지막 200개를 오래된 것부터 주고, 더 있으면 `moreEvents: true`. 지시의 본문, 작업의 명령, 서버의 파일 경로 필드는 없다(이벤트와 단계 결과의 글에는 있을 수 있다). `artifacts[].name`은 산출물 파일 이름이고 정의를 읽을 수 없으면 단계 id | |
+| `POST /api/runs/:id/cancel` | 없음 | 204 | 끝난 실행이면 409 |
+| `POST /api/runs/:id/resume` | 없음 | 204 | `needs_check`가 아니면 409 |
+| `POST /api/steps/:id/resolve` | `{ outcome: succeeded \| failed }` | 204 | 확정할 수 없으면 409와 이유(Runner가 답한 것 포함) |
+| `POST /api/approvals/:id/decision` | `{ verdict: approve \| changes \| reject, reason?, artifactHash }` | 200 `{ applied, state }`. `by`는 로그인한 사용자, `via`는 `web`으로 Hub가 정한다. 이미 판정했으면 `applied: false`와 그 상태, 해시가 다르면 `applied: false`, `invalidated`이고 새 승인이 생긴다 | `by`, `via`를 넣으면 400. 반려나 수정 요청에 사유가 없으면 409 |
+| `GET /api/artifacts/:id` | | 200 파일. `Content-Type: application/octet-stream`, `Content-Length`, `Content-Disposition: attachment; filename="..."; filename*=UTF-8''...`, `Content-Security-Policy: sandbox`. 보내기 전에 해시를 확인하고 확인한 파일을 그대로 보낸다 | 사본이 없거나 바뀌었으면 409 |
+| `POST /api/messages/:id/resend` | 없음 | 204 | `unconfirmed`가 아니거나 보낼 수 없으면 409 |
 
 ## 내부 인터페이스 (`@hub/protocol`)
 
@@ -354,7 +399,16 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `revert(workId, version, baseVersion)` | 새 버전 번호. 없는 버전이면 `NotFound`, 버전 폴더가 바뀌었으면 `Refused` |
 | `activate(workId)` | `Problem[]`. 비어 있으면 `active`로 바꿨다 |
 | `setStatus(workId, to)` | `to`는 `active`, `paused`, `archived`, `trashed`. `active`의 검사 실패는 `InvalidDefinition` |
-| `restore(workId)` | 휴지통에 없으면 `Refused` |
+| `restore(workId)` | 휴지통의 업무는 지우기 전 상태로, 보관한 업무는 검사를 거쳐 `active`로. 그 밖에는 `Refused` |
+| `resume(workId)` | 일시정지한 업무를 켠다. 아니면 `Refused` |
+| `setPriority(workId, priority)` | 이벤트 `works.priority` |
+| `list()`, `summary(workId)` | 영구 삭제하지 않은 업무의 요약(`Work`). 휴지통 포함 |
+| `versions(workId)`, `read(workId, version)` | 버전 목록, 저장한 그대로의 `{ yaml, files }`. 정의를 해석하지 않는다. 없는 버전은 `NotFound`, 폴더가 바뀌었으면 `Refused` |
+| `validate(yaml, files)` | `{ problems, activation }`. 저장하지 않는다 |
+| `copyOf(workId, id, name)` | 현재 버전에서 `id`, `name`만 바꾼 `{ yaml, files }` |
+| `waitingFor(workId)` | `work_done`으로 이 업무를 기다리는, 휴지통에 없는 업무 |
+| `projects()`, `createProject({ id, name })` | 있는 id면 `Refused` |
+| `unregisteredProject(yaml)`, `definitionIdProblem(yaml, workId)`, `assertNotPurged(workId)` | API가 쓰는 검사. 앞의 둘은 문제 목록 |
 | `purge(workId)` | promise. `{ remaining: { path, reason }[] }`. 비어 있으면 모두 지웠다. 휴지통에 없거나 스크립트가 아직 돌 수 있으면 `Refused`이고 아무것도 지우지 않는다. 지우는 사이에 lease를 잃으면 `LeaseLostError` |
 | `purgeExpired()` | promise. 휴지통에서 30일이 지난 업무와 파일이 남은 업무를 지운다. 거절된 업무는 건너뛴다. 다른 오류는 모두 본 뒤 던진다(여러 건이면 `AggregateError`) |
 | `settled()` | promise. 뒤에서 하던 `works/` 복사와 커밋이, 기다리는 동안 더해진 것까지 끝나면 풀린다. 거부되지 않는다 |
@@ -362,7 +416,7 @@ SQLite 파일 하나를 쓴다. 원본은 `apps/hub/src/db/`다.
 | `new ArtifactStore(dir)` | `put(src)` → `{ sha256, size, path }`(파일을 1 MiB씩 읽으므로 2 GiB가 넘어도 된다), `verify(sha256)` → 사본이 있고 내용이 같은지, `remove(sha256)`, `pathOf(sha256)` |
 | `resolveInside(base, rel)` | `base` 안의 절대 경로. 밖, 특수 이름, 밖을 가리키는 링크면 `Error` |
 
-`purge`를 뺀 모든 함수는 영구 삭제한 업무를 `NotFound`로 거부한다. 없는 업무도 `NotFound`다. `update`는 보관하거나 삭제한 업무면, `setStatus`는 허용하지 않는 전이거나 진행 중인 실행이 있는 업무의 보관이면 `Refused`다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`, 스크립트가 아직 돌 수 있으면 `path`는 그 작업 폴더. 업무마다 같은 `path`와 `message`는 한 번만)다. `create`, `update`, `revert`는 DB와 버전 폴더까지 저장하고 돌아오며 `works/` 복사와 커밋은 기다리지 않는다.
+`purge`를 뺀 모든 함수는 영구 삭제한 업무를 `NotFound`로 거부한다. 없는 업무도 `NotFound`다. `update`는 보관하거나 삭제한 업무면, `setStatus`는 허용하지 않는 전이, 진행 중인 실행이 있는 업무의 보관, 기다리는 업무가 있는 업무의 휴지통이면 `Refused`다. 업무 `id`는 100자까지다. `@hub/protocol`의 `waitsFor(yaml, workId)`, `renameDefinition(yaml, id, name)`이 정의를 읽고 바꾼다. 이벤트는 `works.created`, `works.updated`(`{ version }`), `works.purged`, `works.copy_failed`(`{ message }`, 업무 폴더 쓰기 실패), `works.git_failed`(`{ message }`), `works.purge_failed`(`{ path, message }`, 스크립트가 아직 돌 수 있으면 `path`는 그 작업 폴더. 업무마다 같은 `path`와 `message`는 한 번만)다. `create`, `update`, `revert`는 DB와 버전 폴더까지 저장하고 돌아오며 `works/` 복사와 커밋은 기다리지 않는다.
 
 ### 실행 엔진
 
@@ -539,6 +593,17 @@ id는 앱이 만드는 `TEXT`, 시각은 epoch 밀리초 `INTEGER`, JSON은 `TEX
 | `X-Forwarded-For`는 `127.0.0.1`에서 온 것의 마지막 값만 쓰고 Fastify의 `trustProxy`는 켜지 않음 | 로그인 시도를 실제 IP로 센다. Caddy를 거치지 않은 요청이 IP를 꾸며 제한을 피하지 못한다. 부작용은 이 PC의 프로그램은 꾸밀 수 있는 것이다 | https://caddyserver.com/docs/caddyfile/directives/reverse_proxy | 기본으로 클라이언트가 보낸 `X-Forwarded-For`는 무시하고 새로 적으며, HTTP로 넘길 때 `Host`는 그대로 넘긴다. |
 | 쿠키 `__Host-hub`의 `HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age` | 스크립트가 읽지 못하고, 다른 사이트의 요청에 붙지 않고, 다른 주소가 덮어쓰지 못한다. `Max-Age`는 휴대폰의 시계가 틀려도 맞다. 부작용은 HTTPS가 아니면 `localhost`에서만 로그인되는 것이다 | https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie | `__Host-`로 시작하면 `Secure`, `Path=/`가 있고 `Domain`이 없어야 받는다. `localhost`는 HTTPS 조건에서 빠진다. `Max-Age`는 만료까지의 초다. |
 | `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` | 응답을 다른 종류로 해석해 실행하거나, 로그인해야 볼 수 있는 내용을 기기에 남기지 않게 한다. 부작용은 같은 내용도 매번 다시 받는 것이다 | https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Content-Type-Options , https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cache-Control | `nosniff`는 브라우저가 내용을 보고 종류를 짐작하지 않게 한다. `no-store`는 어떤 캐시에도 저장하지 않게 한다. |
+
+아래는 API의 설정이다(`apps/hub/src/api/runs.ts`, `packages/protocol`). PC 설정은 바꾸지 않는다. 되돌리려면 해당 줄을 고친다. 확인 날짜는 2026-12-26이다.
+
+| 내용 | 이유 | 공식 문서 | 공식 문서 요약 |
+|---|---|---|---|
+| 산출물의 `Content-Disposition: attachment`와 `filename`, `filename*` | 열지 않고 내려받게 한다. 한글 이름은 `filename*`에 담고, `filename`에는 영문, 숫자, `._-`만 남겨 이름으로 헤더를 바꾸지 못하게 한다. 부작용은 `filename*`을 모르는 프로그램에는 한글이 `_`로 보이는 것이다 | https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Disposition | `attachment`는 내려받게 한다. `filename*`은 RFC 5987 인코딩으로 ASCII 밖의 글자를 담고, 둘 다 있으면 `filename*`을 먼저 쓴다. |
+| 산출물의 `Content-Type: application/octet-stream`, `Content-Security-Policy: sandbox` | 산출물은 세션과 스크립트가 만든 것이다. 브라우저가 화면으로 열어도 스크립트가 돌지 않고 Hub의 출처를 쓰지 못한다. 부작용은 그림이나 글도 바로 보이지 않고 내려받는 것이다 | https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/sandbox | 값을 생략하면 모든 제한이 걸려 스크립트, 양식 제출, 팝업이 막히고 출처가 불투명해진다. |
+| snapshot과 실행 상세를 `db.transaction(...).deferred()`로 읽음 | 여러 표를 한 시점의 것으로 읽고 `seq`와 어긋나지 않게 한다. 쓰기 잠금은 잡지 않는다 | https://github.com/WiseLibs/better-sqlite3/blob/master/docs/api.md , https://www.sqlite.org/lang_transaction.html | `.deferred()`는 `BEGIN DEFERRED`다. 처음 읽을 때 읽기 트랜잭션이 시작되고, 그동안 다른 연결의 커밋은 보이지 않는다. |
+| snapshot의 실행과 승인 500개, 실행 상세의 이벤트 200개 (자체 결정) | 답의 크기에 한도를 둔다. 부작용은 그보다 앞의 것을 이 주소로는 볼 수 없는 것이다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| 업무 id 100자, 실행 지시 10000자, `Idempotency-Key` 100자 (자체 결정) | 업무 id는 폴더 이름과 주소에 쓰고, 지시는 줄이지 않고 세션에 보낸다 | 공식 문서에 없음 | 자체 결정한 값이다 |
+| `@hub/protocol`의 `exports`에 `./api` | 화면이 Node 모듈을 쓰는 다른 파일 없이 API 규격만 가져온다. 부작용은 없다 | https://nodejs.org/docs/latest-v24.x/api/packages.html#subpath-exports | `exports`에 하위 경로를 적으면 적은 경로만 가져올 수 있다. |
 
 아래는 `limits`의 기본값이다(`apps/hub/src/config.ts`, `engine/engine.ts`). 설정 파일의 `limits`로 바꾸고, `Engine`에는 `limits`로 넘긴다. PC 설정은 바꾸지 않는다.
 
